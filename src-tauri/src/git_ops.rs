@@ -208,20 +208,8 @@ fn parse_hunk_range(token: &str) -> (usize, usize) {
     }
 }
 
-#[tauri::command]
-pub fn git_file_gutter(root: String, abs_path: String) -> Result<Vec<GitLineHunk>, String> {
-    let output = new_git_command(&root)
-        .args(["diff", "-U0", "--no-color", "--", &abs_path])
-        .output()
-        .map_err(|e| format!("git diff failed: {}", e))?;
-
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
     let mut hunks = Vec::new();
-
     for line in stdout.lines() {
         if !line.starts_with("@@ ") {
             continue;
@@ -255,8 +243,119 @@ pub fn git_file_gutter(root: String, abs_path: String) -> Result<Vec<GitLineHunk
             }
         }
     }
+    hunks
+}
 
-    Ok(hunks)
+fn rel_path_for_git(root: &str, abs_path: &str) -> Option<String> {
+    let root_norm = root
+        .trim_end_matches(&['/', '\\'][..])
+        .replace('\\', "/");
+    let abs_norm = abs_path.replace('\\', "/");
+
+    #[cfg(windows)]
+    let matched = abs_norm
+        .to_ascii_lowercase()
+        .starts_with(&format!("{}/", root_norm.to_ascii_lowercase()));
+    #[cfg(not(windows))]
+    let matched = abs_norm.starts_with(&format!("{}/", root_norm));
+
+    if matched && abs_norm.len() > root_norm.len() + 1 {
+        Some(abs_norm[root_norm.len() + 1..].to_string())
+    } else {
+        Path::new(abs_path)
+            .strip_prefix(Path::new(root))
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+#[tauri::command]
+pub fn git_file_gutter(
+    root: String,
+    abs_path: String,
+    live_content: Option<String>,
+) -> Result<Vec<GitLineHunk>, String> {
+    if let Some(live) = live_content {
+        if let Some(rel) = rel_path_for_git(&root, &abs_path) {
+            // Read baseline from git index (or HEAD) so live edits & rollbacks reflect immediately
+            let index_spec = format!(":{}", rel);
+            let head_spec = format!("HEAD:{}", rel);
+            let base_out = new_git_command(&root)
+                .args(["show", &index_spec])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .or_else(|| {
+                    new_git_command(&root)
+                        .args(["show", &head_spec])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                });
+
+            if let Some(out) = base_out {
+                let base_norm = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+                let live_norm = live.replace("\r\n", "\n");
+                if base_norm == live_norm {
+                    return Ok(Vec::new());
+                }
+
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let pid = std::process::id();
+                let tmp_dir = std::env::temp_dir();
+                let base_tmp = tmp_dir.join(format!("mb-git-base-{}-{}.tmp", pid, stamp));
+                let live_tmp = tmp_dir.join(format!("mb-git-live-{}-{}.tmp", pid, stamp));
+
+                let wrote = fs::write(&base_tmp, base_norm.as_bytes()).is_ok()
+                    && fs::write(&live_tmp, live_norm.as_bytes()).is_ok();
+                if wrote {
+                    let diff_out = new_git_command(&root)
+                        .args([
+                            "diff",
+                            "--no-index",
+                            "-U0",
+                            "--no-color",
+                            "--ignore-cr-at-eol",
+                            "--",
+                            &base_tmp.to_string_lossy(),
+                            &live_tmp.to_string_lossy(),
+                        ])
+                        .output();
+                    let _ = fs::remove_file(&base_tmp);
+                    let _ = fs::remove_file(&live_tmp);
+                    if let Ok(d) = diff_out {
+                        let stdout = String::from_utf8_lossy(&d.stdout);
+                        return Ok(parse_diff_hunks(&stdout));
+                    }
+                } else {
+                    let _ = fs::remove_file(&base_tmp);
+                    let _ = fs::remove_file(&live_tmp);
+                }
+            }
+        }
+    }
+
+    let output = new_git_command(&root)
+        .args([
+            "diff",
+            "-U0",
+            "--no-color",
+            "--ignore-cr-at-eol",
+            "--",
+            &abs_path,
+        ])
+        .output()
+        .map_err(|e| format!("git diff failed: {}", e))?;
+
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_diff_hunks(&stdout))
 }
 
 fn format_unix_date(ts: i64) -> String {

@@ -27,6 +27,7 @@ import {
   foldGutter,
   foldKeymap,
   indentOnInput,
+  indentUnit,
 } from "@codemirror/language";
 import {
   highlightSelectionMatches,
@@ -119,6 +120,8 @@ interface EditorPaneProps {
   version: number;
   themeName: EditorThemeName;
   fontSize: number;
+  tabSize?: number;
+  wordWrap?: boolean;
   jumpTarget: { line: number; seq: number } | null;
   gitHunks: GitLineHunk[];
   diagnostics: LspDiagnostic[];
@@ -140,6 +143,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   version,
   themeName,
   fontSize,
+  tabSize = 2,
+  wordWrap = false,
   jumpTarget,
   gitHunks,
   diagnostics,
@@ -400,6 +405,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         drawSelection(),
         dropCursor(),
         EditorState.allowMultipleSelections.of(true),
+        EditorState.tabSize.of(tabSize),
+        indentUnit.of(" ".repeat(tabSize)),
+        ...(wordWrap ? [EditorView.lineWrapping] : []),
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
@@ -445,14 +453,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       view.destroy();
       viewRef.current = null;
     };
-  }, [filePath, version, themeName, fontSize]);
+  }, [filePath, version, themeName, fontSize, tabSize, wordWrap]);
 
   // Apply Git gutter hunks
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({ effects: setGitHunksEffect.of(gitHunks) });
-  }, [gitHunks, filePath, version]);
+  }, [gitHunks, filePath, version, themeName, fontSize, tabSize, wordWrap]);
 
   // Apply LSP diagnostics
   useEffect(() => {

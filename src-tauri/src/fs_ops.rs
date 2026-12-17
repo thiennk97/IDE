@@ -43,6 +43,26 @@ pub struct ImageFileContent {
     pub mtime: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileMetaInfo {
+    pub path: String,
+    pub mime_type: String,
+    pub kind: String, // "pdf" | "video" | "audio" | "font" | "binary"
+    pub size_bytes: u64,
+    pub mtime: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinaryFileContent {
+    pub path: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub size_bytes: u64,
+    pub mtime: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResultLine {
@@ -265,10 +285,130 @@ pub fn read_file_image(path: String) -> Result<ImageFileContent, String> {
     })
 }
 
+fn guess_media_mime_and_kind(path: &Path) -> (&'static str, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => ("application/pdf", "pdf"),
+        "mp4" | "m4v" => ("video/mp4", "video"),
+        "webm" => ("video/webm", "video"),
+        "mov" => ("video/quicktime", "video"),
+        "ogv" => ("video/ogg", "video"),
+        "mkv" => ("video/x-matroska", "video"),
+        "avi" => ("video/x-msvideo", "video"),
+        "mp3" => ("audio/mpeg", "audio"),
+        "wav" => ("audio/wav", "audio"),
+        "ogg" | "opus" => ("audio/ogg", "audio"),
+        "m4a" => ("audio/mp4", "audio"),
+        "aac" => ("audio/aac", "audio"),
+        "flac" => ("audio/flac", "audio"),
+        "ttf" => ("font/ttf", "font"),
+        "otf" => ("font/otf", "font"),
+        "woff" => ("font/woff", "font"),
+        "woff2" => ("font/woff2", "font"),
+        "doc" => ("application/msword", "binary"),
+        "docx" => ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "binary"),
+        "xls" => ("application/vnd.ms-excel", "binary"),
+        "xlsx" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "binary"),
+        "ppt" => ("application/vnd.ms-powerpoint", "binary"),
+        "pptx" => ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "binary"),
+        "zip" => ("application/zip", "binary"),
+        "rar" => ("application/vnd.rar", "binary"),
+        "7z" => ("application/x-7z-compressed", "binary"),
+        "gz" | "tar" => ("application/gzip", "binary"),
+        "exe" | "msi" => ("application/x-msdownload", "binary"),
+        "dmg" => ("application/x-apple-diskimage", "binary"),
+        _ => ("application/octet-stream", "binary"),
+    }
+}
+
+#[tauri::command]
+pub fn get_file_meta(path: String) -> Result<FileMetaInfo, String> {
+    let p = Path::new(&path);
+    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+    let (mime, kind) = guess_media_mime_and_kind(p);
+    let mtime = file_mtime_ms(p);
+    Ok(FileMetaInfo {
+        path,
+        mime_type: mime.to_string(),
+        kind: kind.to_string(),
+        size_bytes: metadata.len(),
+        mtime,
+    })
+}
+
+#[tauri::command]
+pub fn read_file_binary_base64(path: String) -> Result<BinaryFileContent, String> {
+    let p = Path::new(&path);
+    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+    let size_bytes = metadata.len();
+    if size_bytes > 60 * 1024 * 1024 {
+        return Err("File is larger than 60MB for embedded preview".to_string());
+    }
+    let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {}", path, e))?;
+    let (mime, _) = guess_media_mime_and_kind(p);
+    let data_base64 = encode_base64_bytes(&bytes);
+    let mtime = file_mtime_ms(p);
+    Ok(BinaryFileContent {
+        path,
+        mime_type: mime.to_string(),
+        data_base64,
+        size_bytes,
+        mtime,
+    })
+}
+
+#[tauri::command]
+pub fn open_with_default_app(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed opening file: {}", e))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win_path = path.replace('/', "\\");
+        Command::new("explorer.exe")
+            .arg(&win_path)
+            .spawn()
+            .map_err(|e| format!("Failed opening file: {}", e))?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed opening file: {}", e))?;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub fn write_file_text(path: String, content: String) -> Result<u64, String> {
     let p = Path::new(&path);
-    fs::write(p, content).map_err(|e| format!("Cannot write {}: {}", path, e))?;
+    // Preserve existing CRLF line endings on Windows/CRLF files so CodeMirror LF buffers
+    // don't cause phantom git diff changes when editing or rolling back lines.
+    let final_content = if !content.contains("\r\n") && p.is_file() {
+        let uses_crlf = fs::read(p)
+            .ok()
+            .map(|bytes| bytes.windows(2).any(|w| w == b"\r\n"))
+            .unwrap_or(false);
+        if uses_crlf {
+            content.replace('\n', "\r\n")
+        } else {
+            content
+        }
+    } else {
+        content
+    };
+    fs::write(p, final_content).map_err(|e| format!("Cannot write {}: {}", path, e))?;
     Ok(file_mtime_ms(p))
 }
 

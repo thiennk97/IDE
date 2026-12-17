@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useId } from "react";
 
 interface FileIconProps {
   name: string;
@@ -12,42 +12,74 @@ interface FolderIconProps {
   size?: number;
 }
 
-function getFolderColor(folderName: string, dirty?: boolean): { back: string; front: string } {
+interface FolderPalette {
+  tab: string;
+  top: string;
+  bottom: string;
+  accent?: string;
+}
+
+function getFolderPalette(folderName: string, dirty?: boolean): FolderPalette {
   if (dirty) {
-    return { back: "#d99b26", front: "#f6c453" };
+    return { tab: "#9c7026", top: "#e3b354", bottom: "#c48d32" };
   }
   const lower = folderName.toLowerCase();
-  if (lower === "app" || lower === "ruby") {
-    return { back: "#b93848", front: "#e05a68" };
-  }
   if (lower === "src" || lower === "src-tauri" || lower === "lib") {
-    return { back: "#2f74c0", front: "#5299e8" };
+    return { tab: "#3c66a8", top: "#699df0", bottom: "#477ad1" };
+  }
+  if (lower === "app" || lower === "ruby") {
+    return { tab: "#943546", top: "#df6678", bottom: "#be4557" };
   }
   if (lower === "components" || lower === "views" || lower === "frontend" || lower === "ui") {
-    return { back: "#268f78", front: "#3db89c" };
+    return { tab: "#2d7c6e", top: "#53baa7", bottom: "#359685" };
   }
   if (lower === "models" || lower === "db" || lower === "database" || lower === "migrations") {
-    return { back: "#24889a", front: "#42b6cb" };
+    return { tab: "#2b7385", top: "#54b4c9", bottom: "#3790a6" };
   }
   if (lower === "controllers" || lower === "services" || lower === "jobs" || lower === "workers") {
-    return { back: "#c46b28", front: "#eb8b42" };
+    return { tab: "#9b562b", top: "#e38f57", bottom: "#c26c36" };
   }
   if (lower === "spec" || lower === "test" || lower === "tests" || lower === "__tests__") {
-    return { back: "#3c8c4a", front: "#5eb86e" };
+    return { tab: "#347d4a", top: "#5ec27c", bottom: "#3f9c5d" };
   }
-  if (lower === "config" || lower === ".agents" || lower === ".github" || lower === "locales") {
-    return { back: "#7354b8", front: "#9a7be0" };
+  if (
+    lower === "config" ||
+    lower === ".agents" ||
+    lower === ".github" ||
+    lower === ".vscode" ||
+    lower === "locales"
+  ) {
+    return { tab: "#634ba3", top: "#9b83e0", bottom: "#7960c4" };
   }
-  if (lower === "public" || lower === "assets" || lower === "images" || lower === "icons") {
-    return { back: "#a64c8f", front: "#cf6fb7" };
+  if (
+    lower === "public" ||
+    lower === "assets" ||
+    lower === "images" ||
+    lower === "icons" ||
+    lower === "media" ||
+    lower === "videos"
+  ) {
+    return { tab: "#8c4679", top: "#cd7ab7", bottom: "#aa5894" };
+  }
+  if (lower === "docs" || lower === "documentation") {
+    return { tab: "#32729c", top: "#62b1e6", bottom: "#418ec2" };
   }
   if (lower === "docker" || lower === ".docker") {
-    return { back: "#1976bd", front: "#339ef0" };
+    return { tab: "#1e679e", top: "#42a4eb", bottom: "#2782c9" };
   }
-  if (lower === "node_modules" || lower === "vendor" || lower === "tmp" || lower === "log") {
-    return { back: "#5b6776", front: "#788698" };
+  if (
+    lower === "node_modules" ||
+    lower === "vendor" ||
+    lower === "target" ||
+    lower === "dist" ||
+    lower === "build" ||
+    lower === "tmp" ||
+    lower === "log"
+  ) {
+    return { tab: "#495260", top: "#737e8f", bottom: "#586272" };
   }
-  return { back: "#c49641", front: "#e6b85c" };
+  // Default refined steel-slate folder (modern IDE look)
+  return { tab: "#526884", top: "#859fbf", bottom: "#637d9e" };
 }
 
 export const FolderIcon: React.FC<FolderIconProps> = ({
@@ -56,24 +88,52 @@ export const FolderIcon: React.FC<FolderIconProps> = ({
   dirty = false,
   size = 16,
 }) => {
-  const { back, front } = getFolderColor(name, dirty);
+  const uid = useId().replace(/:/g, "");
+  const gradId = `fld-${uid}`;
+  const { tab, top, bottom } = getFolderPalette(name, dirty);
 
   if (open) {
     return (
       <svg
         width={size}
         height={size}
-        viewBox="0 0 16 16"
+        viewBox="0 0 24 24"
         className="file-type-svg"
         aria-hidden="true"
       >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={top} />
+            <stop offset="100%" stopColor={bottom} />
+          </linearGradient>
+        </defs>
+        {/* Back tab plate */}
         <path
-          d="M1.5 3.5C1.5 2.67 2.17 2 3 2H6.1L7.5 3.5H13C13.83 3.5 14.5 4.17 14.5 5V6.5H2.8L1.5 12.2V3.5Z"
-          fill={back}
+          d="M2.2 6.4C2.2 5.07 3.27 4 4.6 4H9.15C9.75 4 10.33 4.26 10.73 4.72L12.05 6.2H19.2C20.53 6.2 21.6 7.27 21.6 8.6V10.4H2.2V6.4Z"
+          fill={tab}
         />
+        {/* Crisp inner paper sheet peeking out */}
+        <rect
+          x="4.5"
+          y="7.6"
+          width="15"
+          height="4.4"
+          rx="1.2"
+          fill="#eef4fc"
+          fillOpacity="0.82"
+        />
+        {/* Open front flap with subtle depth */}
         <path
-          d="M2.6 6.2H14.6C15.15 6.2 15.52 6.72 15.36 7.25L13.72 12.75C13.59 13.19 13.18 13.5 12.72 13.5H2.15C1.62 13.5 1.25 13 1.4 12.49L2.6 6.2Z"
-          fill={front}
+          d="M2.05 10.5C1.92 9.83 2.43 9.2 3.12 9.2H20.88C21.57 9.2 22.08 9.83 21.95 10.5L20.42 18.25C20.22 19.27 19.33 20 18.29 20H5.71C4.67 20 3.78 19.27 3.58 18.25L2.05 10.5Z"
+          fill={`url(#${gradId})`}
+        />
+        {/* Subtle top rim highlight */}
+        <path
+          d="M3.3 9.7H20.7"
+          stroke="#ffffff"
+          strokeOpacity="0.32"
+          strokeWidth="0.9"
+          strokeLinecap="round"
         />
       </svg>
     );
@@ -83,15 +143,39 @@ export const FolderIcon: React.FC<FolderIconProps> = ({
     <svg
       width={size}
       height={size}
-      viewBox="0 0 16 16"
+      viewBox="0 0 24 24"
       className="file-type-svg"
       aria-hidden="true"
     >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={top} />
+          <stop offset="100%" stopColor={bottom} />
+        </linearGradient>
+      </defs>
+      {/* Back tab plate */}
       <path
-        d="M1.5 3.5C1.5 2.67 2.17 2 3 2H6.1L7.5 3.5H13C13.83 3.5 14.5 4.17 14.5 5V6H1.5V3.5Z"
-        fill={back}
+        d="M2.2 6.4C2.2 5.07 3.27 4 4.6 4H9.15C9.75 4 10.33 4.26 10.73 4.72L12.05 6.2H19.4C20.73 6.2 21.8 7.27 21.8 8.6V10H2.2V6.4Z"
+        fill={tab}
       />
-      <rect x="1.5" y="4.8" width="13" height="8.7" rx="1.6" fill={front} />
+      {/* Front folder body */}
+      <rect x="2.2" y="7.4" width="19.6" height="12.6" rx="2.3" fill={`url(#${gradId})`} />
+      {/* Delicate top edge highlight */}
+      <path
+        d="M4.2 8.1H19.8"
+        stroke="#ffffff"
+        strokeOpacity="0.28"
+        strokeWidth="0.9"
+        strokeLinecap="round"
+      />
+      {/* Subtle bottom inner shadow */}
+      <path
+        d="M4.4 19.3H19.6"
+        stroke="#000000"
+        strokeOpacity="0.2"
+        strokeWidth="0.9"
+        strokeLinecap="round"
+      />
     </svg>
   );
 };
@@ -109,7 +193,7 @@ function BadgeSquareIcon({
   label: string;
   outline?: boolean;
 }) {
-  const fontSize = label.length >= 3 ? 6.2 : 7.6;
+  const fontSize = label.length >= 3 ? 5.9 : 7.4;
   return (
     <svg
       width={size}
@@ -123,20 +207,81 @@ function BadgeSquareIcon({
         y="1.2"
         width="13.6"
         height="13.6"
-        rx="2.6"
+        rx="3"
         fill={outline ? "transparent" : bg}
         stroke={bg}
-        strokeWidth={outline ? "1.35" : "0"}
+        strokeWidth={outline ? "1.3" : "0"}
       />
+      {!outline && (
+        <rect
+          x="1.6"
+          y="1.6"
+          width="12.8"
+          height="5.5"
+          rx="2.4"
+          fill="#ffffff"
+          fillOpacity="0.1"
+        />
+      )}
       <text
         x="8"
-        y="10.9"
+        y="10.8"
         textAnchor="middle"
         fill={outline ? bg : fg}
-        fontFamily="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif"
+        fontFamily="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Inter, sans-serif"
         fontWeight="800"
         fontSize={fontSize}
         letterSpacing="-0.3"
+      >
+        {label}
+      </text>
+    </svg>
+  );
+}
+
+function DocumentBadgeIcon({
+  size,
+  accent,
+  label,
+}: {
+  size: number;
+  accent: string;
+  label: string;
+}) {
+  const fontSize = label.length >= 3 ? 4.4 : 5.4;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      className="file-type-svg"
+      aria-hidden="true"
+    >
+      <path
+        d="M3.2 1.4H9.6L13 4.8V13.8C13 14.35 12.55 14.8 12 14.8H3.2C2.65 14.8 2.2 14.35 2.2 13.8V2.4C2.2 1.85 2.65 1.4 3.2 1.4Z"
+        fill={accent}
+        fillOpacity="0.18"
+        stroke={accent}
+        strokeWidth="1.15"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M9.4 1.6V5H12.8"
+        fill="none"
+        stroke={accent}
+        strokeWidth="1.1"
+        strokeLinejoin="round"
+      />
+      <rect x="2.8" y="8" width="10.4" height="5.2" rx="1.2" fill={accent} />
+      <text
+        x="8"
+        y="12.1"
+        textAnchor="middle"
+        fill="#ffffff"
+        fontFamily="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif"
+        fontWeight="800"
+        fontSize={fontSize}
+        letterSpacing="-0.2"
       >
         {label}
       </text>
@@ -182,6 +327,35 @@ function RubyGemIcon({ size, isSpec = false }: { size: number; isSpec?: boolean 
       {isSpec && (
         <circle cx="12.6" cy="12.4" r="2.7" fill="#22c55e" stroke="#181c22" strokeWidth="1" />
       )}
+    </svg>
+  );
+}
+
+function RustCogIcon({ size }: { size: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      className="file-type-svg"
+      aria-hidden="true"
+    >
+      <path
+        d="M8 1.4L9.1 2.9L11 2.3L11.2 4.2L13.1 4.6L12.4 6.4L14 7.5L12.5 8.8L13.3 10.6L11.4 11.1L11.2 13L9.3 12.6L8 14.1L6.7 12.6L4.8 13L4.6 11.1L2.7 10.6L3.5 8.8L2 7.5L3.6 6.4L2.9 4.6L4.8 4.2L5 2.3L6.9 2.9L8 1.4Z"
+        fill="#e56b38"
+      />
+      <circle cx="8" cy="7.8" r="3.4" fill="#1b212a" />
+      <text
+        x="8"
+        y="9.7"
+        textAnchor="middle"
+        fill="#fb923c"
+        fontFamily="Georgia, serif"
+        fontWeight="800"
+        fontSize="5.4"
+      >
+        R
+      </text>
     </svg>
   );
 }
@@ -264,7 +438,7 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
     return <ReactAtomIcon size={size} color="#61dafb" />;
   }
   if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
-    return <BadgeSquareIcon size={size} bg="#f7df1e" fg="#16181d" label="JS" />;
+    return <BadgeSquareIcon size={size} bg="#f0db4f" fg="#16181d" label="JS" />;
   }
 
   // Vue
@@ -419,7 +593,7 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
         className="file-type-svg"
         aria-hidden="true"
       >
-        <rect x="1.2" y="3" width="13.6" height="10" rx="2" fill="#1e88e5" />
+        <rect x="1.2" y="3" width="13.6" height="10" rx="2.2" fill="#2563eb" />
         <path
           d="M3.4 10.6V5.6H4.7L6.2 7.8L7.7 5.6H9V10.6H7.7V7.7L6.2 9.8L4.7 7.7V10.6H3.4Z"
           fill="#ffffff"
@@ -431,7 +605,7 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
 
   // Rust
   if (lower.endsWith(".rs")) {
-    return <BadgeSquareIcon size={size} bg="#ea580c" fg="#ffffff" label="RS" />;
+    return <RustCogIcon size={size} />;
   }
 
   // TOML
@@ -466,6 +640,29 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
     return <BadgeSquareIcon size={size} bg="#00add8" fg="#ffffff" label="GO" />;
   }
 
+  // Java / Kotlin / Swift / C# / C++ / PHP
+  if (lower.endsWith(".java")) {
+    return <BadgeSquareIcon size={size} bg="#e76f00" fg="#ffffff" label="JV" />;
+  }
+  if (lower.endsWith(".kt") || lower.endsWith(".kts")) {
+    return <BadgeSquareIcon size={size} bg="#7f52ff" fg="#ffffff" label="KT" />;
+  }
+  if (lower.endsWith(".swift")) {
+    return <BadgeSquareIcon size={size} bg="#f05138" fg="#ffffff" label="SW" />;
+  }
+  if (lower.endsWith(".cs")) {
+    return <BadgeSquareIcon size={size} bg="#68217a" fg="#ffffff" label="C#" />;
+  }
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx") || lower.endsWith(".hpp")) {
+    return <BadgeSquareIcon size={size} bg="#00599c" fg="#ffffff" label="C++" />;
+  }
+  if (lower.endsWith(".c") || lower.endsWith(".h")) {
+    return <BadgeSquareIcon size={size} bg="#555599" fg="#ffffff" label="C" />;
+  }
+  if (lower.endsWith(".php")) {
+    return <BadgeSquareIcon size={size} bg="#777bb4" fg="#ffffff" label="PHP" />;
+  }
+
   // SQL / Database
   if (lower.endsWith(".sql") || lower.endsWith(".sqlite") || lower.endsWith(".db")) {
     return (
@@ -490,11 +687,14 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
     );
   }
 
-  // Shell scripts
+  // Shell / PowerShell / Batch scripts
   if (
     lower.endsWith(".sh") ||
     lower.endsWith(".zsh") ||
     lower.endsWith(".bash") ||
+    lower.endsWith(".ps1") ||
+    lower.endsWith(".bat") ||
+    lower.endsWith(".cmd") ||
     lower === ".zshrc" ||
     lower === ".bashrc"
   ) {
@@ -506,7 +706,7 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
         className="file-type-svg"
         aria-hidden="true"
       >
-        <rect x="1.4" y="2.4" width="13.2" height="11.2" rx="2.2" fill="#14532d" stroke="#4ade80" strokeWidth="1.2" />
+        <rect x="1.4" y="2.4" width="13.2" height="11.2" rx="2.4" fill="#14532d" stroke="#4ade80" strokeWidth="1.2" />
         <path d="M4.2 6.2L6.8 8.2L4.2 10.2" fill="none" stroke="#86efac" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
         <path d="M8.4 10.2H11.8" stroke="#86efac" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
@@ -586,6 +786,8 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
     lower.endsWith(".jpeg") ||
     lower.endsWith(".gif") ||
     lower.endsWith(".webp") ||
+    lower.endsWith(".bmp") ||
+    lower.endsWith(".avif") ||
     lower.endsWith(".ico") ||
     lower.endsWith(".icns")
   ) {
@@ -597,11 +799,90 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
         className="file-type-svg"
         aria-hidden="true"
       >
-        <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="#7e22ce" fillOpacity="0.28" stroke="#c084fc" strokeWidth="1.2" />
+        <rect x="1.4" y="2.4" width="13.2" height="11.2" rx="2.2" fill="#7e22ce" fillOpacity="0.25" stroke="#c084fc" strokeWidth="1.2" />
         <circle cx="5.2" cy="5.8" r="1.25" fill="#fde047" />
         <path d="M2.6 12L6.2 8.2L8.9 10.8L10.8 8.8L13.5 12H2.6Z" fill="#c084fc" />
       </svg>
     );
+  }
+
+  // Video files
+  if (
+    lower.endsWith(".mp4") ||
+    lower.endsWith(".webm") ||
+    lower.endsWith(".mov") ||
+    lower.endsWith(".m4v") ||
+    lower.endsWith(".mkv") ||
+    lower.endsWith(".avi") ||
+    lower.endsWith(".ogv")
+  ) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 16 16"
+        className="file-type-svg"
+        aria-hidden="true"
+      >
+        <rect x="1.4" y="2.6" width="13.2" height="10.8" rx="2.4" fill="#db2777" fillOpacity="0.24" stroke="#f472b6" strokeWidth="1.2" />
+        <polygon points="6.4,5.4 11.4,8 6.4,10.6" fill="#f9a8d4" />
+      </svg>
+    );
+  }
+
+  // Audio files
+  if (
+    lower.endsWith(".mp3") ||
+    lower.endsWith(".wav") ||
+    lower.endsWith(".ogg") ||
+    lower.endsWith(".m4a") ||
+    lower.endsWith(".flac") ||
+    lower.endsWith(".aac") ||
+    lower.endsWith(".opus")
+  ) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 16 16"
+        className="file-type-svg"
+        aria-hidden="true"
+      >
+        <rect x="1.4" y="2.2" width="13.2" height="11.6" rx="2.4" fill="#0891b2" fillOpacity="0.22" stroke="#22d3ee" strokeWidth="1.2" />
+        <path
+          d="M4.2 9.6V6.4M6.7 11V5M9.3 10.2V5.8M11.8 9V7"
+          stroke="#67e8f9"
+          strokeWidth="1.45"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+
+  // Fonts
+  if (
+    lower.endsWith(".ttf") ||
+    lower.endsWith(".otf") ||
+    lower.endsWith(".woff") ||
+    lower.endsWith(".woff2")
+  ) {
+    return <BadgeSquareIcon size={size} bg="#6366f1" fg="#ffffff" label="Aa" />;
+  }
+
+  // PDF
+  if (lower.endsWith(".pdf")) {
+    return <DocumentBadgeIcon size={size} accent="#ef4444" label="PDF" />;
+  }
+
+  // Office documents & CSV
+  if (lower.endsWith(".doc") || lower.endsWith(".docx")) {
+    return <DocumentBadgeIcon size={size} accent="#2563eb" label="DOC" />;
+  }
+  if (lower.endsWith(".xls") || lower.endsWith(".xlsx") || lower.endsWith(".csv")) {
+    return <DocumentBadgeIcon size={size} accent="#16a34a" label={lower.endsWith(".csv") ? "CSV" : "XLS"} />;
+  }
+  if (lower.endsWith(".ppt") || lower.endsWith(".pptx")) {
+    return <DocumentBadgeIcon size={size} accent="#ea580c" label="PPT" />;
   }
 
   // XML / Plist
@@ -621,15 +902,27 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
     );
   }
 
-  // PDF
-  if (lower.endsWith(".pdf")) {
-    return <BadgeSquareIcon size={size} bg="#dc2626" fg="#ffffff" label="PDF" />;
+  // Executables / Installers
+  if (lower.endsWith(".exe") || lower.endsWith(".msi") || lower.endsWith(".dmg") || lower.endsWith(".app")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 16 16"
+        className="file-type-svg"
+        aria-hidden="true"
+      >
+        <rect x="1.8" y="2" width="12.4" height="12" rx="2.6" fill="#f97316" fillOpacity="0.22" stroke="#fb923c" strokeWidth="1.2" />
+        <path d="M5.2 6.2L8 4.6L10.8 6.2V9.8L8 11.4L5.2 9.8V6.2Z" fill="none" stroke="#fdba74" strokeWidth="1.2" strokeLinejoin="round" />
+      </svg>
+    );
   }
 
   // Packages / Archives
   if (
-    lower.endsWith(".dmg") ||
     lower.endsWith(".zip") ||
+    lower.endsWith(".rar") ||
+    lower.endsWith(".7z") ||
     lower.endsWith(".tar") ||
     lower.endsWith(".gz")
   ) {
@@ -641,7 +934,7 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
         className="file-type-svg"
         aria-hidden="true"
       >
-        <rect x="2" y="2.2" width="12" height="11.6" rx="2" fill="#d97706" fillOpacity="0.28" stroke="#f59e0b" strokeWidth="1.2" />
+        <rect x="2" y="2.2" width="12" height="11.6" rx="2.2" fill="#d97706" fillOpacity="0.26" stroke="#f59e0b" strokeWidth="1.2" />
         <path d="M8 2.8V13.2" stroke="#fbbf24" strokeWidth="1.5" strokeDasharray="1.8 1.5" />
       </svg>
     );
@@ -657,14 +950,14 @@ export const FileIcon: React.FC<FileIconProps> = ({ name, size = 16 }) => {
       aria-hidden="true"
     >
       <path
-        d="M3.2 1.8H9.6L13 5.2V13.6C13 14.15 12.55 14.6 12 14.6H3.2C2.65 14.6 2.2 14.15 2.2 13.6V2.8C2.2 2.25 2.65 1.8 3.2 1.8Z"
+        d="M3.2 1.6H9.6L13 5V13.6C13 14.15 12.55 14.6 12 14.6H3.2C2.65 14.6 2.2 14.15 2.2 13.6V2.6C2.2 2.05 2.65 1.6 3.2 1.6Z"
         fill="#475569"
-        fillOpacity="0.4"
+        fillOpacity="0.34"
         stroke="#94a3b8"
         strokeWidth="1.15"
         strokeLinejoin="round"
       />
-      <path d="M9.4 2V5.4H12.8" fill="none" stroke="#94a3b8" strokeWidth="1.15" strokeLinejoin="round" />
+      <path d="M9.4 1.8V5.2H12.8" fill="none" stroke="#94a3b8" strokeWidth="1.15" strokeLinejoin="round" />
       <path d="M4.8 8.3H10.4M4.8 10.9H8.8" stroke="#cbd5e1" strokeWidth="1.15" strokeLinecap="round" />
     </svg>
   );

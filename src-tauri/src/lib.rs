@@ -3,12 +3,14 @@ mod deps;
 mod fs_ops;
 mod git_ops;
 mod lsp;
+mod terminal;
 
 use acp::AcpState;
 use deps::DepsState;
 use fs_ops::SearchState;
 use lsp::LspState;
 use tauri::Manager;
+use terminal::TerminalState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,6 +20,7 @@ pub fn run() {
         .manage(DepsState::default())
         .manage(LspState::default())
         .manage(SearchState::default())
+        .manage(TerminalState::default())
         .invoke_handler(tauri::generate_handler![
             deps::deps_check,
             deps::deps_install,
@@ -25,6 +28,9 @@ pub fn run() {
             fs_ops::list_workspace_files,
             fs_ops::read_file_text,
             fs_ops::read_file_image,
+            fs_ops::get_file_meta,
+            fs_ops::read_file_binary_base64,
+            fs_ops::open_with_default_app,
             fs_ops::write_file_text,
             fs_ops::get_file_mtime,
             fs_ops::create_file,
@@ -68,6 +74,10 @@ pub fn run() {
             acp::acp_submit_login_code,
             acp::acp_cancel_login,
             acp::acp_fetch_quota,
+            terminal::term_spawn,
+            terminal::term_write,
+            terminal::term_resize,
+            terminal::term_kill,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MatchBoxIDE")
@@ -75,6 +85,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 app_handle.state::<AcpState>().kill_all_sync();
                 app_handle.state::<LspState>().kill_all_sync();
+                app_handle.state::<TerminalState>().kill_all_sync();
             }
         });
 }

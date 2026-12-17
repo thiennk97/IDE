@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  ArrowDown,
   ArrowUp,
   AtSign,
   Bot,
@@ -10,21 +11,22 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Copy,
   CornerDownLeft,
   History,
   Image as ImageIcon,
-  Loader2,
   MessageSquare,
   Paperclip,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Square,
   Terminal,
   Upload,
   UserCircle2,
-  Wrench,
   X,
   XCircle,
 } from "lucide-react";
@@ -115,6 +117,9 @@ export interface LineContextRef {
 interface AgentPanelProps {
   workspaceDir: string;
   provider: AgentProvider;
+  isVisible?: boolean;
+  autoApprove?: boolean;
+  newThreadTrigger?: number;
   onProviderChange: (provider: AgentProvider) => void;
   queuedInlinePrompt: { text: string; seq: number } | null;
   queuedContextRef: LineContextRef | null;
@@ -203,7 +208,21 @@ interface ChatMessageRowProps {
   isThoughtOpen: boolean;
   isCurrentStreamingBubble: boolean;
   onToggleThought: (msgId: string) => void;
+  onRetryPrompt?: (text: string) => void;
 }
+
+const LogoLoading: React.FC<{ size?: number; className?: string }> = ({
+  size = 14,
+  className = "",
+}) => (
+  <img
+    src="/mb-logo-app.png"
+    alt=""
+    aria-hidden="true"
+    className={`mb-logo-loading ${className}`.trim()}
+    style={{ width: size, height: size }}
+  />
+);
 
 const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
   ({
@@ -213,7 +232,21 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     isThoughtOpen,
     isCurrentStreamingBubble,
     onToggleThought,
+    onRetryPrompt,
   }) => {
+    const [copied, setCopied] = useState(false);
+
+    const handleCopy = async () => {
+      if (!msg.text) return;
+      try {
+        await navigator.clipboard.writeText(msg.text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      } catch {
+        // ignore
+      }
+    };
+
     if (msg.role === "system") {
       return <div className="chat-system">{msg.text}</div>;
     }
@@ -231,6 +264,28 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             </div>
           )}
           <div className="chat-bubble user">{msg.text}</div>
+          <div className="msg-hover-actions user">
+            <button
+              type="button"
+              className="msg-action-btn"
+              onClick={() => void handleCopy()}
+              title="Copy tin nhắn"
+            >
+              {copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copied ? "Copied" : "Copy"}</span>
+            </button>
+            {onRetryPrompt && msg.text.trim() && (
+              <button
+                type="button"
+                className="msg-action-btn"
+                onClick={() => onRetryPrompt(msg.text)}
+                title="Gửi lại câu hỏi này"
+              >
+                <RotateCcw size={11} />
+                <span>Gửi lại</span>
+              </button>
+            )}
+          </div>
         </div>
       );
     }
@@ -252,11 +307,11 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             {msg.tools.map((tool) => (
               <div key={tool.id} className={`tool-pill ${tool.status}`}>
                 {tool.status === "completed" ? (
-                  <CheckCircle2 size={12} />
+                  <CheckCircle2 size={13} />
                 ) : tool.status === "failed" ? (
-                  <XCircle size={12} />
+                  <XCircle size={13} />
                 ) : (
-                  <Wrench size={12} className="spin" />
+                  <LogoLoading size={14} />
                 )}
                 <span className="tool-title">{tool.title}</span>
               </div>
@@ -273,10 +328,23 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             />
           ) : isCurrentStreamingBubble ? (
             <span className="streaming-indicator">
-              <Loader2 size={13} className="spin" /> Thinking...
+              <LogoLoading size={16} /> Thinking...
             </span>
           ) : null}
         </div>
+        {msg.text && !isCurrentStreamingBubble && (
+          <div className="msg-hover-actions assistant">
+            <button
+              type="button"
+              className="msg-action-btn"
+              onClick={() => void handleCopy()}
+              title="Copy toàn bộ câu trả lời (Markdown)"
+            >
+              {copied ? <Check size={11} /> : <Copy size={11} />}
+              <span>{copied ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -307,6 +375,9 @@ function createEmptyThread(
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   workspaceDir,
   provider,
+  isVisible = true,
+  autoApprove = true,
+  newThreadTrigger = 0,
   onProviderChange,
   queuedInlinePrompt,
   queuedContextRef,
@@ -342,6 +413,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [pastedImages, setPastedImages] = useState<PastedImageItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState("");
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  // Per-(provider, workspace) view snapshot so switching Project or Provider never loses running threads!
+  const contextViewsRef = useRef<
+    Record<
+      string,
+      {
+        provider: AgentProvider;
+        workspaceDir: string;
+        openThreadIds: string[];
+        currentSessionId: string;
+        models: AcpModel[];
+        defaultModelId: string;
+        tierName: string;
+        isAuthenticated: boolean;
+        sessions: AcpSessionSummary[];
+        connLabel: string;
+      }
+    >
+  >({});
+  const activeContextKeyRef = useRef<string>("");
+  const lastReconnectSeqRef = useRef<number>(reconnectTrigger);
+  const lastNewThreadSeqRef = useRef<number>(newThreadTrigger);
+  const lastAutoApproveRef = useRef<boolean>(autoApprove);
 
   // Refs for async concurrent ACP event routing without stale closures
   const activeSessionIdRef = useRef<string>("");
@@ -350,6 +447,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const streamingSessionsRef = useRef<Set<string>>(new Set());
   const activeAssistantBySessionRef = useRef<Record<string, string>>({});
   const queueBySessionRef = useRef<Record<string, QueuedPromptItem[]>>({});
+  const editingQueueIdRef = useRef<string | null>(null);
   const replayingSessionsRef = useRef<Set<string>>(new Set());
   const replayAssistantBySessionRef = useRef<Record<string, string | null>>({});
   const replayMsgCountBySessionRef = useRef<Record<string, number>>({});
@@ -624,28 +722,52 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
-  const connectAcp = async (dir: string, targetProvider: AgentProvider = provider) => {
-    // Clear live runtime refs
-    pendingDeltasRef.current = {};
-    if (deltaFlushRafRef.current !== null) {
-      cancelAnimationFrame(deltaFlushRafRef.current);
-      deltaFlushRafRef.current = null;
-    }
-    streamingSessionsRef.current.clear();
-    activeAssistantBySessionRef.current = {};
-    queueBySessionRef.current = {};
-    replayingSessionsRef.current.clear();
-    replayAssistantBySessionRef.current = {};
-    replayMsgCountBySessionRef.current = {};
+  const makeCtxKey = (dir: string, prov: AgentProvider) => `${prov}::${dir}`;
 
+  // Continuously persist active context's view state into contextViewsRef
+  useEffect(() => {
+    const key = activeContextKeyRef.current;
+    if (!key || status !== "ready" || openThreadIds.length === 0) return;
+    const prev = contextViewsRef.current[key];
+    contextViewsRef.current[key] = {
+      provider,
+      workspaceDir,
+      openThreadIds,
+      currentSessionId,
+      models,
+      defaultModelId,
+      tierName,
+      isAuthenticated,
+      sessions,
+      connLabel: prev?.connLabel || `${providerLabel}`,
+    };
+  }, [
+    provider,
+    workspaceDir,
+    status,
+    openThreadIds,
+    currentSessionId,
+    models,
+    defaultModelId,
+    tierName,
+    isAuthenticated,
+    sessions,
+    providerLabel,
+  ]);
+
+  const connectAcp = async (
+    dir: string,
+    targetProvider: AgentProvider = provider,
+    forceRestart = false
+  ) => {
     if (!dir) {
+      activeContextKeyRef.current = "";
       setStatus("idle");
       setIsAuthenticated(true);
       setModels([]);
       setDefaultModelId("");
       setTierName("");
       setCurrentSessionId("");
-      setThreadsById({});
       setOpenThreadIds([]);
       setSessions([]);
       onModelQuotaChange(null);
@@ -653,10 +775,36 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return;
     }
 
-    setStatus("connecting");
+    const ctxKey = makeCtxKey(dir, targetProvider);
+    activeContextKeyRef.current = ctxKey;
     setGlobalError(null);
     setHistoryOpen(false);
     setModelMenuOpen(false);
+
+    // If we already have a live view cached for this (provider, workspace) and not forcing restart,
+    // restore it instantaneously while keeping all other projects/providers running in background!
+    const cached = !forceRestart ? contextViewsRef.current[ctxKey] : undefined;
+    if (cached && cached.openThreadIds.length > 0) {
+      setModels(cached.models);
+      setDefaultModelId(cached.defaultModelId);
+      setTierName(cached.tierName);
+      setIsAuthenticated(cached.isAuthenticated);
+      setOpenThreadIds(cached.openThreadIds);
+      setCurrentSessionId(cached.currentSessionId);
+      activeSessionIdRef.current = cached.currentSessionId;
+      setSessions(cached.sessions);
+      setStatus("ready");
+      onConnectionChange(cached.isAuthenticated, cached.connLabel);
+      try {
+        await acpStart(dir, autoApprove, targetProvider, false);
+        void fetchSessions(dir);
+      } catch {
+        // fallback below if backend process died
+      }
+      return;
+    }
+
+    setStatus("connecting");
     onConnectionChange(
       false,
       targetProvider === "codex"
@@ -666,7 +814,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           : "Connecting agy..."
     );
     try {
-      const info = await acpStart(dir, true, targetProvider);
+      const info = await acpStart(dir, autoApprove, targetProvider, forceRestart);
+      // Guard against stale async completion if user switched away quickly
+      if (activeContextKeyRef.current !== ctxKey) return;
+
       const initModelId = info.currentModelId || info.models[0]?.modelId || "";
       setModels(info.models);
       setDefaultModelId(initModelId);
@@ -685,13 +836,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         size: targetProvider === "codex" ? 272000 : targetProvider === "claude" ? 200000 : 1048576,
       };
 
-      setThreadsById({ [info.sessionId]: initThread });
+      // Merge into global threadsById (never wipe background running threads in other projects/providers!)
+      setThreadsById((prev) => ({
+        ...prev,
+        [info.sessionId]: prev[info.sessionId] && !forceRestart ? prev[info.sessionId] : initThread,
+      }));
       setOpenThreadIds([info.sessionId]);
       setCurrentSessionId(info.sessionId);
       activeSessionIdRef.current = info.sessionId;
       const connLabel = info.authenticated
         ? `${info.agentName} ${info.agentVersion}`.trim()
         : `${info.agentName} (Chưa đăng nhập)`;
+      contextViewsRef.current[ctxKey] = {
+        provider: targetProvider,
+        workspaceDir: dir,
+        openThreadIds: [info.sessionId],
+        currentSessionId: info.sessionId,
+        models: info.models,
+        defaultModelId: initModelId,
+        tierName: info.tierName || "",
+        isAuthenticated: info.authenticated,
+        sessions: [],
+        connLabel,
+      };
       onConnectionChange(info.authenticated, connLabel);
 
       const list = await fetchSessions(dir);
@@ -704,6 +871,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
       }
     } catch (err) {
+      if (activeContextKeyRef.current !== ctxKey) return;
       setStatus("error");
       setIsAuthenticated(false);
       setGlobalError(String(err));
@@ -719,8 +887,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   };
 
   useEffect(() => {
-    void connectAcp(workspaceDir, provider);
-  }, [workspaceDir, reconnectTrigger, provider]);
+    const isReconnect = reconnectTrigger !== lastReconnectSeqRef.current;
+    const isApproveChanged = autoApprove !== lastAutoApproveRef.current;
+    lastReconnectSeqRef.current = reconnectTrigger;
+    lastAutoApproveRef.current = autoApprove;
+    void connectAcp(workspaceDir, provider, isReconnect || isApproveChanged);
+  }, [workspaceDir, reconnectTrigger, provider, autoApprove]);
 
   // Multiplexed ACP event listener — routes updates by payload.sessionId for concurrent threads
   useEffect(() => {
@@ -1005,10 +1177,39 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     };
   }, [flushPendingDeltas, scheduleDeltaFlush, onConnectionChange]);
 
-  // Smooth-free auto-scroll throttled via rAF — avoids macOS WebKit layout thrashing during streaming
-  useEffect(() => {
+  const scrollToBottomNow = useCallback((smooth = false) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const el = messagesContainerRef.current;
+        if (el) {
+          if (smooth) {
+            el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+          } else {
+            el.scrollTop = el.scrollHeight;
+          }
+          setShowScrollBottom(false);
+        }
+      });
+    });
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
     const el = messagesContainerRef.current;
     if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(dist > 140);
+  }, []);
+
+  // Force auto-scroll to bottom when switching thread tabs, finishing history load, or reopening chat panel
+  useEffect(() => {
+    if (!isVisible) return;
+    scrollToBottomNow();
+  }, [currentSessionId, isLoadingHistory, isVisible, scrollToBottomNow]);
+
+  // Smooth-free auto-scroll throttled via rAF — avoids WebKit layout thrashing during streaming
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el || !isVisible) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distFromBottom > 180 && messages.length > 2) return;
     if (scrollRafRef.current !== null) return;
@@ -1018,7 +1219,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
       }
     });
-  }, [currentSessionId, messages.length, messages[messages.length - 1]?.text.length]);
+  }, [isVisible, messages.length, messages[messages.length - 1]?.text.length]);
 
   // Cmd+L explicitly attaches active file + line range and focuses chat input
   useEffect(() => {
@@ -1104,7 +1305,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
       // Auto-drain next queued message for this thread (Antigravity-style follow-up queue)
       const pendingQueue = queueBySessionRef.current[sessionId] || [];
-      if (pendingQueue.length > 0) {
+      if (pendingQueue.length > 0 && pendingQueue[0].id !== editingQueueIdRef.current) {
         const [nextItem, ...rest] = pendingQueue;
         queueBySessionRef.current[sessionId] = rest;
         updateThread(sessionId, (t) => ({
@@ -1208,7 +1409,64 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     enqueueOrSendPrompt(currentSessionId, text, refsSnapshot, filesSnapshot, imgsSnapshot);
   };
 
+  const drainQueueIfIdle = (sessionId: string) => {
+    if (!sessionId || streamingSessionsRef.current.has(sessionId)) return;
+    const curQueue = queueBySessionRef.current[sessionId] || [];
+    if (curQueue.length === 0) return;
+    if (curQueue[0].id === editingQueueIdRef.current) return;
+    const [nextItem, ...rest] = curQueue;
+    queueBySessionRef.current[sessionId] = rest;
+    updateThread(sessionId, (t) => ({ ...t, queue: rest }));
+    void dispatchPromptToSession(sessionId, nextItem);
+  };
+
+  const handleStartEditQueued = (item: QueuedPromptItem) => {
+    editingQueueIdRef.current = item.id;
+    setEditingQueueId(item.id);
+    setEditingQueueText(item.rawPrompt);
+  };
+
+  const handleCancelEditQueued = (sessionId: string) => {
+    editingQueueIdRef.current = null;
+    setEditingQueueId(null);
+    setEditingQueueText("");
+    drainQueueIfIdle(sessionId);
+  };
+
+  const handleSaveEditQueued = (sessionId: string, itemId: string) => {
+    const curQueue = queueBySessionRef.current[sessionId] || [];
+    const target = curQueue.find((q) => q.id === itemId);
+    const trimmed = editingQueueText.trim();
+    editingQueueIdRef.current = null;
+    setEditingQueueId(null);
+    setEditingQueueText("");
+
+    if (!target) return;
+    if (
+      !trimmed &&
+      target.refs.length === 0 &&
+      target.files.length === 0 &&
+      target.images.length === 0
+    ) {
+      handleRemoveQueuedItem(sessionId, itemId);
+      drainQueueIfIdle(sessionId);
+      return;
+    }
+
+    const nextQueue = curQueue.map((q) =>
+      q.id === itemId ? { ...q, rawPrompt: editingQueueText } : q
+    );
+    queueBySessionRef.current[sessionId] = nextQueue;
+    updateThread(sessionId, (t) => ({ ...t, queue: nextQueue }));
+    drainQueueIfIdle(sessionId);
+  };
+
   const handleRemoveQueuedItem = (sessionId: string, itemId: string) => {
+    if (editingQueueIdRef.current === itemId) {
+      editingQueueIdRef.current = null;
+      setEditingQueueId(null);
+      setEditingQueueText("");
+    }
     const nextQueue = (queueBySessionRef.current[sessionId] || []).filter(
       (q) => q.id !== itemId
     );
@@ -1218,6 +1476,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   // Steer: promote this queued message to the front and cancel the current turn so it runs immediately
   const handleSendQueuedNow = async (sessionId: string, itemId: string) => {
+    if (editingQueueIdRef.current === itemId) {
+      handleSaveEditQueued(sessionId, itemId);
+    }
     const curQueue = queueBySessionRef.current[sessionId] || [];
     const target = curQueue.find((q) => q.id === itemId);
     if (!target) return;
@@ -1419,6 +1680,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
+  // Trigger new parallel thread from Command Palette
+  useEffect(() => {
+    if (newThreadTrigger !== lastNewThreadSeqRef.current) {
+      lastNewThreadSeqRef.current = newThreadTrigger;
+      void handleNewSession();
+    }
+  }, [newThreadTrigger]);
+
+  const bgRunningByProvider = useMemo(() => {
+    const active: Record<AgentProvider, boolean> = {
+      antigravity: false,
+      codex: false,
+      claude: false,
+    };
+    for (const ctx of Object.values(contextViewsRef.current)) {
+      if (ctx.openThreadIds.some((sid) => threadsById[sid]?.isStreaming)) {
+        active[ctx.provider] = true;
+      }
+    }
+    return active;
+  }, [threadsById]);
+
   const currentModelObj = models.find((m) => m.modelId === currentModelId);
   const currentModelLabel =
     currentModelObj?.name || (status === "connecting" ? "Connecting..." : "Select Model");
@@ -1475,6 +1758,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             >
               <Sparkles size={11} />
               <span>Antigravity</span>
+              {provider !== "antigravity" && bgRunningByProvider.antigravity && (
+                <span className="provider-bg-dot" title="Đang chạy nền" />
+              )}
             </button>
             <button
               type="button"
@@ -1486,6 +1772,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             >
               <Terminal size={11} />
               <span>Codex</span>
+              {provider !== "codex" && bgRunningByProvider.codex && (
+                <span className="provider-bg-dot" title="Đang chạy nền" />
+              )}
             </button>
             <button
               type="button"
@@ -1497,6 +1786,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             >
               <Bot size={11} />
               <span>Claude</span>
+              {provider !== "claude" && bgRunningByProvider.claude && (
+                <span className="provider-bg-dot" title="Đang chạy nền" />
+              )}
             </button>
           </div>
           <span
@@ -1508,7 +1800,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               className="running-count-pill"
               title={`${runningSessionIds.length} agent thread đang chạy song song`}
             >
-              <Loader2 size={10} className="spin" />
+              <LogoLoading size={12} />
               <span>{runningSessionIds.length} running</span>
             </span>
           )}
@@ -1587,7 +1879,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 <div className="history-popover-list">
                   {historyLoading && sessions.length === 0 ? (
                     <div className="history-empty">
-                      <Loader2 size={13} className="spin" />
+                      <LogoLoading size={15} />
                       <span>Đang tải lịch sử thread...</span>
                     </div>
                   ) : filteredSessions.length === 0 ? (
@@ -1612,7 +1904,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           title={`${sess.title}\n${sess.updatedAt}`}
                         >
                           {isRunning ? (
-                            <Loader2 size={12} className="spin history-item-running-icon" />
+                            <LogoLoading size={14} className="history-item-running-icon" />
                           ) : (
                             <MessageSquare size={12} className="history-item-icon" />
                           )}
@@ -1646,7 +1938,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </button>
           <button
             className="icon-btn"
-            onClick={() => connectAcp(workspaceDir, provider)}
+            onClick={() => void connectAcp(workspaceDir, provider, true)}
             title={
               provider === "codex"
                 ? "Reconnect Codex"
@@ -1675,7 +1967,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 title={t.title}
               >
                 {t.isStreaming ? (
-                  <Loader2 size={10} className="spin thread-tab-spinner" />
+                  <LogoLoading size={13} className="thread-tab-spinner" />
                 ) : t.hasUnreadDone ? (
                   <span className="thread-tab-done-dot" title="Hoàn thành" />
                 ) : null}
@@ -1716,27 +2008,46 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
       {errorMsg && <div className="agent-error">{errorMsg}</div>}
 
-      <div className="agent-messages" ref={messagesContainerRef}>
-        {isLoadingHistory && (
-          <div className="chat-system">
-            <Loader2 size={12} className="spin" style={{ verticalAlign: "-2px", marginRight: 6 }} />
-            Đang tải lịch sử thread...
-          </div>
+      <div className="agent-messages-wrap">
+        <div
+          className="agent-messages"
+          ref={messagesContainerRef}
+          onScroll={handleMessagesScroll}
+        >
+          {isLoadingHistory && (
+            <div className="chat-system">
+              <LogoLoading size={14} className="inline-logo-loading" />
+              Đang tải lịch sử thread...
+            </div>
+          )}
+          {messages.map((msg) => (
+            <ChatMessageRow
+              key={msg.id}
+              msg={msg}
+              workspaceDir={workspaceDir}
+              onOpenFile={onOpenFile}
+              isThoughtOpen={!!expandedThoughts[msg.id]}
+              isCurrentStreamingBubble={
+                isStreaming && activeAssistantBySessionRef.current[currentSessionId] === msg.id
+              }
+              onToggleThought={handleToggleThought}
+              onRetryPrompt={(promptText) => {
+                if (currentSessionId) enqueueOrSendPrompt(currentSessionId, promptText);
+              }}
+            />
+          ))}
+          <div ref={messagesEndRef} />
+        </div>
+        {showScrollBottom && (
+          <button
+            type="button"
+            className={`chat-scroll-bottom-btn ${isStreaming ? "streaming" : ""}`}
+            onClick={() => scrollToBottomNow(true)}
+            title="Cuộn xuống tin nhắn mới nhất"
+          >
+            <ArrowDown size={14} />
+          </button>
         )}
-        {messages.map((msg) => (
-          <ChatMessageRow
-            key={msg.id}
-            msg={msg}
-            workspaceDir={workspaceDir}
-            onOpenFile={onOpenFile}
-            isThoughtOpen={!!expandedThoughts[msg.id]}
-            isCurrentStreamingBubble={
-              isStreaming && activeAssistantBySessionRef.current[currentSessionId] === msg.id
-            }
-            onToggleThought={handleToggleThought}
-          />
-        ))}
-        <div ref={messagesEndRef} />
       </div>
 
       {/* Antigravity-style Queued Follow-Up Messages Tray */}
@@ -1746,38 +2057,100 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             <span>Queued ({activeQueue.length}) — tự động gửi khi lượt hiện tại xong</span>
           </div>
           <div className="queued-tray-list">
-            {activeQueue.map((qItem, idx) => (
-              <div key={qItem.id} className="queued-item">
-                <span className="queued-index">#{idx + 1}</span>
-                <div className="queued-item-body">
-                  <div className="queued-item-text">
-                    {qItem.rawPrompt.trim() || "(Attached files)"}
+            {activeQueue.map((qItem, idx) => {
+              const isEditing = editingQueueId === qItem.id;
+              return (
+                <div
+                  key={qItem.id}
+                  className={`queued-item ${isEditing ? "editing" : ""}`}
+                >
+                  <span className="queued-index">#{idx + 1}</span>
+                  <div className="queued-item-body">
+                    {isEditing ? (
+                      <textarea
+                        className="queued-edit-input"
+                        rows={2}
+                        autoFocus
+                        value={editingQueueText}
+                        onChange={(e) => setEditingQueueText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            handleSaveEditQueued(currentSessionId, qItem.id);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            handleCancelEditQueued(currentSessionId);
+                          }
+                        }}
+                        placeholder="Chỉnh sửa tin nhắn đang chờ... (Enter để lưu, Esc để huỷ)"
+                      />
+                    ) : (
+                      <div
+                        className="queued-item-text"
+                        onDoubleClick={() => handleStartEditQueued(qItem)}
+                        title="Double-click hoặc bấm Sửa để chỉnh tin nhắn"
+                      >
+                        {qItem.rawPrompt.trim() || "(Attached files)"}
+                      </div>
+                    )}
+                    {qItem.attachmentLabels.length > 0 && (
+                      <div className="queued-item-atts">
+                        {qItem.attachmentLabels.join(", ")}
+                      </div>
+                    )}
                   </div>
-                  {qItem.attachmentLabels.length > 0 && (
-                    <div className="queued-item-atts">
-                      {qItem.attachmentLabels.join(", ")}
+                  {isEditing ? (
+                    <div className="queued-edit-actions">
+                      <button
+                        type="button"
+                        className="queued-action-btn save"
+                        onClick={() => handleSaveEditQueued(currentSessionId, qItem.id)}
+                        title="Lưu thay đổi (Enter)"
+                      >
+                        <Check size={11} />
+                        <span>Lưu</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="queued-action-btn remove"
+                        onClick={() => handleCancelEditQueued(currentSessionId)}
+                        title="Huỷ sửa (Esc)"
+                      >
+                        <X size={11} />
+                      </button>
                     </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="queued-action-btn edit"
+                        onClick={() => handleStartEditQueued(qItem)}
+                        title="Chỉnh sửa tin nhắn đang chờ"
+                      >
+                        <Pencil size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="queued-action-btn steer"
+                        onClick={() => void handleSendQueuedNow(currentSessionId, qItem.id)}
+                        title="Dừng lượt hiện tại và gửi tin nhắn này ngay"
+                      >
+                        <CornerDownLeft size={11} />
+                        <span>Gửi ngay</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="queued-action-btn remove"
+                        onClick={() => handleRemoveQueuedItem(currentSessionId, qItem.id)}
+                        title="Xoá khỏi hàng chờ"
+                      >
+                        <X size={11} />
+                      </button>
+                    </>
                   )}
                 </div>
-                <button
-                  type="button"
-                  className="queued-action-btn steer"
-                  onClick={() => void handleSendQueuedNow(currentSessionId, qItem.id)}
-                  title="Dừng lượt hiện tại và gửi tin nhắn này ngay"
-                >
-                  <CornerDownLeft size={11} />
-                  <span>Gửi ngay</span>
-                </button>
-                <button
-                  type="button"
-                  className="queued-action-btn remove"
-                  onClick={() => handleRemoveQueuedItem(currentSessionId, qItem.id)}
-                  title="Xoá khỏi hàng chờ"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

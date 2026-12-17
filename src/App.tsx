@@ -5,9 +5,13 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
+  Columns2,
+  Command as CommandIcon,
   Copy,
   Cpu,
   Edit3,
+  Eye,
   FilePlus,
   Files,
   FolderOpen,
@@ -20,7 +24,10 @@ import {
   RefreshCw,
   Save,
   Search,
+  Settings,
   Sparkles,
+  Table2,
+  TerminalSquare,
   Trash2,
   UserCircle2,
   Wrench,
@@ -34,6 +41,7 @@ import {
   deletePath,
   depsCheck,
   depsInstall,
+  getFileMeta,
   getFileMtime,
   getGitStatus,
   gitChangedFiles,
@@ -64,6 +72,7 @@ import {
   type GitLineHunk,
   type GitStatusSummary,
   type LspDiagnostic,
+  type MediaFileKind,
   type SearchOptions,
   type SearchResponse,
   type SymbolDefinition,
@@ -107,10 +116,36 @@ import {
   type ModelQuotaSummary,
 } from "./components/AgentPanel";
 import { ImageViewer } from "./components/ImageViewer";
+import { MediaViewer } from "./components/MediaViewer";
+import { TerminalPanel } from "./components/TerminalPanel";
+import { CommandPaletteModal, type PaletteCommand } from "./components/CommandPaletteModal";
+import {
+  SettingsModal,
+  DEFAULT_IDE_SETTINGS,
+  type IdeSettings,
+} from "./components/SettingsModal";
+import { ChatMarkdown } from "./components/ChatMarkdown";
+import { CsvViewer } from "./components/CsvViewer";
+
+const IDE_SETTINGS_KEY = "matchbox.ideSettings.v1";
+
+function isMarkdownPath(p: string): boolean {
+  return /\.(md|mdx|markdown)$/i.test(p);
+}
+
+function isCsvPath(p: string): boolean {
+  return /\.(csv|tsv)$/i.test(p);
+}
 
 const IMAGE_FILE_REGEX = /\.(png|jpe?g|webp|gif|bmp|ico|avif|svg|tiff?|heic)$/i;
 function isImageFilePath(path: string): boolean {
   return IMAGE_FILE_REGEX.test(path);
+}
+
+const MEDIA_OR_BINARY_REGEX =
+  /\.(pdf|mp4|m4v|webm|mov|ogv|mkv|avi|mp3|wav|ogg|opus|m4a|aac|flac|ttf|otf|woff2?|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|exe|msi|dmg|apk|wasm|sqlite|db)$/i;
+function isMediaOrBinaryPath(path: string): boolean {
+  return MEDIA_OR_BINARY_REGEX.test(path);
 }
 
 interface OpenTab {
@@ -125,6 +160,10 @@ interface OpenTab {
   imageDataUrl?: string;
   imageMimeType?: string;
   imageSizeBytes?: number;
+  isMediaTab?: boolean;
+  mediaKind?: MediaFileKind;
+  mediaMimeType?: string;
+  mediaSizeBytes?: number;
 }
 
 interface DiffViewState {
@@ -226,8 +265,65 @@ export default function App() {
     const saved = Number(localStorage.getItem(RIGHT_WIDTH_KEY));
     return Number.isFinite(saved) && saved >= 280 && saved <= 900 ? saved : 430;
   });
-  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | "terminal" | null>(null);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [showTerminal, setShowTerminal] = useState(false);
+  const [terminalHeight, setTerminalHeight] = useState<number>(240);
+  const [splitTabPath, setSplitTabPath] = useState<string | null>(null);
+  const [previewModeByPath, setPreviewModeByPath] = useState<Record<string, boolean>>({});
+  const [newThreadSeq, setNewThreadSeq] = useState(0);
+
+  const [extraSettings, setExtraSettings] = useState<{
+    chatFontSize: number;
+    terminalFontSize: number;
+    tabSize: 2 | 4;
+    wordWrap: boolean;
+    autoSaveOnBlur: boolean;
+    autoApproveAgent: boolean;
+  }>(() => {
+    try {
+      const raw = localStorage.getItem(IDE_SETTINGS_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        return {
+          chatFontSize:
+            typeof p.chatFontSize === "number" && p.chatFontSize >= 12 && p.chatFontSize <= 18
+              ? p.chatFontSize
+              : DEFAULT_IDE_SETTINGS.chatFontSize,
+          terminalFontSize:
+            typeof p.terminalFontSize === "number" &&
+            p.terminalFontSize >= 11 &&
+            p.terminalFontSize <= 18
+              ? p.terminalFontSize
+              : DEFAULT_IDE_SETTINGS.terminalFontSize,
+          tabSize: p.tabSize === 4 ? 4 : 2,
+          wordWrap: !!p.wordWrap,
+          autoSaveOnBlur: p.autoSaveOnBlur !== false,
+          autoApproveAgent: p.autoApproveAgent !== false,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      chatFontSize: DEFAULT_IDE_SETTINGS.chatFontSize,
+      terminalFontSize: DEFAULT_IDE_SETTINGS.terminalFontSize,
+      tabSize: DEFAULT_IDE_SETTINGS.tabSize,
+      wordWrap: DEFAULT_IDE_SETTINGS.wordWrap,
+      autoSaveOnBlur: DEFAULT_IDE_SETTINGS.autoSaveOnBlur,
+      autoApproveAgent: DEFAULT_IDE_SETTINGS.autoApproveAgent,
+    };
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(IDE_SETTINGS_KEY, JSON.stringify(extraSettings));
+    } catch {
+      // ignore
+    }
+  }, [extraSettings]);
   const [searchFocusSeq, setSearchFocusSeq] = useState(0);
   const [searchPresetWhere, setSearchPresetWhere] = useState<{
     glob: string;
@@ -364,20 +460,26 @@ export default function App() {
     setAccountQuota(null);
   }, [agentProvider]);
 
-  // Smooth horizontal drag resize for left sidebar and right Antigravity chat panel
+  // Smooth drag resize for left sidebar, right Agent chat panel, and bottom Terminal drawer
   useEffect(() => {
     if (!resizingSide) return;
     const onMouseMove = (e: MouseEvent) => {
       if (resizingSide === "left") {
         const next = Math.max(180, Math.min(520, e.clientX));
         setLeftWidth(next);
-      } else {
+      } else if (resizingSide === "right") {
         const next = Math.max(280, Math.min(window.innerWidth - 360, window.innerWidth - e.clientX));
         setRightWidth(next);
+      } else if (resizingSide === "terminal") {
+        const next = Math.max(
+          130,
+          Math.min(Math.floor(window.innerHeight * 0.65), window.innerHeight - e.clientY - 24)
+        );
+        setTerminalHeight(next);
       }
     };
     const onMouseUp = () => setResizingSide(null);
-    document.body.style.cursor = "col-resize";
+    document.body.style.cursor = resizingSide === "terminal" ? "row-resize" : "col-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
@@ -543,9 +645,9 @@ export default function App() {
       }
 
       const existing = tabs.find((t) => t.path === absPath);
-      if (existing && !(forceText && existing.isImageTab)) {
+      if (existing && !(forceText && (existing.isImageTab || existing.isMediaTab))) {
         setActiveTabPath(absPath);
-        if (!existing.isImageTab) {
+        if (!existing.isImageTab && !existing.isMediaTab) {
           if (line) setJumpTarget({ line, seq: Date.now() });
           void ensureLspForFile(absPath, existing.content, existing.docVersion);
         }
@@ -577,23 +679,74 @@ export default function App() {
           return;
         }
 
-        const res = await readFileText(absPath);
-        const newTab: OpenTab = {
-          path: absPath,
-          name,
-          content: res.content,
-          savedContent: res.content,
-          mtime: res.mtime,
-          version: 1,
-          docVersion: 1,
-        };
-        setTabs((prev) => {
-          const filtered = prev.filter((t) => t.path !== absPath);
-          return [...filtered, newTab];
-        });
-        setActiveTabPath(absPath);
-        if (line) setJumpTarget({ line, seq: Date.now() });
-        void ensureLspForFile(absPath, res.content, 1);
+        if (!forceText && isMediaOrBinaryPath(absPath)) {
+          const meta = await getFileMeta(absPath);
+          const newTab: OpenTab = {
+            path: absPath,
+            name,
+            content: "",
+            savedContent: "",
+            mtime: meta.mtime,
+            version: 1,
+            docVersion: 1,
+            isMediaTab: true,
+            mediaKind: meta.kind,
+            mediaMimeType: meta.mimeType,
+            mediaSizeBytes: meta.sizeBytes,
+          };
+          setTabs((prev) => {
+            const filtered = prev.filter((t) => t.path !== absPath);
+            return [...filtered, newTab];
+          });
+          setActiveTabPath(absPath);
+          return;
+        }
+
+        try {
+          const res = await readFileText(absPath);
+          const normalizedText = res.content.replace(/\r\n/g, "\n");
+          const newTab: OpenTab = {
+            path: absPath,
+            name,
+            content: normalizedText,
+            savedContent: normalizedText,
+            mtime: res.mtime,
+            version: 1,
+            docVersion: 1,
+          };
+          setTabs((prev) => {
+            const filtered = prev.filter((t) => t.path !== absPath);
+            return [...filtered, newTab];
+          });
+          setActiveTabPath(absPath);
+          if (line) setJumpTarget({ line, seq: Date.now() });
+          void ensureLspForFile(absPath, res.content, 1);
+        } catch (textErr) {
+          // Fallback gracefully to MediaViewer for any unknown binary file
+          if (!forceText && String(textErr).toLowerCase().includes("binary")) {
+            const meta = await getFileMeta(absPath);
+            const newTab: OpenTab = {
+              path: absPath,
+              name,
+              content: "",
+              savedContent: "",
+              mtime: meta.mtime,
+              version: 1,
+              docVersion: 1,
+              isMediaTab: true,
+              mediaKind: meta.kind,
+              mediaMimeType: meta.mimeType,
+              mediaSizeBytes: meta.sizeBytes,
+            };
+            setTabs((prev) => {
+              const filtered = prev.filter((t) => t.path !== absPath);
+              return [...filtered, newTab];
+            });
+            setActiveTabPath(absPath);
+            return;
+          }
+          throw textErr;
+        }
       } catch (err) {
         showToast(String(err));
       }
@@ -619,23 +772,41 @@ export default function App() {
 
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
 
-  // Refresh Git gutter when active tab or git state changes
-  const refreshActiveGutter = useCallback(async () => {
-    if (!workspaceDir || !activeTabPath) {
+  // Refresh Git gutter live (uses owning repo root + live buffer so undoing/rolling back clears markers immediately)
+  const activeTabContent =
+    activeTab && !activeTab.isImageTab && !activeTab.isMediaTab ? activeTab.content : undefined;
+
+  const refreshActiveGutter = useCallback(
+    async (liveContent?: string) => {
+      if (!activeTabPath) {
+        setGitHunks([]);
+        return;
+      }
+      const ownerRoot = projects.find((p) => isSubpathOf(activeTabPath, p)) || workspaceDir;
+      if (!ownerRoot) {
+        setGitHunks([]);
+        return;
+      }
+      try {
+        const hunks = await gitFileGutter(ownerRoot, activeTabPath, liveContent);
+        setGitHunks(hunks);
+      } catch {
+        setGitHunks([]);
+      }
+    },
+    [projects, workspaceDir, activeTabPath]
+  );
+
+  useEffect(() => {
+    if (!activeTabPath) {
       setGitHunks([]);
       return;
     }
-    try {
-      const hunks = await gitFileGutter(workspaceDir, activeTabPath);
-      setGitHunks(hunks);
-    } catch {
-      setGitHunks([]);
-    }
-  }, [workspaceDir, activeTabPath]);
-
-  useEffect(() => {
-    void refreshActiveGutter();
-  }, [refreshActiveGutter, gitRefreshSeq]);
+    const timer = window.setTimeout(() => {
+      void refreshActiveGutter(activeTabContent);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [refreshActiveGutter, activeTabPath, activeTabContent, gitRefreshSeq]);
 
   // Debounced Git Blame for current cursor line
   useEffect(() => {
@@ -903,9 +1074,9 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!activeTab || activeTab.isImageTab) return;
+    if (!activeTab || activeTab.isImageTab || activeTab.isMediaTab) return;
     void ensureLspForFile(activeTab.path, activeTab.content, activeTab.docVersion);
-  }, [activeTab?.path, activeTab?.isImageTab, lspServers, ensureLspForFile]);
+  }, [activeTab?.path, activeTab?.isImageTab, activeTab?.isMediaTab, lspServers, ensureLspForFile]);
 
   // Auto-expand the containing project group in the left sidebar when switching active file
   useEffect(() => {
@@ -919,7 +1090,7 @@ export default function App() {
   const saveTabByPath = useCallback(
     async (targetPath: string, silent = false) => {
       const tab = tabs.find((t) => t.path === targetPath);
-      if (!tab || tab.isImageTab || tab.content === tab.savedContent) return;
+      if (!tab || tab.isImageTab || tab.isMediaTab || tab.content === tab.savedContent) return;
       const contentSnapshot = tab.content;
       try {
         const newMtime = await writeFileText(tab.path, contentSnapshot);
@@ -954,9 +1125,9 @@ export default function App() {
   }, [activeTabPath, saveTabByPath]);
 
   const autoSaveActiveFile = useCallback(() => {
-    if (!activeTabPath) return;
+    if (!activeTabPath || !extraSettings.autoSaveOnBlur) return;
     void saveTabByPath(activeTabPath, true);
-  }, [activeTabPath, saveTabByPath]);
+  }, [activeTabPath, extraSettings.autoSaveOnBlur, saveTabByPath]);
   autoSaveRef.current = autoSaveActiveFile;
 
   // Auto-save active file whenever app window loses focus (Sublime save_on_focus_lost)
@@ -966,32 +1137,61 @@ export default function App() {
     return () => window.removeEventListener("blur", onWindowBlur);
   }, [autoSaveActiveFile]);
 
-  const handleEditorChange = useCallback(
-    (nextContent: string) => {
-      if (!activeTabPath) return;
+  const handleTabContentChange = useCallback(
+    (targetPath: string, nextContent: string) => {
       let nextDocVersion = 1;
       setTabs((prev) =>
         prev.map((t) => {
-          if (t.path !== activeTabPath) return t;
+          if (t.path !== targetPath) return t;
           nextDocVersion = t.docVersion + 1;
           return { ...t, content: nextContent, docVersion: nextDocVersion };
         })
       );
 
-      const lspLang = detectLspLanguage(activeTabPath);
+      const lspLang = detectLspLanguage(targetPath);
       if (lspLang && lspServers[lspLang.serverKey]?.status === "ready") {
         if (lspChangeTimerRef.current) {
           window.clearTimeout(lspChangeTimerRef.current);
         }
-        const pathSnapshot = activeTabPath;
+        const pathSnapshot = targetPath;
         const verSnapshot = nextDocVersion;
         lspChangeTimerRef.current = window.setTimeout(() => {
           void lspDidChange(lspLang.serverKey, pathSnapshot, nextContent, verSnapshot);
         }, 220);
       }
     },
-    [activeTabPath, lspServers]
+    [lspServers]
   );
+
+  const handleEditorChange = useCallback(
+    (nextContent: string) => {
+      if (!activeTabPath) return;
+      handleTabContentChange(activeTabPath, nextContent);
+    },
+    [activeTabPath, handleTabContentChange]
+  );
+
+  const toggleSplitEditor = useCallback(() => {
+    if (splitTabPath) {
+      setSplitTabPath(null);
+      return;
+    }
+    const candidate =
+      tabs.find((t) => t.path !== activeTabPath && !t.isImageTab && !t.isMediaTab) ||
+      tabs.find((t) => t.path === activeTabPath && !t.isImageTab && !t.isMediaTab);
+    if (candidate) {
+      setSplitTabPath(candidate.path);
+    } else {
+      showToast("Mở ít nhất 1 file code để chia đôi màn hình");
+    }
+  }, [splitTabPath, tabs, activeTabPath, showToast]);
+
+  // Clear split pane if its tab was closed
+  useEffect(() => {
+    if (splitTabPath && !tabs.some((t) => t.path === splitTabPath)) {
+      setSplitTabPath(null);
+    }
+  }, [splitTabPath, tabs]);
 
   const openGitDiff = async (relPath: string, absPath: string, staged: boolean) => {
     if (!workspaceDir) return;
@@ -1023,55 +1223,82 @@ export default function App() {
     [workspaceDir, showToast]
   );
 
-  const syncOpenTabsFromDisk = useCallback(async () => {
-    void refreshAccountQuota();
-    if (workspaceDir) {
-      setTreeRefreshSeq((n) => n + 1);
-      setGitRefreshSeq((n) => n + 1);
-    }
+  const syncOpenTabsFromDisk = useCallback(
+    async (forceReload = false) => {
+      void refreshAccountQuota();
+      if (workspaceDir) {
+        setTreeRefreshSeq((n) => n + 1);
+        setGitRefreshSeq((n) => n + 1);
+      }
 
-    const updatedTabs = await Promise.all(
-      tabs.map(async (tab) => {
-        const isDirty = tab.content !== tab.savedContent;
-        if (isDirty) return tab;
-        try {
-          const mtime = await getFileMtime(tab.path);
-          if (mtime > tab.mtime) {
-            if (tab.isImageTab) {
-              const freshImg = await readFileImage(tab.path);
+      const updatedTabs = await Promise.all(
+        tabs.map(async (tab) => {
+          const isDirty = tab.content !== tab.savedContent;
+          if (isDirty && !forceReload) return tab;
+          try {
+            const mtime = await getFileMtime(tab.path);
+            if (forceReload || mtime !== tab.mtime) {
+              if (tab.isImageTab) {
+                const freshImg = await readFileImage(tab.path);
+                return {
+                  ...tab,
+                  imageDataUrl: freshImg.dataUrl,
+                  imageMimeType: freshImg.mimeType,
+                  imageSizeBytes: freshImg.sizeBytes,
+                  mtime: freshImg.mtime,
+                  version: tab.version + 1,
+                };
+              }
+              if (tab.isMediaTab) {
+                const freshMeta = await getFileMeta(tab.path);
+                return {
+                  ...tab,
+                  mediaKind: freshMeta.kind,
+                  mediaMimeType: freshMeta.mimeType,
+                  mediaSizeBytes: freshMeta.sizeBytes,
+                  mtime: freshMeta.mtime,
+                  version: tab.version + 1,
+                };
+              }
+              const fresh = await readFileText(tab.path);
+              const normalizedFresh = fresh.content.replace(/\r\n/g, "\n");
+              if (normalizedFresh === tab.content && normalizedFresh === tab.savedContent) {
+                return mtime !== tab.mtime ? { ...tab, mtime: fresh.mtime } : tab;
+              }
+              const nextDocVer = tab.docVersion + 1;
+              const lspLang = detectLspLanguage(tab.path);
+              if (lspLang && lspServers[lspLang.serverKey]?.status === "ready") {
+                void lspDidChange(lspLang.serverKey, tab.path, normalizedFresh, nextDocVer);
+              }
               return {
                 ...tab,
-                imageDataUrl: freshImg.dataUrl,
-                imageMimeType: freshImg.mimeType,
-                imageSizeBytes: freshImg.sizeBytes,
-                mtime: freshImg.mtime,
+                content: normalizedFresh,
+                savedContent: normalizedFresh,
+                mtime: fresh.mtime,
                 version: tab.version + 1,
+                docVersion: nextDocVer,
               };
             }
-            const fresh = await readFileText(tab.path);
-            const nextDocVer = tab.docVersion + 1;
-            const lspLang = detectLspLanguage(tab.path);
-            if (lspLang && lspServers[lspLang.serverKey]?.status === "ready") {
-              void lspDidChange(lspLang.serverKey, tab.path, fresh.content, nextDocVer);
-            }
-            return {
-              ...tab,
-              content: fresh.content,
-              savedContent: fresh.content,
-              mtime: fresh.mtime,
-              version: tab.version + 1,
-              docVersion: nextDocVer,
-            };
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-        return tab;
-      })
-    );
+          return tab;
+        })
+      );
 
-    setTabs(updatedTabs);
-  }, [tabs, workspaceDir, lspServers]);
+      setTabs(updatedTabs);
+    },
+    [tabs, workspaceDir, lspServers]
+  );
+
+  // Refresh open tabs & git status when window regains focus (catches git checkout/restore from terminal)
+  useEffect(() => {
+    const onWindowFocus = () => {
+      void syncOpenTabsFromDisk(false);
+    };
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, [syncOpenTabsFromDisk]);
 
   const handleInlineAgentPrompt = useCallback(
     (instruction: string, selection: CursorSelectionInfo) => {
@@ -1155,9 +1382,21 @@ export default function App() {
       if (!mod) return;
 
       const key = e.key.toLowerCase();
-      if (key === "p" && !e.shiftKey) {
+      if (key === "p" && e.shiftKey) {
+        e.preventDefault();
+        setCommandPaletteVisible((v) => !v);
+      } else if (key === "p" && !e.shiftKey) {
         e.preventDefault();
         if (workspaceDir) setQuickOpenVisible(true);
+      } else if (e.key === "`" || e.code === "Backquote") {
+        e.preventDefault();
+        setShowTerminal((v) => !v);
+      } else if (e.key === "," && !e.shiftKey) {
+        e.preventDefault();
+        setSettingsModalOpen((v) => !v);
+      } else if (e.key === "\\" && !e.shiftKey) {
+        e.preventDefault();
+        toggleSplitEditor();
       } else if (key === "f" && e.shiftKey) {
         e.preventDefault();
         setShowLeft(true);
@@ -1229,6 +1468,258 @@ export default function App() {
     saveActiveFile,
     navigateBack,
     navigateForward,
+    toggleSplitEditor,
+  ]);
+
+  const ideSettings: IdeSettings = useMemo(
+    () => ({
+      themeName,
+      editorFontSize: fontSize,
+      ...extraSettings,
+    }),
+    [themeName, fontSize, extraSettings]
+  );
+
+  const handleIdeSettingsChange = useCallback((next: IdeSettings) => {
+    setThemeName(next.themeName);
+    setFontSize(next.editorFontSize);
+    setExtraSettings({
+      chatFontSize: next.chatFontSize,
+      terminalFontSize: next.terminalFontSize,
+      tabSize: next.tabSize,
+      wordWrap: next.wordWrap,
+      autoSaveOnBlur: next.autoSaveOnBlur,
+      autoApproveAgent: next.autoApproveAgent,
+    });
+  }, []);
+
+  const handleResetSettings = useCallback(() => {
+    handleIdeSettingsChange(DEFAULT_IDE_SETTINGS);
+    showToast("Đã khôi phục cài đặt mặc định");
+  }, [handleIdeSettingsChange, showToast]);
+
+  const splitTab = useMemo(
+    () => (splitTabPath ? tabs.find((t) => t.path === splitTabPath) || null : null),
+    [splitTabPath, tabs]
+  );
+
+  const activeIsMarkdown = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isMarkdownPath(activeTab.path);
+  const activeIsCsv = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isCsvPath(activeTab.path);
+  const activePreviewOn = !!(activeTab && previewModeByPath[activeTab.path]);
+
+  const paletteCommands: PaletteCommand[] = useMemo(() => {
+    const base: PaletteCommand[] = [
+      {
+        id: "goto-file",
+        category: "File",
+        label: "Goto Anything (Mở nhanh file)",
+        shortcut: `${MOD_SYMBOL}P`,
+        keywords: "open file quick",
+        action: () => workspaceDir && setQuickOpenVisible(true),
+      },
+      {
+        id: "add-project",
+        category: "File",
+        label: "Add Project Folder",
+        keywords: "workspace folder",
+        action: () => void addProjectFolder(),
+      },
+      {
+        id: "save-file",
+        category: "File",
+        label: "Save Active File",
+        shortcut: `${MOD_SYMBOL}S`,
+        action: () => void saveActiveFile(),
+      },
+      {
+        id: "toggle-terminal",
+        category: "View",
+        label: showTerminal ? "Hide Integrated Terminal" : "Show Integrated Terminal",
+        shortcut: `${MOD_SYMBOL}\``,
+        keywords: "shell bash powershell console",
+        action: () => setShowTerminal((v) => !v),
+      },
+      {
+        id: "toggle-split",
+        category: "View",
+        label: splitTabPath ? "Close Split Editor" : "Split Editor Side-by-Side",
+        shortcut: `${MOD_SYMBOL}\\`,
+        keywords: "columns pane two",
+        action: () => toggleSplitEditor(),
+      },
+      {
+        id: "toggle-word-wrap",
+        category: "Editor",
+        label: extraSettings.wordWrap ? "Disable Word Wrap" : "Enable Word Wrap",
+        keywords: "wrap lines",
+        action: () =>
+          setExtraSettings((prev) => ({ ...prev, wordWrap: !prev.wordWrap })),
+      },
+      {
+        id: "toggle-left",
+        category: "View",
+        label: showLeft ? "Hide Left Sidebar" : "Show Left Sidebar",
+        shortcut: `${MOD_SYMBOL}B`,
+        action: () => setShowLeft((v) => !v),
+      },
+      {
+        id: "toggle-right",
+        category: "View",
+        label: showRight ? "Hide Agent Panel" : "Show Agent Panel",
+        shortcut: `${MOD_SYMBOL}L`,
+        action: () => setShowRight((v) => !v),
+      },
+      {
+        id: "find-workspace",
+        category: "Search",
+        label: "Find in Workspace (Ripgrep)",
+        shortcut: `${MOD_SYMBOL}${SHIFT_SYMBOL}F`,
+        action: () => {
+          setShowLeft(true);
+          setLeftTab("search");
+          setSearchFocusSeq((n) => n + 1);
+        },
+      },
+      {
+        id: "open-git",
+        category: "Git",
+        label: "Open Git Source Control",
+        shortcut: `${MOD_SYMBOL}${SHIFT_SYMBOL}G`,
+        action: () => {
+          setShowLeft(true);
+          setLeftTab("git");
+          setGitRefreshSeq((n) => n + 1);
+        },
+      },
+      {
+        id: "new-agent-thread",
+        category: "Agent",
+        label: "New Parallel Agent Thread",
+        keywords: "chat session parallel",
+        action: () => {
+          setShowRight(true);
+          setNewThreadSeq((n) => n + 1);
+        },
+      },
+      {
+        id: "provider-antigravity",
+        category: "Agent",
+        label: "Switch Agent Provider → Antigravity",
+        action: () => {
+          setShowRight(true);
+          setAgentProvider("antigravity");
+        },
+      },
+      {
+        id: "provider-codex",
+        category: "Agent",
+        label: "Switch Agent Provider → OpenAI Codex",
+        action: () => {
+          setShowRight(true);
+          setAgentProvider("codex");
+        },
+      },
+      {
+        id: "provider-claude",
+        category: "Agent",
+        label: "Switch Agent Provider → Claude Code",
+        action: () => {
+          setShowRight(true);
+          setAgentProvider("claude");
+        },
+      },
+      {
+        id: "open-settings",
+        category: "Preferences",
+        label: "Open Settings (Cài đặt IDE & Chat)",
+        shortcut: `${MOD_SYMBOL},`,
+        keywords: "font wrap tab approve",
+        action: () => setSettingsModalOpen(true),
+      },
+      {
+        id: "open-setup",
+        category: "Tools",
+        label: "Open Tool Setup (rg, agy, codex, claude, LSP)",
+        action: () => {
+          setSetupModalOpen(true);
+          void refreshDeps();
+        },
+      },
+      {
+        id: "open-account",
+        category: "Tools",
+        label: "Open Account & Quota",
+        action: () => setAccountModalOpen(true),
+      },
+      {
+        id: "reload-lsp",
+        category: "Tools",
+        label: "Restart LSP Language Servers",
+        action: () => {
+          void lspStopAll().then(() => {
+            setLspServers({});
+            showToast("Đã khởi động lại LSP");
+          });
+        },
+      },
+      {
+        id: "zoom-in",
+        category: "View",
+        label: "Zoom In Editor Font",
+        shortcut: `${MOD_SYMBOL}+`,
+        action: () => setFontSize((s) => Math.min(22, s + 1)),
+      },
+      {
+        id: "zoom-out",
+        category: "View",
+        label: "Zoom Out Editor Font",
+        shortcut: `${MOD_SYMBOL}-`,
+        action: () => setFontSize((s) => Math.max(10, s - 1)),
+      },
+    ];
+
+    if (activeTab && (activeIsMarkdown || activeIsCsv)) {
+      base.unshift({
+        id: "toggle-doc-preview",
+        category: "View",
+        label: activePreviewOn
+          ? `Switch ${activeTab.name} to Raw Code`
+          : activeIsMarkdown
+            ? `Open Markdown Preview (${activeTab.name})`
+            : `Open Table Preview (${activeTab.name})`,
+        keywords: "markdown csv table preview",
+        action: () =>
+          setPreviewModeByPath((prev) => ({
+            ...prev,
+            [activeTab.path]: !prev[activeTab.path],
+          })),
+      });
+    }
+
+    for (const t of EDITOR_THEMES) {
+      base.push({
+        id: `theme-${t.id}`,
+        category: "Theme",
+        label: `Color Theme: ${t.label}`,
+        keywords: "color dark light appearance",
+        action: () => setThemeName(t.id),
+      });
+    }
+    return base;
+  }, [
+    workspaceDir,
+    showTerminal,
+    splitTabPath,
+    extraSettings.wordWrap,
+    showLeft,
+    showRight,
+    activeTab,
+    activeIsMarkdown,
+    activeIsCsv,
+    activePreviewOn,
+    saveActiveFile,
+    toggleSplitEditor,
+    showToast,
   ]);
 
   const workspaceName = pathBasename(workspaceDir) || "No Project";
@@ -1239,7 +1730,11 @@ export default function App() {
   const warnCount = activeDiagnostics.filter((d) => d.severity === "warning").length;
 
   return (
-    <div className="ide-shell" data-theme={themeName}>
+    <div
+      className="ide-shell"
+      data-theme={themeName}
+      style={{ "--chat-font-size": `${extraSettings.chatFontSize}px` } as React.CSSProperties}
+    >
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
@@ -1259,6 +1754,15 @@ export default function App() {
             <Search size={13} />
             <span>Goto Anything</span>
             <kbd>{MOD_SYMBOL}P</kbd>
+          </button>
+          <button
+            className="topbar-btn"
+            onClick={() => setCommandPaletteVisible(true)}
+            title={`Command Palette (${MOD_LABEL}+Shift+P)`}
+          >
+            <CommandIcon size={13} />
+            <span>Commands</span>
+            <kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}P</kbd>
           </button>
         </div>
 
@@ -1283,7 +1787,16 @@ export default function App() {
                   : "Kiểm tra & thiết lập công cụ (rg, agy, codex, LSP)"
             }
           >
-            <Wrench size={13} className={depsInstalling ? "spin accent-icon" : missingDepsCount > 0 ? "accent-icon" : "muted-icon"} />
+            {depsInstalling ? (
+              <img
+                src="/mb-logo-app.png"
+                alt=""
+                className="mb-logo-loading"
+                style={{ width: 14, height: 14 }}
+              />
+            ) : (
+              <Wrench size={13} className={missingDepsCount > 0 ? "accent-icon" : "muted-icon"} />
+            )}
             <span>{depsInstalling ? "Installing..." : "Setup"}</span>
             {missingDepsCount > 0 && !depsInstalling && (
               <span className="setup-missing-badge">{missingDepsCount}</span>
@@ -1309,6 +1822,20 @@ export default function App() {
                     ? "Claude"
                     : "Account")}
             </span>
+          </button>
+          <button
+            className={`icon-btn ${showTerminal ? "active" : ""}`}
+            onClick={() => setShowTerminal((v) => !v)}
+            title={`Toggle Integrated Terminal (${MOD_LABEL}+\`)`}
+          >
+            <TerminalSquare size={15} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => setSettingsModalOpen(true)}
+            title={`Cài đặt MatchBoxIDE (${MOD_LABEL}+,)`}
+          >
+            <Settings size={15} />
           </button>
           <button
             className={`icon-btn ${showLeft ? "active" : ""}`}
@@ -1472,7 +1999,7 @@ export default function App() {
                   onOpenFile={(p) => openFile(p)}
                   onGitMutated={(msg) => {
                     if (msg) showToast(msg);
-                    void syncOpenTabsFromDisk();
+                    void syncOpenTabsFromDisk(true);
                   }}
                 />
               )}
@@ -1546,6 +2073,57 @@ export default function App() {
                 </div>
               );
             })}
+            {activeTab && !diffView && !showingFindResults && (
+              <div className="tabbar-actions">
+                {(activeIsMarkdown || activeIsCsv) && (
+                  <button
+                    type="button"
+                    className={`tabbar-action-btn ${activePreviewOn ? "active" : ""}`}
+                    onClick={() =>
+                      setPreviewModeByPath((prev) => ({
+                        ...prev,
+                        [activeTab.path]: !prev[activeTab.path],
+                      }))
+                    }
+                    title={
+                      activePreviewOn
+                        ? "Quay lại chế độ mã nguồn"
+                        : activeIsMarkdown
+                          ? "Xem trước Markdown"
+                          : "Xem dạng bảng CSV/TSV"
+                    }
+                  >
+                    {activePreviewOn ? (
+                      <>
+                        <Code2 size={12} />
+                        <span>Code</span>
+                      </>
+                    ) : activeIsMarkdown ? (
+                      <>
+                        <Eye size={12} />
+                        <span>Preview</span>
+                      </>
+                    ) : (
+                      <>
+                        <Table2 size={12} />
+                        <span>Table</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {!activeTab.isImageTab && !activeTab.isMediaTab && (
+                  <button
+                    type="button"
+                    className={`tabbar-action-btn ${splitTabPath ? "active" : ""}`}
+                    onClick={toggleSplitEditor}
+                    title={`Chia đôi màn hình soạn thảo (${MOD_LABEL}+\\)`}
+                  >
+                    <Columns2 size={12} />
+                    <span>{splitTabPath ? "1 Pane" : "Split"}</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="editor-container">
@@ -1583,27 +2161,115 @@ export default function App() {
                   }}
                   onOpenAsText={(p) => void openFile(p, undefined, undefined, true)}
                 />
-              ) : (
-                <EditorPane
-                  workspaceDir={workspaceDir}
-                  filePath={activeTab.path}
-                  content={activeTab.content}
+              ) : activeTab.isMediaTab ? (
+                <MediaViewer
+                  path={activeTab.path}
+                  name={activeTab.name}
+                  kind={activeTab.mediaKind || "binary"}
+                  mimeType={activeTab.mediaMimeType || "application/octet-stream"}
+                  sizeBytes={activeTab.mediaSizeBytes || 0}
                   version={activeTab.version}
-                  themeName={themeName}
-                  fontSize={fontSize}
-                  jumpTarget={jumpTarget}
-                  gitHunks={gitHunks}
-                  diagnostics={activeDiagnostics}
-                  lspReady={activeLspState?.status === "ready"}
-                  onChange={handleEditorChange}
-                  onSave={saveActiveFile}
-                  onBlurSave={autoSaveActiveFile}
-                  onCursorChange={setCursorInfo}
-                  onInlineAgentPrompt={handleInlineAgentPrompt}
-                  onNavigateToLocation={(p, line) => navigateWithHistory(p, line)}
-                  onShowDefinitions={(symbol, defs) => setDefPicker({ symbol, defs })}
-                  onNotify={showToast}
+                  onRevealInFinder={(p) => void revealInFinder(p)}
+                  onAttachToAgent={(p) => {
+                    setShowRight(true);
+                    setQueuedAttachPath({ path: p, seq: Date.now() });
+                  }}
                 />
+              ) : activePreviewOn && activeIsMarkdown ? (
+                <div className="doc-preview-pane">
+                  <div className="doc-preview-inner">
+                    <ChatMarkdown
+                      text={activeTab.content}
+                      workspaceDir={workspaceDir}
+                      onOpenFile={(p, line) => navigateWithHistory(p, line)}
+                    />
+                  </div>
+                </div>
+              ) : activePreviewOn && activeIsCsv ? (
+                <CsvViewer content={activeTab.content} fileName={activeTab.name} />
+              ) : (
+                <div className={`editor-split-wrap ${splitTab ? "split" : ""}`}>
+                  <div className="editor-split-pane">
+                    <EditorPane
+                      workspaceDir={workspaceDir}
+                      filePath={activeTab.path}
+                      content={activeTab.content}
+                      version={activeTab.version}
+                      themeName={themeName}
+                      fontSize={fontSize}
+                      tabSize={extraSettings.tabSize}
+                      wordWrap={extraSettings.wordWrap}
+                      jumpTarget={jumpTarget}
+                      gitHunks={gitHunks}
+                      diagnostics={activeDiagnostics}
+                      lspReady={activeLspState?.status === "ready"}
+                      onChange={handleEditorChange}
+                      onSave={saveActiveFile}
+                      onBlurSave={autoSaveActiveFile}
+                      onCursorChange={setCursorInfo}
+                      onInlineAgentPrompt={handleInlineAgentPrompt}
+                      onNavigateToLocation={(p, line) => navigateWithHistory(p, line)}
+                      onShowDefinitions={(symbol, defs) => setDefPicker({ symbol, defs })}
+                      onNotify={showToast}
+                    />
+                  </div>
+                  {splitTab && (
+                    <div className="editor-split-pane secondary">
+                      <div className="split-pane-header">
+                        <FileIcon name={splitTab.name} size={13} />
+                        <select
+                          className="split-pane-select"
+                          value={splitTab.path}
+                          onChange={(e) => setSplitTabPath(e.target.value)}
+                        >
+                          {tabs
+                            .filter((t) => !t.isImageTab && !t.isMediaTab)
+                            .map((t) => (
+                              <option key={t.path} value={t.path}>
+                                {t.name}
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => setSplitTabPath(null)}
+                          title="Đóng khung chia đôi"
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                      <div className="split-pane-body">
+                        <EditorPane
+                          workspaceDir={workspaceDir}
+                          filePath={splitTab.path}
+                          content={splitTab.content}
+                          version={splitTab.version}
+                          themeName={themeName}
+                          fontSize={fontSize}
+                          tabSize={extraSettings.tabSize}
+                          wordWrap={extraSettings.wordWrap}
+                          jumpTarget={null}
+                          gitHunks={[]}
+                          diagnostics={diagnosticsMap[splitTab.path] || []}
+                          lspReady={false}
+                          onChange={(nextVal) => handleTabContentChange(splitTab.path, nextVal)}
+                          onSave={() => void saveTabByPath(splitTab.path, false)}
+                          onBlurSave={() => {
+                            if (extraSettings.autoSaveOnBlur) {
+                              void saveTabByPath(splitTab.path, true);
+                            }
+                          }}
+                          onCursorChange={() => {}}
+                          onInlineAgentPrompt={handleInlineAgentPrompt}
+                          onNavigateToLocation={(p, line) => navigateWithHistory(p, line)}
+                          onShowDefinitions={(symbol, defs) => setDefPicker({ symbol, defs })}
+                          onNotify={showToast}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
               )
             ) : (
               <div className="welcome-view">
@@ -1612,11 +2278,13 @@ export default function App() {
                 <p className="welcome-sub">Sublime Adaptive + Git + LSP + Antigravity ACP</p>
                 <div className="shortcut-grid">
                   <div><kbd>{MOD_SYMBOL}P</kbd> Goto Anything (file / file:line)</div>
+                  <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}P</kbd> Command Palette</div>
                   <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}F</kbd> Find in Workspace (Ripgrep)</div>
                   <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}G</kbd> Git Source Control & Diff</div>
+                  <div><kbd>{MOD_SYMBOL}`</kbd> Toggle Integrated Terminal</div>
+                  <div><kbd>{MOD_SYMBOL}\</kbd> Split Editor Side-by-Side</div>
                   <div><kbd>{MOD_SYMBOL}I</kbd> Inline Antigravity Edit</div>
                   <div><kbd>F12</kbd> / <kbd>{MOD_SYMBOL}Click</kbd> Go to Definition (LSP)</div>
-                  <div><kbd>{MOD_SYMBOL}+</kbd> / <kbd>{MOD_SYMBOL}-</kbd> Zoom Font Size</div>
                 </div>
                 <button className="welcome-btn" onClick={addProjectFolder}>
                   <FolderOpen size={14} /> Add Project Folder
@@ -1624,6 +2292,15 @@ export default function App() {
               </div>
             )}
           </div>
+
+          <TerminalPanel
+            open={showTerminal}
+            workspaceDir={workspaceDir}
+            height={terminalHeight}
+            fontSize={extraSettings.terminalFontSize}
+            onClose={() => setShowTerminal(false)}
+            onStartResize={() => setResizingSide("terminal")}
+          />
         </section>
 
         <div
@@ -1640,6 +2317,9 @@ export default function App() {
           <AgentPanel
             workspaceDir={workspaceDir}
             provider={agentProvider}
+            isVisible={showRight}
+            autoApprove={extraSettings.autoApproveAgent}
+            newThreadTrigger={newThreadSeq}
             onProviderChange={setAgentProvider}
             queuedInlinePrompt={queuedInlinePrompt}
             queuedContextRef={queuedContextRef}
@@ -1927,6 +2607,20 @@ export default function App() {
         gitFileMap={gitFileMap}
         onClose={() => setQuickOpenVisible(false)}
         onOpenFile={(p, line) => navigateWithHistory(p, line)}
+      />
+
+      <CommandPaletteModal
+        open={commandPaletteVisible}
+        commands={paletteCommands}
+        onClose={() => setCommandPaletteVisible(false)}
+      />
+
+      <SettingsModal
+        open={settingsModalOpen}
+        settings={ideSettings}
+        onChange={handleIdeSettingsChange}
+        onReset={handleResetSettings}
+        onClose={() => setSettingsModalOpen(false)}
       />
 
       <AccountModal

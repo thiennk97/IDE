@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+export { convertFileSrc };
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -18,6 +19,24 @@ export interface ImageFileContent {
   path: string;
   mimeType: string;
   dataUrl: string;
+  sizeBytes: number;
+  mtime: number;
+}
+
+export type MediaFileKind = "pdf" | "video" | "audio" | "font" | "binary";
+
+export interface FileMetaInfo {
+  path: string;
+  mimeType: string;
+  kind: MediaFileKind;
+  sizeBytes: number;
+  mtime: number;
+}
+
+export interface BinaryFileContent {
+  path: string;
+  mimeType: string;
+  dataBase64: string;
   sizeBytes: number;
   mtime: number;
 }
@@ -266,6 +285,15 @@ export const readFileText = (path: string) => invoke<FileContent>("read_file_tex
 export const readFileImage = (path: string) =>
   invoke<ImageFileContent>("read_file_image", { path });
 
+export const getFileMeta = (path: string) =>
+  invoke<FileMetaInfo>("get_file_meta", { path });
+
+export const readFileBinaryBase64 = (path: string) =>
+  invoke<BinaryFileContent>("read_file_binary_base64", { path });
+
+export const openWithDefaultApp = (path: string) =>
+  invoke<void>("open_with_default_app", { path });
+
 export const writeFileText = (path: string, content: string) =>
   invoke<number>("write_file_text", { path, content });
 
@@ -320,8 +348,12 @@ export const gitDiscardFile = (root: string, relPath: string, untracked: boolean
 export const gitCommit = (root: string, message: string) =>
   invoke<string>("git_commit", { root, message });
 
-export const gitFileGutter = (root: string, absPath: string) =>
-  invoke<GitLineHunk[]>("git_file_gutter", { root, absPath });
+export const gitFileGutter = (root: string, absPath: string, liveContent?: string) =>
+  invoke<GitLineHunk[]>("git_file_gutter", {
+    root,
+    absPath,
+    liveContent: liveContent ?? null,
+  });
 
 export const gitLineBlame = (root: string, absPath: string, line: number) =>
   invoke<GitBlameInfo | null>("git_line_blame", { root, absPath, line });
@@ -362,8 +394,15 @@ export const onLspDiagnostics = (cb: (payload: LspDiagnosticsPayload) => void): 
 export const acpStart = (
   workspaceDir: string,
   autoApprove = true,
-  provider: AgentProvider = "antigravity"
-) => invoke<AcpSessionInfo>("acp_start", { workspaceDir, autoApprove, provider });
+  provider: AgentProvider = "antigravity",
+  forceRestart = false
+) =>
+  invoke<AcpSessionInfo>("acp_start", {
+    workspaceDir,
+    autoApprove,
+    provider,
+    forceRestart,
+  });
 
 export const acpNewSession = (workspaceDir: string) =>
   invoke<AcpSessionInfo>("acp_new_session", { workspaceDir });
@@ -442,3 +481,30 @@ export const onAcpDisconnected = (
   cb: (payload?: AcpDisconnectedPayload) => void
 ): Promise<UnlistenFn> =>
   listen<AcpDisconnectedPayload>("acp-disconnected", (e) => cb(e.payload));
+
+// Integrated PTY Terminal
+export interface TermOutputPayload {
+  id: string;
+  data: string;
+}
+
+export interface TermExitPayload {
+  id: string;
+}
+
+export const termSpawn = (cwd?: string, cols = 100, rows = 24) =>
+  invoke<string>("term_spawn", { cwd: cwd || null, cols, rows });
+
+export const termWrite = (id: string, data: string) =>
+  invoke<void>("term_write", { id, data });
+
+export const termResize = (id: string, cols: number, rows: number) =>
+  invoke<void>("term_resize", { id, cols, rows });
+
+export const termKill = (id: string) => invoke<void>("term_kill", { id });
+
+export const onTermOutput = (cb: (payload: TermOutputPayload) => void): Promise<UnlistenFn> =>
+  listen<TermOutputPayload>("term-output", (e) => cb(e.payload));
+
+export const onTermExit = (cb: (payload: TermExitPayload) => void): Promise<UnlistenFn> =>
+  listen<TermExitPayload>("term-exit", (e) => cb(e.payload));

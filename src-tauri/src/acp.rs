@@ -400,27 +400,88 @@ impl AcpProcess {
     }
 }
 
+fn make_context_key(provider: AgentProvider, workspace_dir: &str) -> String {
+    let norm = workspace_dir
+        .trim()
+        .trim_end_matches(&['/', '\\'][..])
+        .replace('\\', "/");
+    #[cfg(windows)]
+    let norm = norm.to_ascii_lowercase();
+    format!("{}::{}", provider.as_str(), norm)
+}
+
+impl AcpProcess {
+    fn to_session_info(&self) -> AcpSessionInfo {
+        AcpSessionInfo {
+            provider: self.provider.as_str().to_string(),
+            session_id: self.session_id.clone(),
+            models: self.models.clone(),
+            current_model_id: self.default_model_id.clone(),
+            agent_name: self.agent_name.clone(),
+            agent_version: self.agent_version.clone(),
+            tier_name: self.tier_name.clone(),
+            authenticated: self.authenticated,
+            account_email: self.account_email.clone(),
+        }
+    }
+
+    async fn shutdown_async(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+        }
+        self.kill_agy_workers_async().await;
+        let mut pids = self.claude_active_pids.lock().await;
+        for (_, pid) in pids.drain() {
+            crate::deps::kill_pid(pid, false);
+        }
+    }
+
+    fn shutdown_sync(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+        self.kill_agy_workers_sync();
+        if let Ok(mut pids) = self.claude_active_pids.try_lock() {
+            for (_, pid) in pids.drain() {
+                crate::deps::kill_pid(pid, false);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AcpState {
     active_provider: Mutex<AgentProvider>,
-    inner: Mutex<Option<AcpProcess>>,
+    active_key: Mutex<Option<String>>,
+    contexts: Mutex<HashMap<String, AcpProcess>>,
+    session_owners: Mutex<HashMap<String, String>>,
     login_stdin: Mutex<Option<Arc<Mutex<ChildStdin>>>>,
     login_pid: Mutex<Option<u32>>,
 }
 
 impl AcpState {
+    async fn resolve_key(&self, session_id: Option<&str>) -> Option<String> {
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            let owners = self.session_owners.lock().await;
+            if let Some(k) = owners.get(sid) {
+                return Some(k.clone());
+            }
+        }
+        self.active_key.lock().await.clone()
+    }
+
+    async fn register_session(&self, session_id: &str, key: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let mut owners = self.session_owners.lock().await;
+        owners.insert(session_id.to_string(), key.to_string());
+    }
+
     pub fn kill_all_sync(&self) {
-        if let Ok(mut guard) = self.inner.try_lock() {
-            if let Some(mut proc) = guard.take() {
-                if let Some(mut child) = proc.child.take() {
-                    let _ = child.start_kill();
-                }
-                proc.kill_agy_workers_sync();
-                if let Ok(mut pids) = proc.claude_active_pids.try_lock() {
-                    for (_, pid) in pids.drain() {
-                        crate::deps::kill_pid(pid, false);
-                    }
-                }
+        if let Ok(mut map) = self.contexts.try_lock() {
+            for (_, proc) in map.drain() {
+                proc.shutdown_sync();
             }
         }
         if let Ok(mut pid_guard) = self.login_pid.try_lock() {
@@ -1880,37 +1941,64 @@ pub async fn acp_start(
     workspace_dir: String,
     auto_approve: Option<bool>,
     provider: Option<String>,
+    force_restart: Option<bool>,
 ) -> Result<AcpSessionInfo, String> {
     let target_provider = AgentProvider::parse(provider);
+    let approve = auto_approve.unwrap_or(true);
+    let key = make_context_key(target_provider, &workspace_dir);
+    let force = force_restart.unwrap_or(false);
+
     {
         let mut prov_guard = state.active_provider.lock().await;
         *prov_guard = target_provider;
+        let mut key_guard = state.active_key.lock().await;
+        *key_guard = Some(key.clone());
     }
 
-    // Stop existing process if any
-    {
-        let mut guard = state.inner.lock().await;
-        if let Some(mut existing) = guard.take() {
-            if let Some(mut child) = existing.child.take() {
-                let _ = child.kill().await;
+    // Reuse existing live context for this (provider, workspace) so switching projects/providers
+    // never interrupts background streaming threads in other contexts!
+    if !force {
+        let existing_info = {
+            let mut map = state.contexts.lock().await;
+            if let Some(existing) = map.get_mut(&key) {
+                let child_alive = match existing.child.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(None)),
+                    None => true,
+                };
+                if child_alive && existing.auto_approve == approve {
+                    Some(existing.to_session_info())
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            existing.kill_agy_workers_async().await;
-            let mut pids = existing.claude_active_pids.lock().await;
-            for (_, pid) in pids.drain() {
-                crate::deps::kill_pid(pid, false);
-            }
+        };
+        if let Some(info) = existing_info {
+            return Ok(info);
         }
     }
 
-    let approve = auto_approve.unwrap_or(true);
+    // Stop previous process ONLY for this specific (provider, workspace) key
+    let prev = {
+        let mut map = state.contexts.lock().await;
+        map.remove(&key)
+    };
+    if let Some(existing) = prev {
+        existing.shutdown_async().await;
+    }
+
     let (proc, info) = match target_provider {
         AgentProvider::Antigravity => start_antigravity_acp(app, workspace_dir, approve).await?,
         AgentProvider::Codex => start_codex_app_server(app, workspace_dir, approve).await?,
         AgentProvider::Claude => start_claude_session(workspace_dir, approve).await?,
     };
 
-    let mut guard = state.inner.lock().await;
-    *guard = Some(proc);
+    state.register_session(&info.session_id, &key).await;
+    {
+        let mut map = state.contexts.lock().await;
+        map.insert(key, proc);
+    }
 
     Ok(info)
 }
@@ -1937,8 +2025,9 @@ pub async fn acp_new_session(
         thread_models,
         agy_workers,
     ) = {
-        let guard = state.inner.lock().await;
-        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let key = state.resolve_key(None).await.ok_or("Agent not started")?;
+        let map = state.contexts.lock().await;
+        let proc = map.get(&key).ok_or("Agent not started")?;
         (
             proc.provider,
             proc.stdin.clone(),
@@ -2055,9 +2144,10 @@ pub async fn acp_new_session(
         }
     };
 
-    {
-        let mut guard = state.inner.lock().await;
-        if let Some(proc) = guard.as_mut() {
+    if let Some(key) = state.resolve_key(None).await {
+        state.register_session(&info.session_id, &key).await;
+        let mut map = state.contexts.lock().await;
+        if let Some(proc) = map.get_mut(&key) {
             proc.session_id = info.session_id.clone();
         }
     }
@@ -2072,8 +2162,9 @@ pub async fn acp_list_sessions(
     workspace_dir: Option<String>,
 ) -> Result<Vec<AcpSessionSummary>, String> {
     let (provider, stdin, pending, id, default_ws, auto_approve, agy_workers, agy_control_worker) = {
-        let guard = state.inner.lock().await;
-        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let key = state.resolve_key(None).await.ok_or("Agent not started")?;
+        let map = state.contexts.lock().await;
+        let proc = map.get(&key).ok_or("Agent not started")?;
         (
             proc.provider,
             proc.stdin.clone(),
@@ -2229,8 +2320,9 @@ pub async fn acp_load_session(
         claude_started_sessions,
         agy_workers,
     ) = {
-        let guard = state.inner.lock().await;
-        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let key = state.resolve_key(Some(&session_id)).await.ok_or("Agent not started")?;
+        let map = state.contexts.lock().await;
+        let proc = map.get(&key).ok_or("Agent not started")?;
         (
             proc.provider,
             proc.stdin.clone(),
@@ -2319,9 +2411,9 @@ pub async fn acp_load_session(
 
             if turns.is_empty() {
                 let read_id = {
-                    let guard = state.inner.lock().await;
-                    guard
-                        .as_ref()
+                    let key = state.resolve_key(Some(&session_id)).await;
+                    let map = state.contexts.lock().await;
+                    key.and_then(|k| map.get(&k))
                         .map(|p| p.next_id.fetch_add(1, Ordering::SeqCst))
                         .unwrap_or(id + 1)
                 };
@@ -2404,9 +2496,10 @@ pub async fn acp_load_session(
         }
     };
 
-    {
-        let mut guard = state.inner.lock().await;
-        if let Some(proc) = guard.as_mut() {
+    if let Some(key) = state.resolve_key(None).await {
+        state.register_session(&info.session_id, &key).await;
+        let mut map = state.contexts.lock().await;
+        if let Some(proc) = map.get_mut(&key) {
             proc.session_id = info.session_id.clone();
         }
     }
@@ -2551,8 +2644,12 @@ pub async fn acp_prompt(
         claude_active_pids,
         agy_workers,
     ) = {
-        let guard = state.inner.lock().await;
-        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let key = state
+            .resolve_key(session_id.as_deref())
+            .await
+            .ok_or("Agent not started")?;
+        let map = state.contexts.lock().await;
+        let proc = map.get(&key).ok_or("Agent not started")?;
         let sid = session_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| proc.session_id.clone());
@@ -3185,8 +3282,12 @@ pub async fn acp_cancel(
     session_id: Option<String>,
 ) -> Result<(), String> {
     let (provider, stdin, pending, id, target_session_id, active_turns, claude_active_pids, agy_workers) = {
-        let guard = state.inner.lock().await;
-        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let key = state
+            .resolve_key(session_id.as_deref())
+            .await
+            .ok_or("Agent not started")?;
+        let map = state.contexts.lock().await;
+        let proc = map.get(&key).ok_or("Agent not started")?;
         let sid = session_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| proc.session_id.clone());
@@ -3264,8 +3365,12 @@ pub async fn acp_set_model(
     model_id: String,
 ) -> Result<(), String> {
     let (provider, stdin, pending, id, target_session_id, thread_models, agy_workers) = {
-        let mut guard = state.inner.lock().await;
-        let proc = guard.as_mut().ok_or("Agent not started")?;
+        let key = state
+            .resolve_key(session_id.as_deref())
+            .await
+            .ok_or("Agent not started")?;
+        let mut map = state.contexts.lock().await;
+        let proc = map.get_mut(&key).ok_or("Agent not started")?;
         proc.default_model_id = model_id.clone();
         let sid = session_id
             .filter(|s| !s.trim().is_empty())
@@ -3327,8 +3432,11 @@ pub async fn acp_close_session(
     session_id: String,
 ) -> Result<(), String> {
     let (agy_workers, thread_models, claude_active_pids) = {
-        let guard = state.inner.lock().await;
-        let Some(proc) = guard.as_ref() else {
+        let Some(key) = state.resolve_key(Some(&session_id)).await else {
+            return Ok(());
+        };
+        let map = state.contexts.lock().await;
+        let Some(proc) = map.get(&key) else {
             return Ok(());
         };
         (
@@ -3355,21 +3463,25 @@ pub async fn acp_close_session(
             crate::deps::kill_pid(pid, false);
         }
     }
+    {
+        let mut owners = state.session_owners.lock().await;
+        owners.remove(&session_id);
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
-    let mut guard = state.inner.lock().await;
-    if let Some(mut proc) = guard.take() {
-        if let Some(mut child) = proc.child.take() {
-            let _ = child.kill().await;
-        }
-        proc.kill_agy_workers_async().await;
-        let mut pids = proc.claude_active_pids.lock().await;
-        for (_, pid) in pids.drain() {
-            crate::deps::kill_pid(pid, false);
-        }
+    let procs: Vec<AcpProcess> = {
+        let mut map = state.contexts.lock().await;
+        map.drain().map(|(_, p)| p).collect()
+    };
+    for proc in procs {
+        proc.shutdown_async().await;
+    }
+    {
+        let mut owners = state.session_owners.lock().await;
+        owners.clear();
     }
     Ok(())
 }
@@ -3386,8 +3498,10 @@ pub async fn acp_auth_status(
 
     match target {
         AgentProvider::Antigravity => {
-            let guard = state.inner.lock().await;
-            if let Some(proc) = guard.as_ref().filter(|p| p.provider == AgentProvider::Antigravity)
+            let map = state.contexts.lock().await;
+            if let Some(proc) = map
+                .values()
+                .find(|p| p.provider == AgentProvider::Antigravity)
             {
                 return Ok(AuthStatusInfo {
                     provider: "antigravity".to_string(),
@@ -3413,10 +3527,9 @@ pub async fn acp_auth_status(
         }
         AgentProvider::Codex => {
             let live_rpc = {
-                let guard = state.inner.lock().await;
-                guard
-                    .as_ref()
-                    .filter(|p| p.provider == AgentProvider::Codex)
+                let map = state.contexts.lock().await;
+                map.values()
+                    .find(|p| p.provider == AgentProvider::Codex)
                     .and_then(|p| {
                         Some((
                             p.stdin.clone()?,
@@ -3519,21 +3632,18 @@ pub async fn acp_logout(
         None => *state.active_provider.lock().await,
     };
 
-    // Stop active process if it belongs to this provider
-    {
-        let mut guard = state.inner.lock().await;
-        if guard.as_ref().map(|p| p.provider) == Some(target) {
-            if let Some(mut proc) = guard.take() {
-                if let Some(mut child) = proc.child.take() {
-                    let _ = child.kill().await;
-                }
-                proc.kill_agy_workers_async().await;
-                let mut pids = proc.claude_active_pids.lock().await;
-                for (_, pid) in pids.drain() {
-                    crate::deps::kill_pid(pid, false);
-                }
-            }
-        }
+    // Stop all contexts belonging to this provider
+    let to_stop: Vec<AcpProcess> = {
+        let mut map = state.contexts.lock().await;
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, p)| p.provider == target)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    for proc in to_stop {
+        proc.shutdown_async().await;
     }
 
     match target {
@@ -3879,10 +3989,9 @@ pub async fn acp_fetch_quota(
 
     if target == AgentProvider::Codex {
         let live_rpc = {
-            let guard = state.inner.lock().await;
-            guard
-                .as_ref()
-                .filter(|p| p.provider == AgentProvider::Codex)
+            let map = state.contexts.lock().await;
+            map.values()
+                .find(|p| p.provider == AgentProvider::Codex)
                 .and_then(|p| {
                     Some((
                         p.stdin.clone()?,

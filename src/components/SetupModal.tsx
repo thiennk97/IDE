@@ -3,7 +3,6 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
-  Loader2,
   RefreshCw,
   Terminal,
   Wrench,
@@ -82,7 +81,12 @@ export const SetupModal: React.FC<SetupModalProps> = ({
         <div className="setup-modal-body">
           {installing ? (
             <div className="setup-banner running">
-              <Loader2 size={14} className="spin" />
+              <img
+                src="/mb-logo-app.png"
+                alt=""
+                className="mb-logo-loading"
+                style={{ width: 16, height: 16 }}
+              />
               <span>
                 Đang tự động cài đặt{activeDep ? `: ${activeDep.name}` : "..."}
                 {isMac ? " (có thể hiện hộp thoại hỏi quyền macOS nếu cần)" : ""}
@@ -155,7 +159,12 @@ export const SetupModal: React.FC<SetupModalProps> = ({
                       </span>
                     ) : isInstallingThis ? (
                       <span className="setup-status-installing">
-                        <Loader2 size={13} className="spin" />
+                        <img
+                          src="/mb-logo-app.png"
+                          alt=""
+                          className="mb-logo-loading"
+                          style={{ width: 14, height: 14 }}
+                        />
                         <span>Đang cài...</span>
                       </span>
                     ) : dep.canAutoInstall ? (

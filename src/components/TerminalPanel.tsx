@@ -1,0 +1,324 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Terminal as XTerm } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+import { Plus, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
+import { onTermExit, onTermOutput, termKill, termResize, termSpawn, termWrite } from "../lib/tauri";
+import { pathBasename } from "../lib/pathUtils";
+
+interface TerminalPanelProps {
+  open: boolean;
+  workspaceDir: string;
+  height: number;
+  fontSize: number;
+  onClose: () => void;
+  onStartResize: () => void;
+}
+
+interface TermTab {
+  id: string;
+  title: string;
+  cwd: string;
+  exited: boolean;
+}
+
+interface TermInstance {
+  xterm: XTerm;
+  fit: FitAddon;
+  container: HTMLDivElement;
+}
+
+export const TerminalPanel: React.FC<TerminalPanelProps> = ({
+  open,
+  workspaceDir,
+  height,
+  fontSize,
+  onClose,
+  onStartResize,
+}) => {
+  const [tabs, setTabs] = useState<TermTab[]>([]);
+  const [activeId, setActiveId] = useState<string>("");
+  const [spawnError, setSpawnError] = useState<string | null>(null);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const instancesRef = useRef<Record<string, TermInstance>>({});
+  const activeIdRef = useRef<string>("");
+  const fontSizeRef = useRef<number>(fontSize);
+  const pendingOutputRef = useRef<Record<string, string[]>>({});
+
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  useEffect(() => {
+    fontSizeRef.current = fontSize;
+    for (const inst of Object.values(instancesRef.current)) {
+      inst.xterm.options.fontSize = fontSize;
+      try {
+        inst.fit.fit();
+      } catch {
+        // ignore hidden container fit errors
+      }
+    }
+  }, [fontSize]);
+
+  // Global PTY output & exit listeners
+  useEffect(() => {
+    let disposed = false;
+    let unlistenOut: (() => void) | null = null;
+    let unlistenExit: (() => void) | null = null;
+
+    const setup = async () => {
+      const fnOut = await onTermOutput(({ id, data }) => {
+        const inst = instancesRef.current[id];
+        if (inst) {
+          inst.xterm.write(data);
+        } else {
+          const buf = pendingOutputRef.current[id] || (pendingOutputRef.current[id] = []);
+          buf.push(data);
+        }
+      });
+      if (disposed) {
+        fnOut();
+        return;
+      }
+      unlistenOut = fnOut;
+
+      const fnExit = await onTermExit(({ id }) => {
+        const inst = instancesRef.current[id];
+        if (inst) {
+          inst.xterm.writeln("\r\n\x1b[90m[Process exited]\x1b[0m");
+        }
+        setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, exited: true } : t)));
+      });
+      if (disposed) {
+        fnExit();
+        return;
+      }
+      unlistenExit = fnExit;
+    };
+
+    void setup();
+    return () => {
+      disposed = true;
+      unlistenOut?.();
+      unlistenExit?.();
+    };
+  }, []);
+
+  const fitAndSync = (id: string) => {
+    const inst = instancesRef.current[id];
+    if (!inst) return;
+    try {
+      inst.fit.fit();
+      const cols = inst.xterm.cols;
+      const rows = inst.xterm.rows;
+      if (cols > 0 && rows > 0) {
+        void termResize(id, cols, rows);
+      }
+    } catch {
+      // ignore if hidden
+    }
+  };
+
+  const createTerminalTab = async (cwd: string) => {
+    setSpawnError(null);
+    try {
+      const id = await termSpawn(cwd || undefined, 100, 22);
+      const container = document.createElement("div");
+      container.className = "terminal-instance-host";
+      container.style.display = "none";
+
+      const xterm = new XTerm({
+        cursorBlink: true,
+        fontSize: fontSizeRef.current,
+        fontFamily:
+          '"Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas, monospace',
+        lineHeight: 1.3,
+        scrollback: 5000,
+        theme: {
+          background: "#13171e",
+          foreground: "#d8dee9",
+          cursor: "#ff8a4c",
+          selectionBackground: "rgba(102, 153, 204, 0.35)",
+          black: "#1b212a",
+          red: "#ec5f67",
+          green: "#99c794",
+          yellow: "#fac863",
+          blue: "#6699cc",
+          magenta: "#c594c5",
+          cyan: "#5fb3b3",
+          white: "#d8dee9",
+          brightBlack: "#65737e",
+          brightRed: "#f97b58",
+          brightGreen: "#a9dc76",
+          brightYellow: "#ffd866",
+          brightBlue: "#78dce8",
+          brightMagenta: "#ab9df2",
+          brightCyan: "#78dce8",
+          brightWhite: "#ffffff",
+        },
+      });
+      const fit = new FitAddon();
+      xterm.loadAddon(fit);
+      xterm.onData((data) => {
+        void termWrite(id, data);
+      });
+
+      instancesRef.current[id] = { xterm, fit, container };
+      if (stageRef.current) {
+        stageRef.current.appendChild(container);
+        xterm.open(container);
+      }
+
+      const buffered = pendingOutputRef.current[id];
+      if (buffered && buffered.length > 0) {
+        for (const chunk of buffered) xterm.write(chunk);
+        delete pendingOutputRef.current[id];
+      }
+
+      const label = cwd ? pathBasename(cwd) || "shell" : "shell";
+      setTabs((prev) => [...prev, { id, title: label, cwd, exited: false }]);
+      setActiveId(id);
+    } catch (err) {
+      setSpawnError(String(err));
+    }
+  };
+
+  // Auto-spawn first terminal when opened for the first time
+  useEffect(() => {
+    if (open && tabs.length === 0) {
+      void createTerminalTab(workspaceDir);
+    }
+  }, [open]);
+
+  // Show active terminal container, hide others, fit & focus
+  useEffect(() => {
+    if (!open) return;
+    for (const [id, inst] of Object.entries(instancesRef.current)) {
+      const isCur = id === activeId;
+      inst.container.style.display = isCur ? "block" : "none";
+      if (isCur && stageRef.current && !inst.container.parentElement) {
+        stageRef.current.appendChild(inst.container);
+        inst.xterm.open(inst.container);
+      }
+    }
+    if (activeId) {
+      const timer = setTimeout(() => {
+        fitAndSync(activeId);
+        instancesRef.current[activeId]?.xterm.focus();
+      }, 30);
+      return () => clearTimeout(timer);
+    }
+  }, [open, activeId, height]);
+
+  // Fit active terminal on window resize
+  useEffect(() => {
+    if (!open) return;
+    const onResize = () => {
+      if (activeIdRef.current) fitAndSync(activeIdRef.current);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [open]);
+
+  const closeTerminalTab = (id: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const inst = instancesRef.current[id];
+    if (inst) {
+      inst.xterm.dispose();
+      inst.container.remove();
+      delete instancesRef.current[id];
+    }
+    void termKill(id).catch(() => {});
+    setTabs((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (activeIdRef.current === id) {
+        setActiveId(next[next.length - 1]?.id || "");
+      }
+      if (next.length === 0) {
+        onClose();
+      }
+      return next;
+    });
+  };
+
+  const clearActiveTerminal = () => {
+    if (!activeId) return;
+    instancesRef.current[activeId]?.xterm.clear();
+  };
+
+  return (
+    <div
+      className="terminal-drawer"
+      style={{
+        height: open ? `${height}px` : "0px",
+        display: open ? "flex" : "none",
+      }}
+    >
+      <div
+        className="terminal-resizer"
+        onMouseDown={onStartResize}
+        title="Kéo để thay đổi chiều cao Terminal"
+      />
+      <div className="terminal-header">
+        <div className="terminal-tabs">
+          <span className="terminal-header-label">
+            <TerminalIcon size={12} />
+            <span>TERMINAL</span>
+          </span>
+          {tabs.map((t, idx) => (
+            <div
+              key={t.id}
+              className={`terminal-tab ${t.id === activeId ? "active" : ""}`}
+              onClick={() => setActiveId(t.id)}
+              title={t.cwd || t.title}
+            >
+              <span className={`terminal-tab-dot ${t.exited ? "exited" : ""}`} />
+              <span>
+                {t.title} #{idx + 1}
+              </span>
+              <button
+                type="button"
+                className="terminal-tab-close"
+                onClick={(e) => closeTerminalTab(t.id, e)}
+                title="Đóng terminal"
+              >
+                <X size={10} />
+              </button>
+            </div>
+          ))}
+        </div>
+        <div className="terminal-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => void createTerminalTab(workspaceDir)}
+            title="Mở thêm tab Terminal mới"
+          >
+            <Plus size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={clearActiveTerminal}
+            title="Xoá màn hình Terminal"
+          >
+            <Trash2 size={12} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            title="Ẩn Terminal (Ctrl+`)"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+
+      {spawnError && <div className="terminal-error">{spawnError}</div>}
+      <div className="terminal-stage" ref={stageRef} />
+    </div>
+  );
+};
