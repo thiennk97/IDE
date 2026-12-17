@@ -1,0 +1,713 @@
+use ignore::WalkBuilder;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
+use tauri::State;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as AsyncCommand;
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+pub struct SearchState {
+    generation: AtomicU64,
+    active_pid: Mutex<Option<u32>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileContent {
+    pub path: String,
+    pub content: String,
+    pub mtime: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageFileContent {
+    pub path: String,
+    pub mime_type: String,
+    pub data_url: String,
+    pub size_bytes: u64,
+    pub mtime: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResultLine {
+    pub line: usize,
+    pub text: String,
+    pub is_match: bool,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchFileGroup {
+    pub path: String,
+    pub rel_path: String,
+    pub match_count: usize,
+    pub lines: Vec<SearchResultLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub query: String,
+    pub total_matches: usize,
+    pub total_files: usize,
+    pub elapsed_ms: u64,
+    pub truncated: bool,
+    pub cancelled: bool,
+    pub groups: Vec<SearchFileGroup>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusSummary {
+    pub branch: String,
+    pub changed_count: usize,
+}
+
+fn file_mtime_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub fn default_workspace_dir() -> String {
+    std::env::var("HOME")
+        .map(|h| format!("{}/Documents", h))
+        .unwrap_or_else(|_| "/".to_string())
+}
+
+#[tauri::command]
+pub fn list_dir(path: String) -> Result<Vec<FileEntry>, String> {
+    let dir_path = Path::new(&path);
+    let read_dir = fs::read_dir(dir_path).map_err(|e| format!("Failed to read dir: {}", e))?;
+
+    let mut entries: Vec<FileEntry> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == ".DS_Store" {
+            continue;
+        }
+        let full_path = entry.path();
+        let is_dir = full_path.is_dir();
+        entries.push(FileEntry {
+            name,
+            path: full_path.to_string_lossy().to_string(),
+            is_dir,
+        });
+    }
+
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn list_workspace_files(
+    root: String,
+    max_files: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let limit = max_files.unwrap_or(15000);
+    tokio::task::spawn_blocking(move || {
+        let root_path = Path::new(&root);
+        let mut files = Vec::new();
+
+        let walker = WalkBuilder::new(root_path)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != ".git"
+                    && name != "node_modules"
+                    && name != "target"
+                    && name != "vendor"
+                    && name != "tmp"
+                    && name != "log"
+            })
+            .build();
+
+        for result in walker.flatten() {
+            if result.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                if let Ok(rel) = result.path().strip_prefix(root_path) {
+                    files.push(rel.to_string_lossy().to_string());
+                    if files.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        files
+    })
+    .await
+    .map_err(|e| format!("Workspace scan failed: {}", e))
+}
+
+#[tauri::command]
+pub fn read_file_text(path: String) -> Result<FileContent, String> {
+    let p = Path::new(&path);
+    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+    if metadata.len() > 10 * 1024 * 1024 {
+        return Err("File is larger than 10MB".to_string());
+    }
+    let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {}", path, e))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "Binary or non-UTF8 file cannot be opened as text".to_string())?;
+    let mtime = file_mtime_ms(p);
+
+    Ok(FileContent {
+        path,
+        content,
+        mtime,
+    })
+}
+
+fn encode_base64_bytes(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn guess_image_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        _ => "application/octet-stream",
+    }
+}
+
+#[tauri::command]
+pub fn read_file_image(path: String) -> Result<ImageFileContent, String> {
+    let p = Path::new(&path);
+    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+    let size_bytes = metadata.len();
+    if size_bytes > 25 * 1024 * 1024 {
+        return Err("Image file is larger than 25MB".to_string());
+    }
+    let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {}", path, e))?;
+    let mime_type = guess_image_mime(p).to_string();
+    let b64 = encode_base64_bytes(&bytes);
+    let data_url = format!("data:{};base64,{}", mime_type, b64);
+    let mtime = file_mtime_ms(p);
+
+    Ok(ImageFileContent {
+        path,
+        mime_type,
+        data_url,
+        size_bytes,
+        mtime,
+    })
+}
+
+#[tauri::command]
+pub fn write_file_text(path: String, content: String) -> Result<u64, String> {
+    let p = Path::new(&path);
+    fs::write(p, content).map_err(|e| format!("Cannot write {}: {}", path, e))?;
+    Ok(file_mtime_ms(p))
+}
+
+#[tauri::command]
+pub fn get_file_mtime(path: String) -> Result<u64, String> {
+    Ok(file_mtime_ms(Path::new(&path)))
+}
+
+#[tauri::command]
+pub fn create_file(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if p.exists() {
+        return Err(format!("Already exists: {}", path));
+    }
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create parent dirs: {}", e))?;
+    }
+    fs::write(p, "").map_err(|e| format!("Cannot create file: {}", e))
+}
+
+#[tauri::command]
+pub fn create_dir(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if p.exists() {
+        return Err(format!("Already exists: {}", path));
+    }
+    fs::create_dir_all(p).map_err(|e| format!("Cannot create folder: {}", e))
+}
+
+#[tauri::command]
+pub fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
+    let old_p = Path::new(&old_path);
+    let new_p = Path::new(&new_path);
+    if !old_p.exists() {
+        return Err(format!("Path does not exist: {}", old_path));
+    }
+    if new_p.exists() {
+        return Err(format!("Target already exists: {}", new_path));
+    }
+    fs::rename(old_p, new_p).map_err(|e| format!("Cannot rename: {}", e))
+}
+
+#[tauri::command]
+pub fn delete_path(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Ok(());
+    }
+    if p.is_dir() {
+        fs::remove_dir_all(p).map_err(|e| format!("Cannot delete folder: {}", e))
+    } else {
+        fs::remove_file(p).map_err(|e| format!("Cannot delete file: {}", e))
+    }
+}
+
+#[tauri::command]
+pub fn reveal_in_finder(path: String) -> Result<(), String> {
+    Command::new("open")
+        .args(["-R", &path])
+        .spawn()
+        .map_err(|e| format!("Failed opening Finder: {}", e))?;
+    Ok(())
+}
+
+fn resolve_rg() -> String {
+    crate::deps::resolve_rg()
+}
+
+fn byte_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(text.len());
+    let mut idx = clamped;
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    text[..idx].encode_utf16().count()
+}
+
+#[tauri::command]
+pub async fn search_workspace(
+    state: State<'_, SearchState>,
+    root: String,
+    query: String,
+    case_sensitive: bool,
+    use_regex: Option<bool>,
+    whole_word: Option<bool>,
+    include_glob: Option<String>,
+    context_lines: Option<usize>,
+    max_matches: Option<usize>,
+) -> Result<SearchResponse, String> {
+    let started = Instant::now();
+    if query.trim().is_empty() || root.trim().is_empty() {
+        return Ok(SearchResponse {
+            query,
+            total_matches: 0,
+            total_files: 0,
+            elapsed_ms: 0,
+            truncated: false,
+            cancelled: false,
+            groups: Vec::new(),
+        });
+    }
+
+    // Cancel any in-flight search immediately so rapid typing stays 60fps
+    let my_gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut pid_guard = state.active_pid.lock().await;
+        if let Some(old_pid) = pid_guard.take() {
+            let _ = Command::new("kill").args(["-9", &old_pid.to_string()]).output();
+        }
+    }
+
+    let limit = max_matches.unwrap_or(200);
+    let ctx = context_lines.unwrap_or(0).min(3);
+    let per_file_limit = if ctx > 0 { 40 } else { 12 };
+
+    let mut cmd = AsyncCommand::new(resolve_rg());
+    cmd.env("PATH", crate::deps::build_enriched_path());
+    cmd.arg("--json")
+        .arg("--mmap")
+        .arg("--max-columns")
+        .arg("280")
+        .arg("--max-columns-preview")
+        .arg("--max-count")
+        .arg(per_file_limit.to_string())
+        .arg("--max-filesize")
+        .arg("1M")
+        .arg("--glob")
+        .arg("!.git/*")
+        .arg("--glob")
+        .arg("!node_modules/*")
+        .arg("--glob")
+        .arg("!target/*")
+        .arg("--glob")
+        .arg("!vendor/*")
+        .arg("--glob")
+        .arg("!log/*")
+        .arg("--glob")
+        .arg("!tmp/*")
+        .arg("--glob")
+        .arg("!public/assets/*")
+        .arg("--glob")
+        .arg("!coverage/*")
+        .arg("--glob")
+        .arg("!*.min.js")
+        .arg("--glob")
+        .arg("!*.map");
+
+    if !use_regex.unwrap_or(false) {
+        cmd.arg("--fixed-strings");
+    }
+    if !case_sensitive {
+        cmd.arg("--ignore-case");
+    }
+    if whole_word.unwrap_or(false) {
+        cmd.arg("--word-regexp");
+    }
+    if ctx > 0 {
+        cmd.arg("-C").arg(ctx.to_string());
+    }
+    if let Some(globs) = include_glob {
+        for raw_glob in globs.split(',') {
+            let g = raw_glob.trim();
+            if !g.is_empty() {
+                cmd.arg("--glob").arg(g);
+            }
+        }
+    }
+
+    cmd.arg("--")
+        .arg(&query)
+        .arg(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to execute ripgrep: {}", e))?;
+
+    if let Some(pid) = child.id() {
+        let mut pid_guard = state.active_pid.lock().await;
+        *pid_guard = Some(pid);
+    }
+
+    let stdout = child.stdout.take().ok_or("Failed to read ripgrep stdout")?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let root_path = Path::new(&root);
+    let mut groups: Vec<SearchFileGroup> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    let mut total_matches: usize = 0;
+    let mut truncated = false;
+    let mut cancelled = false;
+
+    while let Ok(Some(line)) = reader.next_line().await {
+        if state.generation.load(Ordering::SeqCst) != my_gen {
+            cancelled = true;
+            let _ = child.kill().await;
+            break;
+        }
+
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind != "match" && kind != "context" {
+            continue;
+        }
+
+        let data = &val["data"];
+        let abs_path = data["path"]["text"].as_str().unwrap_or("").to_string();
+        if abs_path.is_empty() {
+            continue;
+        }
+        let line_num = data["line_number"].as_u64().unwrap_or(1) as usize;
+        let raw_text = data["lines"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+
+        let is_match = kind == "match";
+        let ranges: Vec<(usize, usize)> = if is_match {
+            data["submatches"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            let start_b = s["start"].as_u64()? as usize;
+                            let end_b = s["end"].as_u64()? as usize;
+                            Some((
+                                byte_offset_to_utf16(&raw_text, start_b),
+                                byte_offset_to_utf16(&raw_text, end_b),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let idx = if let Some(&existing_idx) = group_index.get(&abs_path) {
+            existing_idx
+        } else {
+            let rel_path = Path::new(&abs_path)
+                .strip_prefix(root_path)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| abs_path.clone());
+            let new_idx = groups.len();
+            groups.push(SearchFileGroup {
+                path: abs_path.clone(),
+                rel_path,
+                match_count: 0,
+                lines: Vec::new(),
+            });
+            group_index.insert(abs_path, new_idx);
+            new_idx
+        };
+
+        let group = &mut groups[idx];
+        // Avoid duplicate line entries if context overlaps adjacent matches
+        if let Some(last) = group.lines.last_mut() {
+            if last.line == line_num {
+                if is_match {
+                    last.is_match = true;
+                    last.ranges = ranges;
+                    group.match_count += 1;
+                    total_matches += 1;
+                }
+                continue;
+            }
+        }
+
+        group.lines.push(SearchResultLine {
+            line: line_num,
+            text: raw_text,
+            is_match,
+            ranges,
+        });
+
+        if is_match {
+            group.match_count += 1;
+            total_matches += 1;
+            if total_matches >= limit {
+                truncated = true;
+                let _ = child.kill().await;
+                break;
+            }
+        }
+    }
+
+    let _ = child.wait().await;
+    {
+        let mut pid_guard = state.active_pid.lock().await;
+        if state.generation.load(Ordering::SeqCst) == my_gen {
+            *pid_guard = None;
+        }
+    }
+
+    let total_files = groups.len();
+    Ok(SearchResponse {
+        query,
+        total_matches,
+        total_files,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        truncated,
+        cancelled,
+        groups,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolDefinition {
+    pub path: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+fn escape_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn find_symbol_definitions(
+    root: String,
+    symbol: String,
+) -> Result<Vec<SymbolDefinition>, String> {
+    let sym = symbol.trim();
+    if sym.len() < 2 || root.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let esc = escape_regex_literal(sym);
+    // Matches definitions across Ruby/Rails, JS/TS/Vue, Python, Rust
+    let pattern = format!(
+        r"(^\s*(def\s+(self\.)?{esc}([\s(\n]|$)|class\s+([\w:]*::)?{esc}\b|module\s+([\w:]*::)?{esc}\b|scope\s+:{esc}\b|(has_many|has_one|belongs_to|delegate)\s+.*:{esc}\b|{esc}\s*=|((export\s+)?(async\s+)?(function|class|interface|type|const|let|var)\s+{esc}\b)|(pub\s+)?(async\s+)?(fn|struct|enum|trait|type)\s+{esc}\b)|\b{esc}\s*:\s*(async\s+)?function\b)",
+        esc = esc
+    );
+
+    let output = AsyncCommand::new(resolve_rg())
+        .env("PATH", crate::deps::build_enriched_path())
+        .arg("--json")
+        .arg("--mmap")
+        .arg("--max-columns")
+        .arg("240")
+        .arg("--max-filesize")
+        .arg("1M")
+        .arg("--glob")
+        .arg("!.git/*")
+        .arg("--glob")
+        .arg("!node_modules/*")
+        .arg("--glob")
+        .arg("!target/*")
+        .arg("--glob")
+        .arg("!vendor/*")
+        .arg("--glob")
+        .arg("!log/*")
+        .arg("--glob")
+        .arg("!tmp/*")
+        .arg("--glob")
+        .arg("!public/assets/*")
+        .arg("--glob")
+        .arg("!spec/*")
+        .arg("--")
+        .arg(&pattern)
+        .arg(&root)
+        .output()
+        .await
+        .map_err(|e| format!("Definition search failed: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let root_path = Path::new(&root);
+    let mut defs = Vec::new();
+
+    for line in stdout.lines() {
+        if defs.len() >= 30 {
+            break;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("match") {
+            continue;
+        }
+        let data = &val["data"];
+        let abs_path = data["path"]["text"].as_str().unwrap_or("").to_string();
+        let rel_path = Path::new(&abs_path)
+            .strip_prefix(root_path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| abs_path.clone());
+        let line_num = data["line_number"].as_u64().unwrap_or(1) as usize;
+        let text = data["lines"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        defs.push(SymbolDefinition {
+            path: abs_path,
+            rel_path,
+            line: line_num,
+            text,
+        });
+    }
+
+    Ok(defs)
+}
+
+#[tauri::command]
+pub fn get_git_status(root: String) -> Result<GitStatusSummary, String> {
+    let output = Command::new("git")
+        .args(["status", "--short", "--branch"])
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("git status failed: {}", e))?;
+
+    if !output.status.success() {
+        return Ok(GitStatusSummary {
+            branch: String::new(),
+            changed_count: 0,
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let header = lines.next().unwrap_or("");
+    let branch = header
+        .strip_prefix("## ")
+        .unwrap_or("")
+        .split("...")
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let changed_count = lines.filter(|l| !l.trim().is_empty()).count();
+
+    Ok(GitStatusSummary {
+        branch,
+        changed_count,
+    })
+}

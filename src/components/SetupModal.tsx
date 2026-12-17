@@ -1,0 +1,204 @@
+import React, { useEffect, useRef } from "react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  Loader2,
+  RefreshCw,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import type { DepStatus } from "../lib/tauri";
+
+interface SetupModalProps {
+  open: boolean;
+  deps: DepStatus[];
+  loading: boolean;
+  installing: boolean;
+  activeDepId: string | null;
+  logs: string[];
+  onClose: () => void;
+  onRefresh: () => void;
+  onInstallIds: (ids: string[]) => void;
+}
+
+export const SetupModal: React.FC<SetupModalProps> = ({
+  open,
+  deps,
+  loading,
+  installing,
+  activeDepId,
+  logs,
+  onClose,
+  onRefresh,
+  onInstallIds,
+}) => {
+  const logEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open && logs.length > 0) {
+      logEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [open, logs]);
+
+  if (!open) return null;
+
+  const missingInstallable = deps.filter((d) => !d.installed && d.canAutoInstall);
+  const missingRequired = deps.filter((d) => d.required && !d.installed);
+  const allInstalled = deps.length > 0 && deps.every((d) => d.installed);
+  const activeDep = deps.find((d) => d.id === activeDepId);
+
+  return (
+    <div className="modal-backdrop" onClick={() => !installing && onClose()}>
+      <div className="setup-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="setup-modal-header">
+          <div className="setup-modal-title">
+            <Wrench size={15} className="accent-icon" />
+            <span>Thiết lập công cụ MatchBoxIDE</span>
+          </div>
+          <div className="setup-modal-header-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onRefresh}
+              disabled={loading || installing}
+              title="Kiểm tra lại công cụ"
+            >
+              <RefreshCw size={13} className={loading ? "spin" : ""} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onClose}
+              title={installing ? "Ẩn cửa sổ (cài đặt vẫn chạy nền)" : "Đóng"}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+
+        <div className="setup-modal-body">
+          {installing ? (
+            <div className="setup-banner running">
+              <Loader2 size={14} className="spin" />
+              <span>
+                Đang tự động cài đặt{activeDep ? `: ${activeDep.name}` : "..."} (có thể hiện hộp thoại
+                hỏi quyền macOS nếu cần)
+              </span>
+            </div>
+          ) : allInstalled ? (
+            <div className="setup-banner ok">
+              <CheckCircle2 size={14} />
+              <span>Tất cả công cụ đã sẵn sàng — MatchBoxIDE đang chạy full tính năng.</span>
+            </div>
+          ) : (
+            <div className="setup-banner warn">
+              <AlertCircle size={14} />
+              <span>
+                {missingRequired.length > 0
+                  ? `Còn thiếu ${missingRequired.length} công cụ bắt buộc (${missingRequired
+                      .map((d) => d.name)
+                      .join(", ")}).`
+                  : `Còn ${missingInstallable.length} công cụ tuỳ chọn chưa cài.`}
+              </span>
+              {missingInstallable.length > 0 && (
+                <button
+                  type="button"
+                  className="setup-install-all-btn"
+                  onClick={() => onInstallIds(missingInstallable.map((d) => d.id))}
+                >
+                  <Download size={12} />
+                  <span>Cài tất cả ({missingInstallable.length})</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="setup-deps-list">
+            {deps.map((dep) => {
+              const isInstallingThis = installing && activeDepId === dep.id;
+              return (
+                <div
+                  key={dep.id}
+                  className={`setup-dep-row ${dep.installed ? "installed" : ""} ${
+                    isInstallingThis ? "installing" : ""
+                  }`}
+                >
+                  <div className="setup-dep-info">
+                    <div className="setup-dep-top">
+                      <span className="setup-dep-name">{dep.name}</span>
+                      <span className={`setup-dep-badge ${dep.required ? "req" : "opt"}`}>
+                        {dep.required ? "Bắt buộc" : "Tuỳ chọn"}
+                      </span>
+                    </div>
+                    <div className="setup-dep-desc">{dep.description}</div>
+                    {dep.installed && dep.resolvedPath && (
+                      <div className="setup-dep-path" title={dep.resolvedPath}>
+                        {dep.resolvedPath}
+                      </div>
+                    )}
+                    {!dep.installed && dep.error && (
+                      <div className="setup-dep-error">{dep.error}</div>
+                    )}
+                    {!dep.installed && !dep.error && (
+                      <div className="setup-dep-hint">{dep.installHint}</div>
+                    )}
+                  </div>
+
+                  <div className="setup-dep-action">
+                    {dep.installed ? (
+                      <span className="setup-status-ok">
+                        <CheckCircle2 size={14} />
+                        <span>Đã cài</span>
+                      </span>
+                    ) : isInstallingThis ? (
+                      <span className="setup-status-installing">
+                        <Loader2 size={13} className="spin" />
+                        <span>Đang cài...</span>
+                      </span>
+                    ) : dep.canAutoInstall ? (
+                      <button
+                        type="button"
+                        className="setup-dep-btn"
+                        disabled={installing}
+                        onClick={() => onInstallIds([dep.id])}
+                      >
+                        <Download size={12} />
+                        <span>Cài ngay</span>
+                      </button>
+                    ) : (
+                      <span className="setup-status-manual">Cần cài tay</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {logs.length > 0 && (
+            <div className="setup-log-box">
+              <div className="setup-log-title">
+                <Terminal size={12} />
+                <span>Log cài đặt trực tiếp</span>
+              </div>
+              <pre className="setup-log-pre">
+                {logs.join("\n")}
+                <div ref={logEndRef} />
+              </pre>
+            </div>
+          )}
+        </div>
+
+        <div className="setup-modal-footer">
+          <span className="setup-footer-note">
+            Công cụ được cài tự động vào <code>~/.matchbox-ide/</code> hoặc <code>~/.local/bin/</code>
+          </span>
+          <button type="button" className="account-btn" onClick={onClose}>
+            {installing ? "Chạy nền" : "Đóng"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

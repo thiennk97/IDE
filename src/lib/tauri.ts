@@ -1,0 +1,434 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface FileContent {
+  path: string;
+  content: string;
+  mtime: number;
+}
+
+export interface ImageFileContent {
+  path: string;
+  mimeType: string;
+  dataUrl: string;
+  sizeBytes: number;
+  mtime: number;
+}
+
+export interface SearchResultLine {
+  line: number;
+  text: string;
+  isMatch: boolean;
+  ranges: [number, number][];
+}
+
+export interface SearchFileGroup {
+  path: string;
+  relPath: string;
+  matchCount: number;
+  lines: SearchResultLine[];
+}
+
+export interface SearchResponse {
+  query: string;
+  totalMatches: number;
+  totalFiles: number;
+  elapsedMs: number;
+  truncated: boolean;
+  cancelled: boolean;
+  groups: SearchFileGroup[];
+}
+
+export interface SymbolDefinition {
+  path: string;
+  relPath: string;
+  line: number;
+  text: string;
+}
+
+export interface SearchOptions {
+  root: string;
+  query: string;
+  caseSensitive?: boolean;
+  useRegex?: boolean;
+  wholeWord?: boolean;
+  includeGlob?: string;
+  contextLines?: number;
+  maxMatches?: number;
+}
+
+export interface GitStatusSummary {
+  branch: string;
+  changedCount: number;
+}
+
+export interface GitChangedFile {
+  path: string;
+  absPath: string;
+  indexStatus: string;
+  worktreeStatus: string;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export interface GitLineHunk {
+  line: number;
+  kind: "added" | "modified" | "deleted";
+}
+
+export interface GitBlameInfo {
+  hash: string;
+  author: string;
+  date: string;
+  summary: string;
+}
+
+export interface LspStatus {
+  language: string;
+  serverName: string;
+  running: boolean;
+}
+
+export interface LspLocation {
+  path: string;
+  line: number;
+  col: number;
+}
+
+export interface LspCompletionItem {
+  label: string;
+  detail?: string;
+  kind?: string;
+  insertText?: string;
+}
+
+export interface LspDiagnostic {
+  fromLine: number;
+  fromCol: number;
+  toLine: number;
+  toCol: number;
+  severity: "error" | "warning" | "info";
+  message: string;
+  source?: string;
+}
+
+export interface LspDiagnosticsPayload {
+  path: string;
+  diagnostics: LspDiagnostic[];
+}
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  window: string;
+  remainingPercent?: number | null;
+  resetTime?: string | null;
+  description?: string | null;
+}
+
+export interface QuotaGroup {
+  name: string;
+  description: string;
+  buckets: QuotaBucket[];
+}
+
+export interface AccountQuotaResponse {
+  description: string;
+  groups: QuotaGroup[];
+}
+
+export type AgentProvider = "antigravity" | "codex" | "claude";
+
+export interface AcpModel {
+  modelId: string;
+  name: string;
+}
+
+export interface AcpSessionInfo {
+  provider: AgentProvider;
+  sessionId: string;
+  models: AcpModel[];
+  currentModelId: string;
+  agentName: string;
+  agentVersion: string;
+  tierName: string;
+  authenticated: boolean;
+  accountEmail: string;
+}
+
+export interface AuthStatusInfo {
+  provider: AgentProvider;
+  authenticated: boolean;
+  plan: string;
+  email: string;
+  detail: string;
+}
+
+export interface AcpSessionSummary {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string;
+}
+
+export interface AcpUpdatePayload {
+  sessionId?: string;
+  update?: {
+    sessionUpdate?: string;
+    content?: { type?: string; text?: string };
+    toolCallId?: string;
+    title?: string;
+    status?: string;
+    kind?: string;
+    rawInput?: unknown;
+    rawOutput?: unknown;
+    used?: number;
+    size?: number;
+    entries?: Array<{ content?: string; status?: string; priority?: string }>;
+    availableCommands?: Array<{ name: string; description?: string }>;
+  };
+}
+
+export interface DepStatus {
+  id: string;
+  name: string;
+  description: string;
+  required: boolean;
+  installed: boolean;
+  resolvedPath?: string | null;
+  canAutoInstall: boolean;
+  installHint: string;
+  error?: string | null;
+}
+
+export interface DepInstallLogPayload {
+  id: string;
+  line: string;
+  stage: "start" | "log" | "done" | "error";
+}
+
+// Dependencies Auto-Setup
+export const depsCheck = (workspaceDir?: string) =>
+  invoke<DepStatus[]>("deps_check", { workspaceDir: workspaceDir || null });
+
+export const depsInstall = (ids: string[], workspaceDir?: string) =>
+  invoke<DepStatus[]>("deps_install", { ids, workspaceDir: workspaceDir || null });
+
+export const onDepsInstallLog = (
+  cb: (payload: DepInstallLogPayload) => void
+): Promise<UnlistenFn> => listen<DepInstallLogPayload>("deps-install-log", (e) => cb(e.payload));
+
+// Workspace & Files
+export const defaultWorkspaceDir = () => invoke<string>("default_workspace_dir");
+
+export interface InlineImageAttachment {
+  mimeType: string;
+  dataBase64: string;
+}
+
+export const pickWorkspaceFolder = async (defaultPath?: string): Promise<string | null> => {
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    defaultPath,
+    title: "Open Folder in MatchBoxIDE",
+  });
+  return typeof selected === "string" ? selected : null;
+};
+
+export const pickFilesToAttach = async (defaultPath?: string): Promise<string[]> => {
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    defaultPath,
+    title: "Attach files or documents to Antigravity",
+  });
+  if (Array.isArray(selected)) return selected;
+  if (typeof selected === "string") return [selected];
+  return [];
+};
+
+export const listDir = (path: string) => invoke<FileEntry[]>("list_dir", { path });
+
+export const listWorkspaceFiles = (root: string, maxFiles = 15000) =>
+  invoke<string[]>("list_workspace_files", { root, maxFiles });
+
+export const readFileText = (path: string) => invoke<FileContent>("read_file_text", { path });
+
+export const readFileImage = (path: string) =>
+  invoke<ImageFileContent>("read_file_image", { path });
+
+export const writeFileText = (path: string, content: string) =>
+  invoke<number>("write_file_text", { path, content });
+
+export const getFileMtime = (path: string) => invoke<number>("get_file_mtime", { path });
+
+export const createFile = (path: string) => invoke<void>("create_file", { path });
+
+export const createDir = (path: string) => invoke<void>("create_dir", { path });
+
+export const renamePath = (oldPath: string, newPath: string) =>
+  invoke<void>("rename_path", { oldPath, newPath });
+
+export const deletePath = (path: string) => invoke<void>("delete_path", { path });
+
+export const revealInFinder = (path: string) => invoke<void>("reveal_in_finder", { path });
+
+export const searchWorkspace = (opts: SearchOptions) =>
+  invoke<SearchResponse>("search_workspace", {
+    root: opts.root,
+    query: opts.query,
+    caseSensitive: opts.caseSensitive ?? false,
+    useRegex: opts.useRegex ?? false,
+    wholeWord: opts.wholeWord ?? false,
+    includeGlob: opts.includeGlob || null,
+    contextLines: opts.contextLines ?? 0,
+    maxMatches: opts.maxMatches ?? 200,
+  });
+
+export const findSymbolDefinitions = (root: string, symbol: string) =>
+  invoke<SymbolDefinition[]>("find_symbol_definitions", { root, symbol });
+
+export const getGitStatus = (root: string) => invoke<GitStatusSummary>("get_git_status", { root });
+
+// Git Operations
+export const gitChangedFiles = (root: string) =>
+  invoke<GitChangedFile[]>("git_changed_files", { root });
+
+export const gitFileDiff = (root: string, relPath: string, staged: boolean) =>
+  invoke<string>("git_file_diff", { root, relPath, staged });
+
+export const gitStageFile = (root: string, relPath: string) =>
+  invoke<void>("git_stage_file", { root, relPath });
+
+export const gitUnstageFile = (root: string, relPath: string) =>
+  invoke<void>("git_unstage_file", { root, relPath });
+
+export const gitStageAll = (root: string) => invoke<void>("git_stage_all", { root });
+
+export const gitDiscardFile = (root: string, relPath: string, untracked: boolean) =>
+  invoke<void>("git_discard_file", { root, relPath, untracked });
+
+export const gitCommit = (root: string, message: string) =>
+  invoke<string>("git_commit", { root, message });
+
+export const gitFileGutter = (root: string, absPath: string) =>
+  invoke<GitLineHunk[]>("git_file_gutter", { root, absPath });
+
+export const gitLineBlame = (root: string, absPath: string, line: number) =>
+  invoke<GitBlameInfo | null>("git_line_blame", { root, absPath, line });
+
+// LSP Operations
+export const lspStart = (workspaceDir: string, language: string) =>
+  invoke<LspStatus>("lsp_start", { workspaceDir, language });
+
+export const lspDidOpen = (
+  language: string,
+  path: string,
+  languageId: string,
+  text: string,
+  version: number
+) => invoke<void>("lsp_did_open", { language, path, languageId, text, version });
+
+export const lspDidChange = (language: string, path: string, text: string, version: number) =>
+  invoke<void>("lsp_did_change", { language, path, text, version });
+
+export const lspDidSave = (language: string, path: string) =>
+  invoke<void>("lsp_did_save", { language, path });
+
+export const lspHover = (language: string, path: string, line: number, character: number) =>
+  invoke<string | null>("lsp_hover", { language, path, line, character });
+
+export const lspDefinition = (language: string, path: string, line: number, character: number) =>
+  invoke<LspLocation | null>("lsp_definition", { language, path, line, character });
+
+export const lspCompletion = (language: string, path: string, line: number, character: number) =>
+  invoke<LspCompletionItem[]>("lsp_completion", { language, path, line, character });
+
+export const lspStopAll = () => invoke<void>("lsp_stop_all");
+
+export const onLspDiagnostics = (cb: (payload: LspDiagnosticsPayload) => void): Promise<UnlistenFn> =>
+  listen<LspDiagnosticsPayload>("lsp-diagnostics", (e) => cb(e.payload));
+
+// Agent ACP / Codex Operations
+export const acpStart = (
+  workspaceDir: string,
+  autoApprove = true,
+  provider: AgentProvider = "antigravity"
+) => invoke<AcpSessionInfo>("acp_start", { workspaceDir, autoApprove, provider });
+
+export const acpNewSession = (workspaceDir: string) =>
+  invoke<AcpSessionInfo>("acp_new_session", { workspaceDir });
+
+export const acpListSessions = (workspaceDir?: string) =>
+  invoke<AcpSessionSummary[]>("acp_list_sessions", {
+    workspaceDir: workspaceDir || null,
+  });
+
+export const acpLoadSession = (workspaceDir: string, sessionId: string) =>
+  invoke<AcpSessionInfo>("acp_load_session", { workspaceDir, sessionId });
+
+export const acpPrompt = (
+  prompt: string,
+  attachedPaths?: string[],
+  inlineImages?: InlineImageAttachment[],
+  sessionId?: string
+) =>
+  invoke<Record<string, unknown>>("acp_prompt", {
+    sessionId: sessionId || null,
+    prompt,
+    attachedPaths: attachedPaths && attachedPaths.length > 0 ? attachedPaths : null,
+    inlineImages: inlineImages && inlineImages.length > 0 ? inlineImages : null,
+  });
+
+export const acpCancel = (sessionId?: string) =>
+  invoke<void>("acp_cancel", { sessionId: sessionId || null });
+
+export const acpSetModel = (modelId: string, sessionId?: string) =>
+  invoke<void>("acp_set_model", { sessionId: sessionId || null, modelId });
+
+export const acpStop = () => invoke<void>("acp_stop");
+
+export const acpLogout = (provider?: AgentProvider) =>
+  invoke<void>("acp_logout", { provider: provider || null });
+
+export const acpLogin = (
+  noBrowser = false,
+  provider?: AgentProvider,
+  codexMode?: "chatgpt" | "device" | "apiKey" | "claude" | "console",
+  apiKey?: string
+) =>
+  invoke<string>("acp_login", {
+    noBrowser,
+    provider: provider || null,
+    codexMode: codexMode || null,
+    apiKey: apiKey || null,
+  });
+
+export const acpAuthStatus = (provider?: AgentProvider) =>
+  invoke<AuthStatusInfo>("acp_auth_status", { provider: provider || null });
+
+export const acpSubmitLoginCode = (code: string) =>
+  invoke<void>("acp_submit_login_code", { code });
+
+export const acpCancelLogin = () => invoke<void>("acp_cancel_login");
+
+export const acpFetchQuota = (provider?: AgentProvider) =>
+  invoke<AccountQuotaResponse>("acp_fetch_quota", { provider: provider || null });
+
+export const onAcpAuthLog = (cb: (line: string) => void): Promise<UnlistenFn> =>
+  listen<string>("acp-auth-log", (e) => cb(e.payload));
+
+export const onAcpUpdate = (cb: (payload: AcpUpdatePayload) => void): Promise<UnlistenFn> =>
+  listen<AcpUpdatePayload>("acp-update", (e) => cb(e.payload));
+
+export const onAcpDisconnected = (cb: () => void): Promise<UnlistenFn> =>
+  listen("acp-disconnected", () => cb());

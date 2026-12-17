@@ -1,0 +1,755 @@
+import { type Extension } from "@codemirror/state";
+import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { tags as t } from "@lezer/highlight";
+import { EditorView } from "@codemirror/view";
+import { javascript } from "@codemirror/lang-javascript";
+import { html } from "@codemirror/lang-html";
+import { css } from "@codemirror/lang-css";
+import { sass } from "@codemirror/lang-sass";
+import { vue } from "@codemirror/lang-vue";
+import { json } from "@codemirror/lang-json";
+import { markdown } from "@codemirror/lang-markdown";
+import { python } from "@codemirror/lang-python";
+import { rust } from "@codemirror/lang-rust";
+import { sql } from "@codemirror/lang-sql";
+import { yaml } from "@codemirror/lang-yaml";
+import { ruby } from "@codemirror/legacy-modes/mode/ruby";
+import { shell } from "@codemirror/legacy-modes/mode/shell";
+import { go } from "@codemirror/legacy-modes/mode/go";
+import { swift } from "@codemirror/legacy-modes/mode/swift";
+import { c, cpp, csharp, java, kotlin, objectiveC } from "@codemirror/legacy-modes/mode/clike";
+import { dockerFile } from "@codemirror/legacy-modes/mode/dockerfile";
+import { toml } from "@codemirror/legacy-modes/mode/toml";
+import { diff } from "@codemirror/legacy-modes/mode/diff";
+import { xml } from "@codemirror/legacy-modes/mode/xml";
+import { nginx } from "@codemirror/legacy-modes/mode/nginx";
+import { lua } from "@codemirror/legacy-modes/mode/lua";
+import { perl } from "@codemirror/legacy-modes/mode/perl";
+
+export type EditorThemeName =
+  | "mariana"
+  | "monokai"
+  | "one-dark"
+  | "tokyo-night"
+  | "dracula";
+
+export interface EditorThemeOption {
+  id: EditorThemeName;
+  label: string;
+  swatches: [string, string, string];
+}
+
+export const EDITOR_THEMES: EditorThemeOption[] = [
+  { id: "mariana", label: "Mariana", swatches: ["#303841", "#f9ae58", "#6699cc"] },
+  { id: "monokai", label: "Monokai", swatches: ["#272822", "#a6e22e", "#f92672"] },
+  { id: "one-dark", label: "One Dark Pro", swatches: ["#282c34", "#61afef", "#c678dd"] },
+  { id: "tokyo-night", label: "Tokyo Night", swatches: ["#1a1b26", "#7aa2f7", "#bb9af7"] },
+  { id: "dracula", label: "Dracula", swatches: ["#282a36", "#ff79c6", "#50fa7b"] },
+];
+
+export function isEditorThemeName(value: string | null): value is EditorThemeName {
+  return EDITOR_THEMES.some((t) => t.id === value);
+}
+
+export interface LspLanguageInfo {
+  serverKey: "ruby" | "typescript";
+  languageId: string;
+}
+
+export function detectLspLanguage(filePath: string): LspLanguageInfo | null {
+  const lower = filePath.toLowerCase();
+  const name = lower.split("/").pop() || "";
+
+  if (
+    lower.endsWith(".rb") ||
+    lower.endsWith(".rake") ||
+    lower.endsWith(".gemspec") ||
+    lower.endsWith(".ru") ||
+    name === "gemfile" ||
+    name === "rakefile"
+  ) {
+    return { serverKey: "ruby", languageId: "ruby" };
+  }
+  if (lower.endsWith(".tsx")) return { serverKey: "typescript", languageId: "typescriptreact" };
+  if (lower.endsWith(".ts")) return { serverKey: "typescript", languageId: "typescript" };
+  if (lower.endsWith(".jsx")) return { serverKey: "typescript", languageId: "javascriptreact" };
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
+    return { serverKey: "typescript", languageId: "javascript" };
+  }
+  return null;
+}
+
+// Forgiving HTML + Embedded Ruby (ERB) tokenizer — handles <%= ... %> inside HTML attributes cleanly with zero false error highlights
+const erbStreamParser = StreamLanguage.define<{
+  inErb: boolean;
+  inErbComment: boolean;
+  inHtmlComment: boolean;
+  inTag: boolean;
+  expectTagName: boolean;
+  inAttrQuote: string | null;
+  rubyState: unknown;
+}>({
+  name: "erb",
+  startState(indentUnit) {
+    return {
+      inErb: false,
+      inErbComment: false,
+      inHtmlComment: false,
+      inTag: false,
+      expectTagName: false,
+      inAttrQuote: null,
+      rubyState: ruby.startState ? ruby.startState(indentUnit) : {},
+    };
+  },
+  token(stream, state) {
+    // ERB comment <%# ... %>
+    if (state.inErbComment) {
+      while (!stream.eol()) {
+        if (stream.match(/^-?%>/)) {
+          state.inErbComment = false;
+          return "comment";
+        }
+        stream.next();
+      }
+      return "comment";
+    }
+
+    // HTML comment <!-- ... -->
+    if (state.inHtmlComment) {
+      while (!stream.eol()) {
+        if (stream.match(/^-->/)) {
+          state.inHtmlComment = false;
+          return "comment";
+        }
+        stream.next();
+      }
+      return "comment";
+    }
+
+    // Inside Ruby <% ... %>
+    if (state.inErb) {
+      if (stream.match(/^-?%>/)) {
+        state.inErb = false;
+        return "meta";
+      }
+      const start = stream.pos;
+      const tok = ruby.token(stream, state.rubyState as never);
+      const consumed = stream.string.slice(start, stream.pos);
+      const closeIdx = consumed.search(/-?%>/);
+      if (closeIdx > 0) {
+        stream.backUp(consumed.length - closeIdx);
+      } else if (closeIdx === 0) {
+        stream.backUp(consumed.length);
+        stream.match(/^-?%>/);
+        state.inErb = false;
+        return "meta";
+      }
+      if (tok === "tag") return "typeName";
+      if (tok === "error") return null;
+      return tok;
+    }
+
+    // Enter ERB comment or code anywhere (even inside HTML attribute strings!)
+    if (stream.match(/^<%#/)) {
+      state.inErbComment = true;
+      return "comment";
+    }
+    if (stream.match(/^<%[=-]?/)) {
+      state.inErb = true;
+      state.rubyState = ruby.startState ? ruby.startState(2) : {};
+      return "meta";
+    }
+
+    // Inside HTML attribute string "..." or '...'
+    if (state.inAttrQuote) {
+      const q = state.inAttrQuote;
+      while (!stream.eol()) {
+        if (stream.peek() === "<" && stream.match(/^<%/, false)) {
+          return "string";
+        }
+        const ch = stream.next();
+        if (ch === q) {
+          state.inAttrQuote = null;
+          return "string";
+        }
+      }
+      return "string";
+    }
+
+    // Inside HTML tag <div class="...">
+    if (state.inTag) {
+      if (stream.eatSpace()) return null;
+      if (state.expectTagName) {
+        state.expectTagName = false;
+        if (stream.match(/^[a-zA-Z][\w:-]*/)) {
+          return "tagName";
+        }
+      }
+      if (stream.match(/^\/?>/)) {
+        state.inTag = false;
+        return "bracket";
+      }
+      const ch = stream.peek();
+      if (ch === '"' || ch === "'") {
+        stream.next();
+        state.inAttrQuote = ch;
+        return "string";
+      }
+      if (stream.eat("=")) {
+        return "operator";
+      }
+      if (stream.match(/^[a-zA-Z_@:][\w.:-]*/)) {
+        return "attributeName";
+      }
+      stream.next();
+      return null;
+    }
+
+    // HTML outside tag
+    if (stream.match(/^<!--/)) {
+      state.inHtmlComment = true;
+      return "comment";
+    }
+    if (stream.match(/^<!DOCTYPE\b[^>]*>/i)) {
+      return "meta";
+    }
+    if (stream.match(/^<\/?/)) {
+      state.inTag = true;
+      state.expectTagName = true;
+      return "bracket";
+    }
+
+    // Plain HTML text until next <
+    stream.eatWhile(/[^<]/);
+    return null;
+  },
+});
+
+// Enhanced Ruby wrapper: map Capitalized constants from "tag" -> "typeName" and suppress harsh error bg
+const enhancedRubyLanguage = StreamLanguage.define({
+  ...ruby,
+  token(stream, state) {
+    const tok = ruby.token(stream, state);
+    if (tok === "tag") return "typeName";
+    if (tok === "error") return null;
+    return tok;
+  },
+});
+
+export function detectLanguageExtension(filePath: string): Extension[] {
+  const lower = filePath.toLowerCase();
+  const name = lower.split("/").pop() || "";
+
+  if (
+    lower.endsWith(".rb") ||
+    lower.endsWith(".rake") ||
+    lower.endsWith(".gemspec") ||
+    lower.endsWith(".ru") ||
+    lower.endsWith(".jbuilder") ||
+    name === "gemfile" ||
+    name === "rakefile" ||
+    name === "capfile"
+  ) {
+    return [enhancedRubyLanguage];
+  }
+  if (lower.endsWith(".erb")) return [erbStreamParser];
+  if (lower.endsWith(".vue")) return [vue()];
+  if (lower.endsWith(".ts")) return [javascript({ typescript: true })];
+  if (lower.endsWith(".tsx")) return [javascript({ typescript: true, jsx: true })];
+  if (lower.endsWith(".jsx")) return [javascript({ jsx: true })];
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
+    return [javascript()];
+  }
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return [html()];
+  if (lower.endsWith(".scss")) return [sass()];
+  if (lower.endsWith(".sass")) return [sass({ indented: true })];
+  if (lower.endsWith(".css")) return [css()];
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return [json()];
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return [markdown()];
+  if (lower.endsWith(".py")) return [python()];
+  if (lower.endsWith(".rs")) return [rust()];
+  if (lower.endsWith(".sql")) return [sql()];
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return [yaml()];
+  if (lower.endsWith(".go")) return [StreamLanguage.define(go)];
+  if (lower.endsWith(".swift")) return [StreamLanguage.define(swift)];
+  if (lower.endsWith(".java")) return [StreamLanguage.define(java)];
+  if (lower.endsWith(".kt") || lower.endsWith(".kts")) return [StreamLanguage.define(kotlin)];
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return [StreamLanguage.define(c)];
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".hpp")) {
+    return [StreamLanguage.define(cpp)];
+  }
+  if (lower.endsWith(".m") || lower.endsWith(".mm")) return [StreamLanguage.define(objectiveC)];
+  if (lower.endsWith(".cs")) return [StreamLanguage.define(csharp)];
+  if (name === "dockerfile" || lower.endsWith(".dockerfile")) {
+    return [StreamLanguage.define(dockerFile)];
+  }
+  if (lower.endsWith(".toml")) return [StreamLanguage.define(toml)];
+  if (lower.endsWith(".diff") || lower.endsWith(".patch")) return [StreamLanguage.define(diff)];
+  if (lower.endsWith(".xml") || lower.endsWith(".svg") || lower.endsWith(".plist")) {
+    return [StreamLanguage.define(xml)];
+  }
+  if (lower.endsWith(".conf") || name.includes("nginx")) return [StreamLanguage.define(nginx)];
+  if (lower.endsWith(".lua")) return [StreamLanguage.define(lua)];
+  if (lower.endsWith(".pl") || lower.endsWith(".pm")) return [StreamLanguage.define(perl)];
+  if (
+    lower.endsWith(".sh") ||
+    lower.endsWith(".zsh") ||
+    lower.endsWith(".bash") ||
+    name === ".zshrc" ||
+    name === ".bashrc" ||
+    name === ".env" ||
+    name.startsWith(".env.")
+  ) {
+    return [StreamLanguage.define(shell)];
+  }
+  return [];
+}
+
+export function detectLanguageLabel(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  const name = lower.split("/").pop() || "";
+  if (
+    lower.endsWith(".rb") ||
+    lower.endsWith(".rake") ||
+    lower.endsWith(".ru") ||
+    lower.endsWith(".jbuilder") ||
+    name === "gemfile" ||
+    name === "rakefile"
+  ) {
+    return "Ruby";
+  }
+  if (lower.endsWith(".erb")) return "Ruby (ERB)";
+  if (lower.endsWith(".vue")) return "Vue";
+  if (lower.endsWith(".tsx")) return "TypeScript JSX";
+  if (lower.endsWith(".ts")) return "TypeScript";
+  if (lower.endsWith(".jsx")) return "JavaScript JSX";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "JavaScript";
+  if (lower.endsWith(".scss")) return "SCSS";
+  if (lower.endsWith(".sass")) return "Sass";
+  if (lower.endsWith(".css")) return "CSS";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "HTML";
+  if (lower.endsWith(".json")) return "JSON";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "YAML";
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return "Markdown";
+  if (lower.endsWith(".py")) return "Python";
+  if (lower.endsWith(".rs")) return "Rust";
+  if (lower.endsWith(".go")) return "Go";
+  if (lower.endsWith(".swift")) return "Swift";
+  if (lower.endsWith(".java")) return "Java";
+  if (lower.endsWith(".kt")) return "Kotlin";
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return "C";
+  if (lower.endsWith(".cpp") || lower.endsWith(".hpp")) return "C++";
+  if (lower.endsWith(".sql")) return "SQL";
+  if (lower.endsWith(".toml")) return "TOML";
+  if (lower.endsWith(".xml") || lower.endsWith(".svg")) return "XML";
+  if (name === "dockerfile") return "Dockerfile";
+  if (lower.endsWith(".sh") || lower.endsWith(".zsh") || lower.endsWith(".bash")) return "Shell";
+  return "Plain Text";
+}
+
+function createSublimeEditorTheme(
+  palette: {
+    bg: string;
+    fg: string;
+    activeLine: string;
+    selection: string;
+    caret: string;
+    gutterFg: string;
+    gutterActiveFg: string;
+    panelBg: string;
+    border: string;
+    tooltipBg: string;
+    indentGuide: string;
+    indentGuideActive: string;
+  },
+  fontSize: number
+): Extension {
+  return EditorView.theme(
+    {
+      "&": {
+        color: palette.fg,
+        backgroundColor: palette.bg,
+        height: "100%",
+        fontSize: `${fontSize}px`,
+        lineHeight: "1.55",
+        fontFamily: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace',
+        fontWeight: "400",
+        WebkitFontSmoothing: "antialiased",
+        "--cm-indent-guide": palette.indentGuide,
+        "--cm-indent-guide-active": palette.indentGuideActive,
+      },
+      ".cm-content": {
+        caretColor: palette.caret,
+        padding: "10px 0 48px 8px",
+      },
+      ".cm-cursor, .cm-dropCursor": {
+        borderLeftColor: palette.caret,
+        borderLeftWidth: "2px",
+      },
+      ".cm-selectionBackground, .cm-content ::selection": {
+        backgroundColor: palette.selection,
+      },
+      "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+        backgroundColor: palette.selection,
+      },
+      ".cm-activeLine": {
+        backgroundColor: palette.activeLine,
+      },
+      ".cm-gutters": {
+        backgroundColor: palette.bg,
+        color: palette.gutterFg,
+        border: "none",
+        borderRight: `1px solid ${palette.border}`,
+        paddingLeft: "6px",
+        paddingRight: "10px",
+        fontSize: `${Math.max(12, fontSize - 1)}px`,
+      },
+      ".cm-activeLineGutter": {
+        backgroundColor: palette.activeLine,
+        color: palette.gutterActiveFg,
+        fontWeight: "500",
+      },
+      ".cm-git-gutter": {
+        width: "4px",
+        marginRight: "4px",
+      },
+      ".cm-git-marker": {
+        width: "3px",
+        height: "100%",
+        borderRadius: "1px",
+      },
+      ".cm-git-marker.added": {
+        backgroundColor: "#8be07e",
+      },
+      ".cm-git-marker.modified": {
+        backgroundColor: "#ffb85c",
+      },
+      ".cm-git-marker.deleted": {
+        backgroundColor: "#ff6b72",
+        height: "3px",
+        marginTop: "8px",
+      },
+      ".cm-tooltip": {
+        backgroundColor: palette.tooltipBg,
+        border: `1px solid ${palette.border}`,
+        borderRadius: "5px",
+        color: palette.fg,
+        fontSize: "12.5px",
+        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.48)",
+      },
+      ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+        backgroundColor: palette.selection,
+        color: "#ffffff",
+      },
+      ".cm-lsp-hover": {
+        padding: "8px 10px",
+        maxWidth: "520px",
+        maxHeight: "260px",
+        overflow: "auto",
+        whiteSpace: "pre-wrap",
+        fontFamily: 'ui-monospace, "SF Mono", Menlo, monospace',
+        fontSize: "12px",
+        lineHeight: "1.48",
+      },
+      ".cm-diagnostic-error": {
+        borderLeft: "3px solid #ff6b72",
+      },
+      ".cm-diagnostic-warning": {
+        borderLeft: "3px solid #ffd166",
+      },
+      ".cm-foldPlaceholder": {
+        backgroundColor: palette.activeLine,
+        border: `1px solid ${palette.border}`,
+        color: palette.gutterActiveFg,
+        borderRadius: "3px",
+        padding: "0 5px",
+      },
+      ".cm-matchingBracket": {
+        backgroundColor: palette.selection,
+        outline: "1px solid #ffb85c",
+      },
+      ".cm-searchMatch": {
+        backgroundColor: "rgba(255, 184, 92, 0.24)",
+        outline: "1px solid #ffb85c",
+      },
+      ".cm-searchMatch.cm-searchMatch-selected": {
+        backgroundColor: "rgba(255, 184, 92, 0.45)",
+      },
+      ".cm-panels": {
+        backgroundColor: palette.panelBg,
+        color: palette.fg,
+        borderTop: `1px solid ${palette.border}`,
+      },
+    },
+    { dark: true }
+  );
+}
+
+// High-contrast crisp Sublime Text 4 Mariana color scheme
+const marianaHighlight = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: "#d69ef0" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.variableName), t.definition(t.propertyName)], color: "#73b8ff" },
+    { tag: [t.typeName, t.className, t.namespace, t.annotation], color: "#ffd166" },
+    { tag: [t.propertyName], color: "#7ee0f0" },
+    { tag: [t.variableName, t.local(t.variableName)], color: "#eef2f7" },
+    { tag: [t.special(t.variableName), t.self], color: "#ff7582", fontStyle: "italic" },
+    { tag: [t.atom], color: "#68d8d6" },
+    { tag: [t.number, t.integer, t.float, t.color, t.constant(t.name)], color: "#ffa260" },
+    { tag: [t.bool, t.null], color: "#ff7582" },
+    { tag: [t.string, t.special(t.string), t.inserted], color: "#a3e09b" },
+    { tag: [t.regexp, t.escape], color: "#68d8d6" },
+    { tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator], color: "#ff8c66" },
+    { tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket], color: "#aab7c8" },
+    { tag: [t.comment, t.lineComment, t.blockComment], color: "#92a2b6", fontStyle: "italic" },
+    { tag: [t.meta, t.processingInstruction], color: "#ffb85c" },
+    { tag: [t.tagName], color: "#ff6e78" },
+    { tag: [t.attributeName], color: "#d69ef0" },
+    { tag: [t.attributeValue], color: "#a3e09b" },
+    { tag: [t.labelName], color: "#73b8ff" },
+    { tag: t.heading, fontWeight: "bold", color: "#73b8ff" },
+    { tag: t.strong, fontWeight: "bold", color: "#ffffff" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.link, color: "#73b8ff", textDecoration: "underline" },
+    { tag: t.deleted, color: "#ff6e78" },
+    { tag: t.invalid, color: "#ff8c94" },
+  ])
+);
+
+// High-contrast crisp Sublime Text Monokai color scheme
+const monokaiHighlight = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: "#ff3b82" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.variableName), t.definition(t.propertyName)], color: "#b4f23c" },
+    { tag: [t.typeName, t.className, t.namespace, t.annotation], color: "#72e3ff", fontStyle: "italic" },
+    { tag: [t.propertyName], color: "#b4f23c" },
+    { tag: [t.variableName, t.local(t.variableName)], color: "#ffffff" },
+    { tag: [t.special(t.variableName), t.self], color: "#ffaa33", fontStyle: "italic" },
+    { tag: [t.atom], color: "#bd93ff" },
+    { tag: [t.number, t.integer, t.float, t.bool, t.null, t.constant(t.name)], color: "#bd93ff" },
+    { tag: [t.string, t.special(t.string), t.inserted], color: "#f1e67e" },
+    { tag: [t.regexp, t.escape], color: "#bd93ff" },
+    { tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator], color: "#ff3b82" },
+    { tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket], color: "#d4d4c8" },
+    { tag: [t.comment, t.lineComment, t.blockComment], color: "#96927c", fontStyle: "italic" },
+    { tag: [t.meta, t.processingInstruction], color: "#ffaa33" },
+    { tag: [t.tagName], color: "#ff3b82" },
+    { tag: [t.attributeName], color: "#b4f23c" },
+    { tag: [t.attributeValue], color: "#f1e67e" },
+    { tag: [t.labelName], color: "#b4f23c" },
+    { tag: t.heading, fontWeight: "bold", color: "#b4f23c" },
+    { tag: t.strong, fontWeight: "bold", color: "#ffffff" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.link, color: "#72e3ff", textDecoration: "underline" },
+    { tag: t.deleted, color: "#ff3b82" },
+    { tag: t.invalid, color: "#ff7582" },
+  ])
+);
+
+// One Dark Pro syntax highlight
+const oneDarkHighlight = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: "#c678dd" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.variableName), t.definition(t.propertyName)], color: "#61afef" },
+    { tag: [t.typeName, t.className, t.namespace, t.annotation], color: "#e5c07b" },
+    { tag: [t.propertyName], color: "#e06c75" },
+    { tag: [t.variableName, t.local(t.variableName)], color: "#dce2ec" },
+    { tag: [t.special(t.variableName), t.self], color: "#e06c75", fontStyle: "italic" },
+    { tag: [t.atom], color: "#56b6c2" },
+    { tag: [t.number, t.integer, t.float, t.bool, t.null, t.constant(t.name)], color: "#d19a66" },
+    { tag: [t.string, t.special(t.string), t.inserted], color: "#98c379" },
+    { tag: [t.regexp, t.escape], color: "#56b6c2" },
+    { tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator], color: "#56b6c2" },
+    { tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket], color: "#abb2bf" },
+    { tag: [t.comment, t.lineComment, t.blockComment], color: "#7f848e", fontStyle: "italic" },
+    { tag: [t.meta, t.processingInstruction], color: "#e5c07b" },
+    { tag: [t.tagName], color: "#e06c75" },
+    { tag: [t.attributeName], color: "#d19a66" },
+    { tag: [t.attributeValue], color: "#98c379" },
+    { tag: [t.labelName], color: "#61afef" },
+    { tag: t.heading, fontWeight: "bold", color: "#61afef" },
+    { tag: t.strong, fontWeight: "bold", color: "#ffffff" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.link, color: "#61afef", textDecoration: "underline" },
+    { tag: t.deleted, color: "#e06c75" },
+    { tag: t.invalid, color: "#ff7a85" },
+  ])
+);
+
+// Tokyo Night syntax highlight
+const tokyoNightHighlight = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: "#bb9af7" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.variableName), t.definition(t.propertyName)], color: "#7aa2f7" },
+    { tag: [t.typeName, t.className, t.namespace, t.annotation], color: "#2ac3de" },
+    { tag: [t.propertyName], color: "#73daca" },
+    { tag: [t.variableName, t.local(t.variableName)], color: "#c0caf5" },
+    { tag: [t.special(t.variableName), t.self], color: "#f7768e", fontStyle: "italic" },
+    { tag: [t.atom], color: "#7dcfff" },
+    { tag: [t.number, t.integer, t.float, t.bool, t.null, t.constant(t.name)], color: "#ff9e64" },
+    { tag: [t.string, t.special(t.string), t.inserted], color: "#9ece6a" },
+    { tag: [t.regexp, t.escape], color: "#b4f9f8" },
+    { tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator], color: "#89ddff" },
+    { tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket], color: "#9aa5ce" },
+    { tag: [t.comment, t.lineComment, t.blockComment], color: "#636da6", fontStyle: "italic" },
+    { tag: [t.meta, t.processingInstruction], color: "#e0af68" },
+    { tag: [t.tagName], color: "#f7768e" },
+    { tag: [t.attributeName], color: "#bb9af7" },
+    { tag: [t.attributeValue], color: "#9ece6a" },
+    { tag: [t.labelName], color: "#7aa2f7" },
+    { tag: t.heading, fontWeight: "bold", color: "#7aa2f7" },
+    { tag: t.strong, fontWeight: "bold", color: "#ffffff" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.link, color: "#7dcfff", textDecoration: "underline" },
+    { tag: t.deleted, color: "#f7768e" },
+    { tag: t.invalid, color: "#ff757f" },
+  ])
+);
+
+// Dracula syntax highlight
+const draculaHighlight = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: "#ff79c6" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.variableName), t.definition(t.propertyName)], color: "#50fa7b" },
+    { tag: [t.typeName, t.className, t.namespace, t.annotation], color: "#8be9fd", fontStyle: "italic" },
+    { tag: [t.propertyName], color: "#50fa7b" },
+    { tag: [t.variableName, t.local(t.variableName)], color: "#f8f8f2" },
+    { tag: [t.special(t.variableName), t.self], color: "#bd93f9", fontStyle: "italic" },
+    { tag: [t.atom], color: "#bd93f9" },
+    { tag: [t.number, t.integer, t.float, t.bool, t.null, t.constant(t.name)], color: "#bd93f9" },
+    { tag: [t.string, t.special(t.string), t.inserted], color: "#f1fa8c" },
+    { tag: [t.regexp, t.escape], color: "#ff5555" },
+    { tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator], color: "#ff79c6" },
+    { tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket], color: "#d6d6e2" },
+    { tag: [t.comment, t.lineComment, t.blockComment], color: "#7c88b2", fontStyle: "italic" },
+    { tag: [t.meta, t.processingInstruction], color: "#ffb86c" },
+    { tag: [t.tagName], color: "#ff79c6" },
+    { tag: [t.attributeName], color: "#50fa7b" },
+    { tag: [t.attributeValue], color: "#f1fa8c" },
+    { tag: [t.labelName], color: "#8be9fd" },
+    { tag: t.heading, fontWeight: "bold", color: "#bd93f9" },
+    { tag: t.strong, fontWeight: "bold", color: "#ffffff" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.link, color: "#8be9fd", textDecoration: "underline" },
+    { tag: t.deleted, color: "#ff5555" },
+    { tag: t.invalid, color: "#ff6e6e" },
+  ])
+);
+
+export function getSublimeThemeExtensions(
+  themeName: EditorThemeName,
+  fontSize: number
+): Extension[] {
+  if (themeName === "monokai") {
+    return [
+      createSublimeEditorTheme(
+        {
+          bg: "#23241f",
+          fg: "#f8f8f2",
+          activeLine: "rgba(255, 255, 255, 0.06)",
+          selection: "#5c5b4d",
+          caret: "#ffffff",
+          gutterFg: "#8a8672",
+          gutterActiveFg: "#f8f8f2",
+          panelBg: "#1b1c18",
+          border: "#3f3e34",
+          tooltipBg: "#1b1c18",
+          indentGuide: "rgba(248, 248, 242, 0.09)",
+          indentGuideActive: "rgba(248, 248, 242, 0.28)",
+        },
+        fontSize
+      ),
+      monokaiHighlight,
+    ];
+  }
+
+  if (themeName === "one-dark") {
+    return [
+      createSublimeEditorTheme(
+        {
+          bg: "#282c34",
+          fg: "#dce2ec",
+          activeLine: "rgba(255, 255, 255, 0.048)",
+          selection: "#3e485c",
+          caret: "#528bff",
+          gutterFg: "#636d83",
+          gutterActiveFg: "#dce2ec",
+          panelBg: "#21252b",
+          border: "#383e4a",
+          tooltipBg: "#21252b",
+          indentGuide: "rgba(171, 178, 191, 0.12)",
+          indentGuideActive: "rgba(171, 178, 191, 0.34)",
+        },
+        fontSize
+      ),
+      oneDarkHighlight,
+    ];
+  }
+
+  if (themeName === "tokyo-night") {
+    return [
+      createSublimeEditorTheme(
+        {
+          bg: "#1a1b26",
+          fg: "#c0caf5",
+          activeLine: "rgba(122, 162, 247, 0.08)",
+          selection: "#33467c",
+          caret: "#7aa2f7",
+          gutterFg: "#565f89",
+          gutterActiveFg: "#c0caf5",
+          panelBg: "#16161e",
+          border: "#292e42",
+          tooltipBg: "#16161e",
+          indentGuide: "rgba(122, 162, 247, 0.13)",
+          indentGuideActive: "rgba(122, 162, 247, 0.36)",
+        },
+        fontSize
+      ),
+      tokyoNightHighlight,
+    ];
+  }
+
+  if (themeName === "dracula") {
+    return [
+      createSublimeEditorTheme(
+        {
+          bg: "#282a36",
+          fg: "#f8f8f2",
+          activeLine: "rgba(189, 147, 249, 0.08)",
+          selection: "#44475a",
+          caret: "#ff79c6",
+          gutterFg: "#6272a4",
+          gutterActiveFg: "#f8f8f2",
+          panelBg: "#21222c",
+          border: "#3c3f52",
+          tooltipBg: "#21222c",
+          indentGuide: "rgba(248, 248, 242, 0.10)",
+          indentGuideActive: "rgba(189, 147, 249, 0.36)",
+        },
+        fontSize
+      ),
+      draculaHighlight,
+    ];
+  }
+
+  return [
+    createSublimeEditorTheme(
+      {
+        bg: "#282f37",
+        fg: "#eef2f7",
+        activeLine: "rgba(255, 255, 255, 0.055)",
+        selection: "#4d6785",
+        caret: "#ffb85c",
+        gutterFg: "#7d8c9e",
+        gutterActiveFg: "#eef2f7",
+        panelBg: "#1f252c",
+        border: "#3e4957",
+        tooltipBg: "#1f252c",
+        indentGuide: "rgba(216, 222, 233, 0.10)",
+        indentGuideActive: "rgba(216, 222, 233, 0.28)",
+      },
+      fontSize
+    ),
+    marianaHighlight,
+  ];
+}

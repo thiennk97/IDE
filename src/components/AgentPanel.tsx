@@ -1,0 +1,1941 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  ArrowUp,
+  AtSign,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Clock,
+  CornerDownLeft,
+  History,
+  Image as ImageIcon,
+  Loader2,
+  MessageSquare,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Square,
+  Terminal,
+  Upload,
+  UserCircle2,
+  Wrench,
+  X,
+  XCircle,
+} from "lucide-react";
+import {
+  acpCancel,
+  acpListSessions,
+  acpLoadSession,
+  acpNewSession,
+  acpPrompt,
+  acpSetModel,
+  acpStart,
+  onAcpDisconnected,
+  onAcpUpdate,
+  pickFilesToAttach,
+  type AcpModel,
+  type AcpSessionSummary,
+  type AcpUpdatePayload,
+  type AgentProvider,
+  type InlineImageAttachment,
+} from "../lib/tauri";
+import { FileIcon } from "./FileIcon";
+import { ChatMarkdown } from "./ChatMarkdown";
+
+interface ToolCallItem {
+  id: string;
+  title: string;
+  status: string;
+  kind?: string;
+}
+
+interface PastedImageItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  previewUrl: string;
+}
+
+interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  attachments?: string[];
+  thoughts?: string;
+  tools?: ToolCallItem[];
+}
+
+interface QueuedPromptItem {
+  id: string;
+  rawPrompt: string;
+  refs: LineContextRef[];
+  files: string[];
+  images: PastedImageItem[];
+  attachmentLabels: string[];
+  createdAt: number;
+}
+
+interface ThreadState {
+  sessionId: string;
+  title: string;
+  messages: ChatMessage[];
+  isStreaming: boolean;
+  isLoadingHistory: boolean;
+  usage: { used: number; size: number } | null;
+  modelId: string;
+  queue: QueuedPromptItem[];
+  hasUnreadDone: boolean;
+  errorMsg: string | null;
+}
+
+export interface ModelQuotaSummary {
+  modelId: string;
+  modelName: string;
+  tierName: string;
+  used: number;
+  size: number;
+}
+
+export interface LineContextRef {
+  id: string;
+  path: string;
+  lineRange: string;
+  seq: number;
+}
+
+interface AgentPanelProps {
+  workspaceDir: string;
+  provider: AgentProvider;
+  onProviderChange: (provider: AgentProvider) => void;
+  queuedInlinePrompt: { text: string; seq: number } | null;
+  queuedContextRef: LineContextRef | null;
+  queuedAttachPath?: { path: string; seq: number } | null;
+  reconnectTrigger: number;
+  onOpenAccount: () => void;
+  onOpenFile: (absPath: string, line?: number) => void;
+  onAgentTurnComplete: () => void;
+  onConnectionChange: (connected: boolean, label: string) => void;
+  onModelQuotaChange: (summary: ModelQuotaSummary | null) => void;
+}
+
+function sortSessionsNewest(list: AcpSessionSummary[]): AcpSessionSummary[] {
+  return [...list].sort((a, b) => {
+    const ta = Date.parse(a.updatedAt) || 0;
+    const tb = Date.parse(b.updatedAt) || 0;
+    if (tb !== ta) return tb - ta;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
+function formatThreadTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "Vừa xong";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  const d = new Date(ts);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${dd}/${mm} ${hh}:${mi}`;
+}
+
+function deriveShortTitle(prompt: string): string {
+  const cleaned = prompt.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "New thread";
+  return cleaned.length > 42 ? `${cleaned.slice(0, 42)}…` : cleaned;
+}
+
+const ACTIVE_THREAD_STORAGE_KEY = "matchbox_active_thread_v1";
+
+function readSavedThreadMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(ACTIVE_THREAD_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getSavedThreadId(workspaceDir: string, provider: AgentProvider): string | null {
+  if (!workspaceDir) return null;
+  const map = readSavedThreadMap();
+  return map[`${provider}::${workspaceDir}`] || null;
+}
+
+function setSavedThreadId(workspaceDir: string, provider: AgentProvider, sessionId: string | null) {
+  if (!workspaceDir) return;
+  try {
+    const map = readSavedThreadMap();
+    const key = `${provider}::${workspaceDir}`;
+    if (sessionId) {
+      map[key] = sessionId;
+    } else {
+      delete map[key];
+    }
+    localStorage.setItem(ACTIVE_THREAD_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+interface ChatMessageRowProps {
+  msg: ChatMessage;
+  workspaceDir: string;
+  onOpenFile: (absPath: string, line?: number) => void;
+  isThoughtOpen: boolean;
+  isCurrentStreamingBubble: boolean;
+  onToggleThought: (msgId: string) => void;
+}
+
+const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
+  ({
+    msg,
+    workspaceDir,
+    onOpenFile,
+    isThoughtOpen,
+    isCurrentStreamingBubble,
+    onToggleThought,
+  }) => {
+    if (msg.role === "system") {
+      return <div className="chat-system">{msg.text}</div>;
+    }
+    if (msg.role === "user") {
+      return (
+        <div className="chat-msg user">
+          {msg.attachments && msg.attachments.length > 0 && (
+            <div className="msg-attachments">
+              {msg.attachments.map((att, idx) => (
+                <span key={idx} className="msg-attachment-pill">
+                  <FileIcon name={att} size={12} />
+                  <span>{att}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="chat-bubble user">{msg.text}</div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="chat-msg assistant">
+        {msg.thoughts && (
+          <div className="thought-box">
+            <button className="thought-toggle" onClick={() => onToggleThought(msg.id)}>
+              {isThoughtOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>Thought process</span>
+            </button>
+            {isThoughtOpen && <div className="thought-body">{msg.thoughts}</div>}
+          </div>
+        )}
+
+        {msg.tools && msg.tools.length > 0 && (
+          <div className="tool-list">
+            {msg.tools.map((tool) => (
+              <div key={tool.id} className={`tool-pill ${tool.status}`}>
+                {tool.status === "completed" ? (
+                  <CheckCircle2 size={12} />
+                ) : tool.status === "failed" ? (
+                  <XCircle size={12} />
+                ) : (
+                  <Wrench size={12} className="spin" />
+                )}
+                <span className="tool-title">{tool.title}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="chat-bubble assistant">
+          {msg.text ? (
+            <ChatMarkdown
+              text={msg.text}
+              workspaceDir={workspaceDir}
+              onOpenFile={onOpenFile}
+            />
+          ) : isCurrentStreamingBubble ? (
+            <span className="streaming-indicator">
+              <Loader2 size={13} className="spin" /> Thinking...
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+);
+
+function createEmptyThread(
+  sessionId: string,
+  modelId: string,
+  title = "New thread",
+  systemText?: string
+): ThreadState {
+  return {
+    sessionId,
+    title,
+    messages: systemText
+      ? [{ id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: "system", text: systemText }]
+      : [],
+    isStreaming: false,
+    isLoadingHistory: false,
+    usage: null,
+    modelId,
+    queue: [],
+    hasUnreadDone: false,
+    errorMsg: null,
+  };
+}
+
+export const AgentPanel: React.FC<AgentPanelProps> = ({
+  workspaceDir,
+  provider,
+  onProviderChange,
+  queuedInlinePrompt,
+  queuedContextRef,
+  queuedAttachPath,
+  reconnectTrigger,
+  onOpenAccount,
+  onOpenFile,
+  onAgentTurnComplete,
+  onConnectionChange,
+  onModelQuotaChange,
+}) => {
+  const [status, setStatus] = useState<"idle" | "connecting" | "ready" | "error">("idle");
+  const [isAuthenticated, setIsAuthenticated] = useState(true);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+  const [models, setModels] = useState<AcpModel[]>([]);
+  const [defaultModelId, setDefaultModelId] = useState<string>("");
+  const [tierName, setTierName] = useState<string>("");
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+
+  // Multi-thread concurrent state
+  const [threadsById, setThreadsById] = useState<Record<string, ThreadState>>({});
+  const [openThreadIds, setOpenThreadIds] = useState<string[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string>("");
+  const [sessions, setSessions] = useState<AcpSessionSummary[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historySearch, setHistorySearch] = useState("");
+
+  // Per-composer draft state
+  const [input, setInput] = useState("");
+  const [lineRefs, setLineRefs] = useState<LineContextRef[]>([]);
+  const [attachedPaths, setAttachedPaths] = useState<string[]>([]);
+  const [pastedImages, setPastedImages] = useState<PastedImageItem[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+
+  // Refs for async concurrent ACP event routing without stale closures
+  const activeSessionIdRef = useRef<string>("");
+  const workspaceDirRef = useRef<string>(workspaceDir);
+  const providerRef = useRef<AgentProvider>(provider);
+  const streamingSessionsRef = useRef<Set<string>>(new Set());
+  const activeAssistantBySessionRef = useRef<Record<string, string>>({});
+  const queueBySessionRef = useRef<Record<string, QueuedPromptItem[]>>({});
+  const replayingSessionsRef = useRef<Set<string>>(new Set());
+  const replayAssistantBySessionRef = useRef<Record<string, string | null>>({});
+  const replayMsgCountBySessionRef = useRef<Record<string, number>>({});
+  const pendingDeltasRef = useRef<
+    Record<string, Record<string, { text: string; thoughts: string }>>
+  >({});
+  const deltaFlushRafRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
+  const historyMenuRef = useRef<HTMLDivElement>(null);
+  const lastInlineSeqRef = useRef<number>(0);
+  const lastContextSeqRef = useRef<number>(0);
+  const lastAttachSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    activeSessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  useEffect(() => {
+    workspaceDirRef.current = workspaceDir;
+  }, [workspaceDir]);
+
+  useEffect(() => {
+    providerRef.current = provider;
+  }, [provider]);
+
+  const flushPendingDeltas = useCallback(() => {
+    if (deltaFlushRafRef.current !== null) {
+      cancelAnimationFrame(deltaFlushRafRef.current);
+      deltaFlushRafRef.current = null;
+    }
+    const batch = pendingDeltasRef.current;
+    const sids = Object.keys(batch);
+    if (sids.length === 0) return;
+    pendingDeltasRef.current = {};
+
+    setThreadsById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of sids) {
+        const t = next[sid];
+        if (!t) continue;
+        const msgDeltas = batch[sid];
+        let msgsChanged = false;
+        const updatedMsgs = t.messages.map((m) => {
+          const d = msgDeltas[m.id];
+          if (!d) return m;
+          msgsChanged = true;
+          return {
+            ...m,
+            text: d.text ? m.text + d.text : m.text,
+            thoughts: d.thoughts ? (m.thoughts || "") + d.thoughts : m.thoughts,
+          };
+        });
+        if (msgsChanged) {
+          next[sid] = { ...t, messages: updatedMsgs };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const scheduleDeltaFlush = useCallback(() => {
+    if (deltaFlushRafRef.current !== null) return;
+    deltaFlushRafRef.current = requestAnimationFrame(() => {
+      deltaFlushRafRef.current = null;
+      flushPendingDeltas();
+    });
+  }, [flushPendingDeltas]);
+
+  const handleToggleThought = useCallback((msgId: string) => {
+    setExpandedThoughts((prev) => ({
+      ...prev,
+      [msgId]: !prev[msgId],
+    }));
+  }, []);
+
+  const activeThread = currentSessionId ? threadsById[currentSessionId] : undefined;
+  const messages = activeThread?.messages || [];
+  const isStreaming = !!activeThread?.isStreaming;
+  const isLoadingHistory = !!activeThread?.isLoadingHistory;
+  const usage = activeThread?.usage || null;
+  const currentModelId = activeThread?.modelId || defaultModelId;
+  const activeQueue = activeThread?.queue || [];
+  const errorMsg = activeThread?.errorMsg || globalError;
+
+  const runningSessionIds = useMemo(
+    () =>
+      Object.values(threadsById)
+        .filter((t) => t.isStreaming)
+        .map((t) => t.sessionId),
+    [threadsById]
+  );
+
+  const updateThread = (
+    sessionId: string,
+    updater: (prev: ThreadState) => ThreadState
+  ) => {
+    setThreadsById((prev) => {
+      const existing = prev[sessionId];
+      if (!existing) return prev;
+      return { ...prev, [sessionId]: updater(existing) };
+    });
+  };
+
+  const ensureOpenTab = (sessionId: string) => {
+    setOpenThreadIds((prev) => (prev.includes(sessionId) ? prev : [sessionId, ...prev]));
+  };
+
+  const addAttachedPaths = (paths: string[]) => {
+    if (!paths.length) return;
+    setAttachedPaths((prev) => {
+      const merged = [...prev];
+      for (const p of paths) {
+        if (p && !merged.includes(p)) merged.push(p);
+      }
+      return merged;
+    });
+  };
+
+  // Close model popover when clicking outside
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [modelMenuOpen]);
+
+  // Close thread history popover when clicking outside
+  useEffect(() => {
+    if (!historyOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (historyMenuRef.current && !historyMenuRef.current.contains(e.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [historyOpen]);
+
+  const fetchSessions = async (dir: string): Promise<AcpSessionSummary[]> => {
+    if (!dir) {
+      setSessions([]);
+      return [];
+    }
+    setHistoryLoading(true);
+    try {
+      const list = await acpListSessions(dir);
+      const sorted = sortSessionsNewest(list);
+      setSessions(sorted);
+      // Sync official titles from ACP back into open thread tabs
+      setThreadsById((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const s of sorted) {
+          const t = next[s.sessionId];
+          if (t && s.title && s.title !== "Untitled thread" && t.title !== s.title) {
+            next[s.sessionId] = { ...t, title: s.title };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      return sorted;
+    } catch {
+      // ignore transient list failures
+      return [];
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  // Native macOS Finder drag-and-drop via Tauri 2 webview event
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setIsDragOver(true);
+        } else if (event.payload.type === "drop") {
+          setIsDragOver(false);
+          if (event.payload.paths?.length) {
+            addAttachedPaths(event.payload.paths);
+            textareaRef.current?.focus();
+          }
+        } else {
+          setIsDragOver(false);
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // ignore if webview drag listener unavailable
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const providerLabel =
+    provider === "codex" ? "Codex" : provider === "claude" ? "Claude" : "Antigravity";
+
+  const restoreSessionFromHistory = async (
+    dir: string,
+    sess: AcpSessionSummary,
+    fallbackModelId: string
+  ) => {
+    const placeholder = createEmptyThread(
+      sess.sessionId,
+      fallbackModelId,
+      sess.title || "Thread"
+    );
+    placeholder.isLoadingHistory = true;
+
+    setThreadsById((prev) => ({ ...prev, [sess.sessionId]: placeholder }));
+    setOpenThreadIds((prev) => (prev.includes(sess.sessionId) ? prev : [sess.sessionId, ...prev]));
+    setCurrentSessionId(sess.sessionId);
+    activeSessionIdRef.current = sess.sessionId;
+
+    replayingSessionsRef.current.add(sess.sessionId);
+    replayAssistantBySessionRef.current[sess.sessionId] = null;
+    replayMsgCountBySessionRef.current[sess.sessionId] = 0;
+
+    try {
+      const info = await acpLoadSession(dir, sess.sessionId);
+      flushPendingDeltas();
+      if (info.models.length > 0) setModels(info.models);
+      if (info.tierName) setTierName(info.tierName);
+
+      const loadedCount = replayMsgCountBySessionRef.current[sess.sessionId] || 0;
+      updateThread(sess.sessionId, (t) => ({
+        ...t,
+        isLoadingHistory: false,
+        modelId: info.currentModelId || t.modelId,
+        messages:
+          loadedCount === 0 && t.messages.length === 0
+            ? [
+                {
+                  id: `sys-${Date.now()}`,
+                  role: "system",
+                  text: `Loaded thread: ${sess.title}`,
+                },
+              ]
+            : t.messages,
+      }));
+    } catch (err) {
+      updateThread(sess.sessionId, (t) => ({
+        ...t,
+        isLoadingHistory: false,
+        errorMsg: String(err),
+      }));
+    } finally {
+      replayingSessionsRef.current.delete(sess.sessionId);
+      delete replayAssistantBySessionRef.current[sess.sessionId];
+    }
+  };
+
+  const connectAcp = async (dir: string, targetProvider: AgentProvider = provider) => {
+    // Clear live runtime refs
+    pendingDeltasRef.current = {};
+    if (deltaFlushRafRef.current !== null) {
+      cancelAnimationFrame(deltaFlushRafRef.current);
+      deltaFlushRafRef.current = null;
+    }
+    streamingSessionsRef.current.clear();
+    activeAssistantBySessionRef.current = {};
+    queueBySessionRef.current = {};
+    replayingSessionsRef.current.clear();
+    replayAssistantBySessionRef.current = {};
+    replayMsgCountBySessionRef.current = {};
+
+    if (!dir) {
+      setStatus("idle");
+      setIsAuthenticated(true);
+      setModels([]);
+      setDefaultModelId("");
+      setTierName("");
+      setCurrentSessionId("");
+      setThreadsById({});
+      setOpenThreadIds([]);
+      setSessions([]);
+      onModelQuotaChange(null);
+      onConnectionChange(false, "Select a project");
+      return;
+    }
+
+    setStatus("connecting");
+    setGlobalError(null);
+    setHistoryOpen(false);
+    setModelMenuOpen(false);
+    onConnectionChange(
+      false,
+      targetProvider === "codex"
+        ? "Connecting Codex..."
+        : targetProvider === "claude"
+          ? "Connecting Claude..."
+          : "Connecting agy..."
+    );
+    try {
+      const info = await acpStart(dir, true, targetProvider);
+      const initModelId = info.currentModelId || info.models[0]?.modelId || "";
+      setModels(info.models);
+      setDefaultModelId(initModelId);
+      setTierName(info.tierName || "");
+      setIsAuthenticated(info.authenticated);
+      setStatus("ready");
+
+      const initThread = createEmptyThread(
+        info.sessionId,
+        initModelId,
+        "New thread",
+        `${info.agentName} ${info.agentVersion} • ${dir.split("/").pop()}`.trim()
+      );
+      initThread.usage = {
+        used: 0,
+        size: targetProvider === "codex" ? 272000 : targetProvider === "claude" ? 200000 : 1048576,
+      };
+
+      setThreadsById({ [info.sessionId]: initThread });
+      setOpenThreadIds([info.sessionId]);
+      setCurrentSessionId(info.sessionId);
+      activeSessionIdRef.current = info.sessionId;
+      const connLabel = info.authenticated
+        ? `${info.agentName} ${info.agentVersion}`.trim()
+        : `${info.agentName} (Chưa đăng nhập)`;
+      onConnectionChange(info.authenticated, connLabel);
+
+      const list = await fetchSessions(dir);
+      // Auto-restore the user's last active thread if WebView reloaded or reconnected
+      const savedSid = getSavedThreadId(dir, targetProvider);
+      if (savedSid && savedSid !== info.sessionId) {
+        const match = list.find((s) => s.sessionId === savedSid);
+        if (match && workspaceDirRef.current === dir && providerRef.current === targetProvider) {
+          void restoreSessionFromHistory(dir, match, initModelId);
+        }
+      }
+    } catch (err) {
+      setStatus("error");
+      setIsAuthenticated(false);
+      setGlobalError(String(err));
+      onConnectionChange(
+        false,
+        targetProvider === "codex"
+          ? "Codex Error"
+          : targetProvider === "claude"
+            ? "Claude Error"
+            : "ACP Error"
+      );
+    }
+  };
+
+  useEffect(() => {
+    void connectAcp(workspaceDir, provider);
+  }, [workspaceDir, reconnectTrigger, provider]);
+
+  // Multiplexed ACP event listener — routes updates by payload.sessionId for concurrent threads
+  useEffect(() => {
+    let disposed = false;
+    let unlistenUpdate: (() => void) | null = null;
+    let unlistenDisconnect: (() => void) | null = null;
+
+    const queueDelta = (sid: string, msgId: string, field: "text" | "thoughts", chunk: string) => {
+      const byMsg = pendingDeltasRef.current[sid] || (pendingDeltasRef.current[sid] = {});
+      const entry = byMsg[msgId] || (byMsg[msgId] = { text: "", thoughts: "" });
+      entry[field] += chunk;
+      scheduleDeltaFlush();
+    };
+
+    const setup = async () => {
+      const fnUpdate = await onAcpUpdate((payload: AcpUpdatePayload) => {
+        const upd = payload.update;
+        if (!upd) return;
+        const sid = payload.sessionId || activeSessionIdRef.current;
+        if (!sid) return;
+
+        if (upd.sessionUpdate === "usage_update" && typeof upd.used === "number") {
+          const nextUsage = { used: upd.used, size: upd.size || 1048576 };
+          setThreadsById((prev) => {
+            const t = prev[sid];
+            if (!t) return prev;
+            return { ...prev, [sid]: { ...t, usage: nextUsage } };
+          });
+          return;
+        }
+
+        // Historical replay via ACP session/load
+        if (replayingSessionsRef.current.has(sid)) {
+          if (upd.sessionUpdate === "user_message_chunk" && upd.content?.text) {
+            flushPendingDeltas();
+            const chunk = upd.content.text;
+            replayAssistantBySessionRef.current[sid] = null;
+            replayMsgCountBySessionRef.current[sid] =
+              (replayMsgCountBySessionRef.current[sid] || 0) + 1;
+
+            setThreadsById((prev) => {
+              const t = prev[sid];
+              if (!t) return prev;
+              const last = t.messages[t.messages.length - 1];
+              const nextMessages: ChatMessage[] =
+                last && last.role === "user"
+                  ? [...t.messages.slice(0, -1), { ...last, text: last.text + chunk }]
+                  : [
+                      ...t.messages,
+                      {
+                        id: `ru-${Date.now()}-${t.messages.length}`,
+                        role: "user",
+                        text: chunk,
+                      },
+                    ];
+              return { ...prev, [sid]: { ...t, messages: nextMessages } };
+            });
+            return;
+          }
+
+          if (
+            upd.sessionUpdate === "agent_thought_chunk" ||
+            upd.sessionUpdate === "agent_message_chunk" ||
+            upd.sessionUpdate === "tool_call" ||
+            upd.sessionUpdate === "tool_call_update"
+          ) {
+            let assistId = replayAssistantBySessionRef.current[sid];
+            let createdNow = false;
+            if (!assistId) {
+              assistId = `ra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              replayAssistantBySessionRef.current[sid] = assistId;
+              createdNow = true;
+            }
+            const targetReplayId = assistId;
+            replayMsgCountBySessionRef.current[sid] =
+              (replayMsgCountBySessionRef.current[sid] || 0) + 1;
+
+            if (
+              !createdNow &&
+              (upd.sessionUpdate === "agent_message_chunk" ||
+                upd.sessionUpdate === "agent_thought_chunk") &&
+              upd.content?.text
+            ) {
+              queueDelta(
+                sid,
+                targetReplayId,
+                upd.sessionUpdate === "agent_thought_chunk" ? "thoughts" : "text",
+                upd.content.text
+              );
+              return;
+            }
+
+            flushPendingDeltas();
+            setThreadsById((prev) => {
+              const t = prev[sid];
+              if (!t) return prev;
+              const exists = t.messages.some((m) => m.id === targetReplayId);
+              const baseList = exists
+                ? t.messages
+                : [
+                    ...t.messages,
+                    {
+                      id: targetReplayId,
+                      role: "assistant" as const,
+                      text: "",
+                      thoughts: "",
+                      tools: [],
+                    },
+                  ];
+
+              const nextMessages = baseList.map((m) => {
+                if (m.id !== targetReplayId) return m;
+                if (upd.sessionUpdate === "agent_thought_chunk" && upd.content?.text) {
+                  return { ...m, thoughts: (m.thoughts || "") + upd.content.text };
+                }
+                if (upd.sessionUpdate === "agent_message_chunk" && upd.content?.text) {
+                  return { ...m, text: m.text + upd.content.text };
+                }
+                if (
+                  (upd.sessionUpdate === "tool_call" ||
+                    upd.sessionUpdate === "tool_call_update") &&
+                  upd.toolCallId
+                ) {
+                  const callId = upd.toolCallId;
+                  const existing = m.tools || [];
+                  const found = existing.find((tool) => tool.id === callId);
+                  if (found) {
+                    return {
+                      ...m,
+                      tools: existing.map((tool) =>
+                        tool.id === callId
+                          ? {
+                              ...tool,
+                              title: upd.title || tool.title,
+                              status: upd.status || tool.status,
+                              kind: upd.kind || tool.kind,
+                            }
+                          : tool
+                      ),
+                    };
+                  }
+                  return {
+                    ...m,
+                    tools: [
+                      ...existing,
+                      {
+                        id: callId,
+                        title: upd.title || upd.kind || "Tool call",
+                        status: upd.status || "completed",
+                        kind: upd.kind,
+                      },
+                    ],
+                  };
+                }
+                return m;
+              });
+              return { ...prev, [sid]: { ...t, messages: nextMessages } };
+            });
+          }
+          return;
+        }
+
+        // Live streaming route to the exact thread's active assistant message (batched via rAF)
+        const targetId = activeAssistantBySessionRef.current[sid];
+        if (!targetId) return;
+
+        if (upd.sessionUpdate === "agent_thought_chunk" && upd.content?.text) {
+          queueDelta(sid, targetId, "thoughts", upd.content.text);
+        } else if (upd.sessionUpdate === "agent_message_chunk" && upd.content?.text) {
+          queueDelta(sid, targetId, "text", upd.content.text);
+        } else if (
+          (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") &&
+          upd.toolCallId
+        ) {
+          const callId = upd.toolCallId;
+          setThreadsById((prev) => {
+            const t = prev[sid];
+            if (!t) return prev;
+            return {
+              ...prev,
+              [sid]: {
+                ...t,
+                messages: t.messages.map((m) => {
+                  if (m.id !== targetId) return m;
+                  const existing = m.tools || [];
+                  const found = existing.find((tool) => tool.id === callId);
+                  if (found) {
+                    return {
+                      ...m,
+                      tools: existing.map((tool) =>
+                        tool.id === callId
+                          ? {
+                              ...tool,
+                              title: upd.title || tool.title,
+                              status: upd.status || tool.status,
+                              kind: upd.kind || tool.kind,
+                            }
+                          : tool
+                      ),
+                    };
+                  }
+                  return {
+                    ...m,
+                    tools: [
+                      ...existing,
+                      {
+                        id: callId,
+                        title: upd.title || upd.kind || "Tool call",
+                        status: upd.status || "in_progress",
+                        kind: upd.kind,
+                      },
+                    ],
+                  };
+                }),
+              },
+            };
+          });
+        }
+      });
+
+      if (disposed) {
+        fnUpdate();
+        return;
+      }
+      unlistenUpdate = fnUpdate;
+
+      const fnDisconnect = await onAcpDisconnected(() => {
+        flushPendingDeltas();
+        streamingSessionsRef.current.clear();
+        activeAssistantBySessionRef.current = {};
+        setStatus("error");
+        setThreadsById((prev) => {
+          const next: Record<string, ThreadState> = {};
+          for (const [id, t] of Object.entries(prev)) {
+            next[id] = { ...t, isStreaming: false };
+          }
+          return next;
+        });
+        onConnectionChange(false, "ACP Disconnected");
+      });
+
+      if (disposed) {
+        fnDisconnect();
+        return;
+      }
+      unlistenDisconnect = fnDisconnect;
+    };
+
+    void setup();
+
+    return () => {
+      disposed = true;
+      unlistenUpdate?.();
+      unlistenDisconnect?.();
+      if (deltaFlushRafRef.current !== null) {
+        cancelAnimationFrame(deltaFlushRafRef.current);
+        deltaFlushRafRef.current = null;
+      }
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [flushPendingDeltas, scheduleDeltaFlush, onConnectionChange]);
+
+  // Smooth-free auto-scroll throttled via rAF — avoids macOS WebKit layout thrashing during streaming
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom > 180 && messages.length > 2) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (messagesContainerRef.current) {
+        messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+      }
+    });
+  }, [currentSessionId, messages.length, messages[messages.length - 1]?.text.length]);
+
+  // Cmd+L explicitly attaches active file + line range and focuses chat input
+  useEffect(() => {
+    if (queuedContextRef && queuedContextRef.seq !== lastContextSeqRef.current) {
+      lastContextSeqRef.current = queuedContextRef.seq;
+      setLineRefs((prev) => {
+        const key = `${queuedContextRef.path}:${queuedContextRef.lineRange}`;
+        if (prev.some((r) => `${r.path}:${r.lineRange}` === key)) return prev;
+        return [...prev, queuedContextRef];
+      });
+      setTimeout(() => textareaRef.current?.focus(), 20);
+    }
+  }, [queuedContextRef]);
+
+  // Attach file directly from ImageViewer / Editor
+  useEffect(() => {
+    if (queuedAttachPath && queuedAttachPath.seq !== lastAttachSeqRef.current) {
+      lastAttachSeqRef.current = queuedAttachPath.seq;
+      addAttachedPaths([queuedAttachPath.path]);
+      setTimeout(() => textareaRef.current?.focus(), 20);
+    }
+  }, [queuedAttachPath]);
+
+  const dispatchPromptToSession = async (sessionId: string, item: QueuedPromptItem) => {
+    if (!sessionId) return;
+
+    const refPrefixes = item.refs.map((r) => `@[${r.path}:${r.lineRange}]`);
+    const baseText = item.rawPrompt.trim() || "Please inspect the attached file(s).";
+    const finalPrompt =
+      refPrefixes.length > 0 ? `${refPrefixes.join(" ")}\n${baseText}` : baseText;
+
+    const userMsg: ChatMessage = {
+      id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      role: "user",
+      text: item.rawPrompt.trim() || "(Attached files)",
+      attachments: item.attachmentLabels.length > 0 ? item.attachmentLabels : undefined,
+    };
+    const assistantId = `a-${Date.now() + 1}-${Math.random().toString(36).slice(2, 5)}`;
+    const assistantMsg: ChatMessage = {
+      id: assistantId,
+      role: "assistant",
+      text: "",
+      thoughts: "",
+      tools: [],
+    };
+
+    streamingSessionsRef.current.add(sessionId);
+    activeAssistantBySessionRef.current[sessionId] = assistantId;
+    setSavedThreadId(workspaceDirRef.current, providerRef.current, sessionId);
+
+    updateThread(sessionId, (t) => ({
+      ...t,
+      title:
+        t.title === "New thread" && item.rawPrompt.trim()
+          ? deriveShortTitle(item.rawPrompt)
+          : t.title,
+      messages: [...t.messages, userMsg, assistantMsg],
+      isStreaming: true,
+      hasUnreadDone: false,
+      errorMsg: null,
+    }));
+
+    const inlineImgs: InlineImageAttachment[] = item.images.map((img) => ({
+      mimeType: img.mimeType,
+      dataBase64: img.dataBase64,
+    }));
+
+    try {
+      await acpPrompt(finalPrompt, item.files, inlineImgs, sessionId);
+    } catch (err) {
+      updateThread(sessionId, (t) => ({
+        ...t,
+        messages: t.messages.map((m) =>
+          m.id === assistantId
+            ? { ...m, text: m.text || `Error: ${String(err)}` }
+            : m
+        ),
+      }));
+    } finally {
+      flushPendingDeltas();
+      streamingSessionsRef.current.delete(sessionId);
+      delete activeAssistantBySessionRef.current[sessionId];
+
+      // Auto-drain next queued message for this thread (Antigravity-style follow-up queue)
+      const pendingQueue = queueBySessionRef.current[sessionId] || [];
+      if (pendingQueue.length > 0) {
+        const [nextItem, ...rest] = pendingQueue;
+        queueBySessionRef.current[sessionId] = rest;
+        updateThread(sessionId, (t) => ({
+          ...t,
+          isStreaming: false,
+          queue: rest,
+        }));
+        onAgentTurnComplete();
+        void dispatchPromptToSession(sessionId, nextItem);
+      } else {
+        updateThread(sessionId, (t) => ({
+          ...t,
+          isStreaming: false,
+          hasUnreadDone: activeSessionIdRef.current !== sessionId,
+        }));
+        onAgentTurnComplete();
+        void fetchSessions(workspaceDirRef.current);
+      }
+    }
+  };
+
+  const enqueueOrSendPrompt = (
+    sessionId: string,
+    rawPrompt: string,
+    refsToSend: LineContextRef[] = [],
+    filesToSend: string[] = [],
+    imagesToSend: PastedImageItem[] = []
+  ) => {
+    if (
+      (!rawPrompt.trim() &&
+        refsToSend.length === 0 &&
+        filesToSend.length === 0 &&
+        imagesToSend.length === 0) ||
+      status !== "ready" ||
+      !sessionId
+    ) {
+      return;
+    }
+
+    const attachmentLabels = [
+      ...refsToSend.map((r) => `${r.path.split("/").pop() || r.path}:${r.lineRange}`),
+      ...filesToSend.map((p) => p.split("/").pop() || p),
+      ...imagesToSend.map((img) => img.name),
+    ];
+
+    const item: QueuedPromptItem = {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      rawPrompt,
+      refs: refsToSend,
+      files: filesToSend,
+      images: imagesToSend,
+      attachmentLabels,
+      createdAt: Date.now(),
+    };
+
+    // If this thread is currently running, queue the message visibly instead of dropping it
+    if (streamingSessionsRef.current.has(sessionId)) {
+      const nextQueue = [...(queueBySessionRef.current[sessionId] || []), item];
+      queueBySessionRef.current[sessionId] = nextQueue;
+      updateThread(sessionId, (t) => ({
+        ...t,
+        queue: nextQueue,
+      }));
+      return;
+    }
+
+    void dispatchPromptToSession(sessionId, item);
+  };
+
+  useEffect(() => {
+    if (
+      queuedInlinePrompt &&
+      queuedInlinePrompt.seq !== lastInlineSeqRef.current &&
+      status === "ready" &&
+      currentSessionId
+    ) {
+      lastInlineSeqRef.current = queuedInlinePrompt.seq;
+      enqueueOrSendPrompt(currentSessionId, queuedInlinePrompt.text);
+    }
+  }, [queuedInlinePrompt, status, currentSessionId]);
+
+  const handleSubmit = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (status !== "ready" || !currentSessionId) return;
+    if (
+      !input.trim() &&
+      lineRefs.length === 0 &&
+      attachedPaths.length === 0 &&
+      pastedImages.length === 0
+    ) {
+      return;
+    }
+    const text = input;
+    const refsSnapshot = [...lineRefs];
+    const filesSnapshot = [...attachedPaths];
+    const imgsSnapshot = [...pastedImages];
+    setInput("");
+    setLineRefs([]);
+    setAttachedPaths([]);
+    setPastedImages([]);
+    enqueueOrSendPrompt(currentSessionId, text, refsSnapshot, filesSnapshot, imgsSnapshot);
+  };
+
+  const handleRemoveQueuedItem = (sessionId: string, itemId: string) => {
+    const nextQueue = (queueBySessionRef.current[sessionId] || []).filter(
+      (q) => q.id !== itemId
+    );
+    queueBySessionRef.current[sessionId] = nextQueue;
+    updateThread(sessionId, (t) => ({ ...t, queue: nextQueue }));
+  };
+
+  // Steer: promote this queued message to the front and cancel the current turn so it runs immediately
+  const handleSendQueuedNow = async (sessionId: string, itemId: string) => {
+    const curQueue = queueBySessionRef.current[sessionId] || [];
+    const target = curQueue.find((q) => q.id === itemId);
+    if (!target) return;
+    const reordered = [target, ...curQueue.filter((q) => q.id !== itemId)];
+    queueBySessionRef.current[sessionId] = reordered;
+    updateThread(sessionId, (t) => ({ ...t, queue: reordered }));
+
+    if (streamingSessionsRef.current.has(sessionId)) {
+      try {
+        await acpCancel(sessionId);
+      } catch {
+        // ignore cancel race
+      }
+    } else {
+      const [first, ...rest] = reordered;
+      queueBySessionRef.current[sessionId] = rest;
+      updateThread(sessionId, (t) => ({ ...t, queue: rest }));
+      void dispatchPromptToSession(sessionId, first);
+    }
+  };
+
+  const handleAttachButton = async () => {
+    const picked = await pickFilesToAttach(workspaceDir || undefined);
+    if (picked.length > 0) {
+      addAttachedPaths(picked);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const readImageFile = (file: File, fallbackMime: string) => {
+      const mimeType = file.type || fallbackMime || "image/png";
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const commaIdx = dataUrl.indexOf(",");
+        if (commaIdx < 0) return;
+        const base64 = dataUrl.slice(commaIdx + 1);
+        setPastedImages((prev) => [
+          ...prev,
+          {
+            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name || `screenshot-${prev.length + 1}.png`,
+            mimeType,
+            dataBase64: base64,
+            previewUrl: dataUrl,
+          },
+        ]);
+      };
+      reader.readAsDataURL(file);
+    };
+
+    const items = e.clipboardData?.items;
+    let handled = false;
+    if (items) {
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (!file) continue;
+          e.preventDefault();
+          handled = true;
+          readImageFile(file, item.type);
+        }
+      }
+    }
+    if (!handled && e.clipboardData?.files?.length) {
+      for (const file of Array.from(e.clipboardData.files)) {
+        if (file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) {
+          e.preventDefault();
+          readImageFile(file, file.type || "image/png");
+        }
+      }
+    }
+  };
+
+  // Start a new parallel thread even while other threads are running
+  const handleNewSession = async () => {
+    if (!workspaceDir || status !== "ready") return;
+    setHistoryOpen(false);
+    try {
+      const info = await acpNewSession(workspaceDir);
+      if (info.models.length > 0) setModels(info.models);
+      const nextModel = info.currentModelId || currentModelId || defaultModelId;
+      const newThread = createEmptyThread(
+        info.sessionId,
+        nextModel,
+        "New thread",
+        `Started new ${providerLabel} thread.`
+      );
+      setThreadsById((prev) => ({ ...prev, [info.sessionId]: newThread }));
+      ensureOpenTab(info.sessionId);
+      setCurrentSessionId(info.sessionId);
+      activeSessionIdRef.current = info.sessionId;
+      setSavedThreadId(workspaceDir, provider, null);
+      setTimeout(() => textareaRef.current?.focus(), 20);
+      void fetchSessions(workspaceDir);
+    } catch (err) {
+      setGlobalError(String(err));
+    }
+  };
+
+  const handleSwitchThreadTab = (sessionId: string) => {
+    if (!threadsById[sessionId]) return;
+    setCurrentSessionId(sessionId);
+    activeSessionIdRef.current = sessionId;
+    if (threadsById[sessionId].messages.some((m) => m.role !== "system")) {
+      setSavedThreadId(workspaceDir, provider, sessionId);
+    }
+    updateThread(sessionId, (t) => (t.hasUnreadDone ? { ...t, hasUnreadDone: false } : t));
+  };
+
+  const handleCloseThreadTab = (e: React.MouseEvent, sessionId: string) => {
+    e.stopPropagation();
+    const t = threadsById[sessionId];
+    if (t?.isStreaming || openThreadIds.length <= 1) return;
+    const nextOpen = openThreadIds.filter((id) => id !== sessionId);
+    setOpenThreadIds(nextOpen);
+    if (currentSessionId === sessionId && nextOpen.length > 0) {
+      setCurrentSessionId(nextOpen[0]);
+      activeSessionIdRef.current = nextOpen[0];
+    }
+  };
+
+  const handleToggleHistory = () => {
+    if (status !== "ready") return;
+    setHistoryOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setHistorySearch("");
+        void fetchSessions(workspaceDir);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectSession = async (sess: AcpSessionSummary) => {
+    if (!workspaceDir || status !== "ready") return;
+    setHistoryOpen(false);
+
+    // Already loaded in memory (or running in background) -> switch immediately without interrupting stream
+    const existing = threadsById[sess.sessionId];
+    if (existing && (existing.isStreaming || existing.messages.some((m) => m.role !== "system"))) {
+      ensureOpenTab(sess.sessionId);
+      handleSwitchThreadTab(sess.sessionId);
+      return;
+    }
+
+    setSavedThreadId(workspaceDir, provider, sess.sessionId);
+    await restoreSessionFromHistory(workspaceDir, sess, currentModelId || defaultModelId);
+  };
+
+  const filteredSessions = historySearch.trim()
+    ? sessions.filter((s) =>
+        s.title.toLowerCase().includes(historySearch.trim().toLowerCase())
+      )
+    : sessions;
+
+  // Sync selected model + context usage up to the status bar
+  useEffect(() => {
+    if (status !== "ready" || !currentModelId) {
+      onModelQuotaChange(null);
+      return;
+    }
+    const modelObj = models.find((m) => m.modelId === currentModelId);
+    const defaultSize =
+      provider === "codex"
+        ? 272000
+        : provider === "claude" || currentModelId.startsWith("claude-")
+          ? 200000
+          : 1048576;
+    onModelQuotaChange({
+      modelId: currentModelId,
+      modelName: modelObj?.name || currentModelId,
+      tierName,
+      used: usage?.used ?? 0,
+      size: usage?.size || defaultSize,
+    });
+  }, [status, currentModelId, models, tierName, usage, provider, onModelQuotaChange]);
+
+  const handleModelChange = async (modelId: string) => {
+    setModelMenuOpen(false);
+    setDefaultModelId(modelId);
+    if (!currentSessionId) return;
+    updateThread(currentSessionId, (t) => ({ ...t, modelId }));
+    try {
+      await acpSetModel(modelId, currentSessionId);
+    } catch (err) {
+      updateThread(currentSessionId, (t) => ({ ...t, errorMsg: String(err) }));
+    }
+  };
+
+  const handleStop = async () => {
+    if (!currentSessionId) return;
+    try {
+      await acpCancel(currentSessionId);
+    } catch {
+      // ignore cancel race
+    }
+  };
+
+  const currentModelObj = models.find((m) => m.modelId === currentModelId);
+  const currentModelLabel =
+    currentModelObj?.name || (status === "connecting" ? "Connecting..." : "Select Model");
+
+  const hasComposerContent =
+    !!input.trim() ||
+    lineRefs.length > 0 ||
+    attachedPaths.length > 0 ||
+    pastedImages.length > 0;
+
+  const showThreadTabs = openThreadIds.length > 1 || runningSessionIds.length > 0;
+
+  return (
+    <div
+      className={`agent-panel ${isDragOver ? "drag-over" : ""}`}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("text/x-matchbox-path")) {
+          e.preventDefault();
+          setIsDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        const treePath = e.dataTransfer.getData("text/x-matchbox-path");
+        if (treePath) {
+          e.preventDefault();
+          setIsDragOver(false);
+          addAttachedPaths([treePath]);
+          textareaRef.current?.focus();
+        }
+      }}
+    >
+      {isDragOver && (
+        <div className="agent-drop-overlay">
+          <Upload size={22} />
+          <span>Thả file / tài liệu vào đây để đính kèm cho {providerLabel}</span>
+        </div>
+      )}
+
+      <div className="agent-header">
+        <div className="agent-title">
+          <div className="provider-switch" role="tablist" aria-label="Agent Provider">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={provider === "antigravity"}
+              className={`provider-switch-btn ${provider === "antigravity" ? "active" : ""}`}
+              onClick={() => provider !== "antigravity" && onProviderChange("antigravity")}
+              title="Dùng Google Antigravity (agy acp)"
+            >
+              <Sparkles size={11} />
+              <span>Antigravity</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={provider === "codex"}
+              className={`provider-switch-btn ${provider === "codex" ? "active" : ""}`}
+              onClick={() => provider !== "codex" && onProviderChange("codex")}
+              title="Dùng OpenAI Codex (codex app-server)"
+            >
+              <Terminal size={11} />
+              <span>Codex</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={provider === "claude"}
+              className={`provider-switch-btn ${provider === "claude" ? "active" : ""}`}
+              onClick={() => provider !== "claude" && onProviderChange("claude")}
+              title="Dùng Anthropic Claude Code (claude CLI)"
+            >
+              <Bot size={11} />
+              <span>Claude</span>
+            </button>
+          </div>
+          <span
+            className={`acp-dot ${status === "ready" && !isAuthenticated ? "connecting" : status}`}
+            title={status === "ready" && !isAuthenticated ? "Chưa đăng nhập" : status}
+          />
+          {runningSessionIds.length > 0 && (
+            <span
+              className="running-count-pill"
+              title={`${runningSessionIds.length} agent thread đang chạy song song`}
+            >
+              <Loader2 size={10} className="spin" />
+              <span>{runningSessionIds.length} running</span>
+            </span>
+          )}
+        </div>
+        <div className="agent-header-actions">
+          {usage && (
+            <span className="usage-pill" title="Context window usage">
+              {Math.round(usage.used / 1000)}k/{Math.round(usage.size / 1000)}k
+            </span>
+          )}
+          <button
+            className="icon-btn"
+            onClick={onOpenAccount}
+            title={
+              provider === "codex"
+                ? "Đăng nhập / Quản lý tài khoản Codex (OpenAI)"
+                : provider === "claude"
+                  ? "Đăng nhập / Quản lý tài khoản Claude (Anthropic)"
+                  : "Account / Đổi tài khoản Google"
+            }
+          >
+            <UserCircle2 size={14} />
+          </button>
+          <div className="history-picker-wrap" ref={historyMenuRef}>
+            <button
+              className={`icon-btn ${historyOpen ? "active" : ""}`}
+              onClick={handleToggleHistory}
+              title="Lịch sử các thread (mới nhất trước)"
+              disabled={status !== "ready"}
+            >
+              <History size={14} />
+            </button>
+
+            {historyOpen && (
+              <div className="history-popover">
+                <div className="history-popover-header">
+                  <span className="history-popover-title">
+                    Threads ({sessions.length})
+                  </span>
+                  <div className="history-popover-actions">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => void fetchSessions(workspaceDir)}
+                      title="Refresh threads"
+                      disabled={historyLoading}
+                    >
+                      <RefreshCw size={11} className={historyLoading ? "spin" : ""} />
+                    </button>
+                    <button
+                      type="button"
+                      className="history-new-btn"
+                      onClick={handleNewSession}
+                      title="Mở thread song song mới"
+                    >
+                      <Plus size={11} />
+                      <span>New</span>
+                    </button>
+                  </div>
+                </div>
+
+                {sessions.length > 4 && (
+                  <div className="history-search-box">
+                    <Search size={11} className="muted-icon" />
+                    <input
+                      type="text"
+                      className="history-search-input"
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                      placeholder="Tìm thread..."
+                      autoFocus
+                    />
+                  </div>
+                )}
+
+                <div className="history-popover-list">
+                  {historyLoading && sessions.length === 0 ? (
+                    <div className="history-empty">
+                      <Loader2 size={13} className="spin" />
+                      <span>Đang tải lịch sử thread...</span>
+                    </div>
+                  ) : filteredSessions.length === 0 ? (
+                    <div className="history-empty">
+                      <span>
+                        {historySearch.trim()
+                          ? "Không tìm thấy thread phù hợp"
+                          : "Chưa có lịch sử thread nào"}
+                      </span>
+                    </div>
+                  ) : (
+                    filteredSessions.map((sess) => {
+                      const isCurrent = sess.sessionId === currentSessionId;
+                      const memThread = threadsById[sess.sessionId];
+                      const isRunning = !!memThread?.isStreaming;
+                      return (
+                        <button
+                          key={sess.sessionId}
+                          type="button"
+                          className={`history-item ${isCurrent ? "active" : ""}`}
+                          onClick={() => void handleSelectSession(sess)}
+                          title={`${sess.title}\n${sess.updatedAt}`}
+                        >
+                          {isRunning ? (
+                            <Loader2 size={12} className="spin history-item-running-icon" />
+                          ) : (
+                            <MessageSquare size={12} className="history-item-icon" />
+                          )}
+                          <div className="history-item-main">
+                            <div className="history-item-title">{sess.title}</div>
+                            <div className="history-item-meta">
+                              <Clock size={10} />
+                              <span>{formatThreadTime(sess.updatedAt)}</span>
+                              {isRunning && <span className="history-running-tag">Running</span>}
+                              {!isRunning && memThread?.hasUnreadDone && (
+                                <span className="history-done-tag">Done</span>
+                              )}
+                            </div>
+                          </div>
+                          {isCurrent && <Check size={12} className="history-item-check" />}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+          <button
+            className="icon-btn"
+            onClick={handleNewSession}
+            title="New Parallel Thread (chạy song song)"
+            disabled={status !== "ready"}
+          >
+            <Plus size={14} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => connectAcp(workspaceDir, provider)}
+            title={
+              provider === "codex"
+                ? "Reconnect Codex"
+                : provider === "claude"
+                  ? "Reconnect Claude"
+                  : "Reconnect agy acp"
+            }
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
+      </div>
+
+      {/* Concurrent Multi-Thread Tabs Bar (Antigravity-style parallel agents) */}
+      {showThreadTabs && (
+        <div className="agent-thread-tabs">
+          {openThreadIds.map((tid) => {
+            const t = threadsById[tid];
+            if (!t) return null;
+            const isActive = tid === currentSessionId;
+            return (
+              <div
+                key={tid}
+                className={`agent-thread-tab ${isActive ? "active" : ""} ${t.isStreaming ? "running" : ""}`}
+                onClick={() => handleSwitchThreadTab(tid)}
+                title={t.title}
+              >
+                {t.isStreaming ? (
+                  <Loader2 size={10} className="spin thread-tab-spinner" />
+                ) : t.hasUnreadDone ? (
+                  <span className="thread-tab-done-dot" title="Hoàn thành" />
+                ) : null}
+                <span className="agent-thread-tab-title">{t.title}</span>
+                {t.queue.length > 0 && (
+                  <span className="thread-tab-queue-badge" title={`${t.queue.length} tin nhắn đang chờ`}>
+                    +{t.queue.length}
+                  </span>
+                )}
+                {!t.isStreaming && openThreadIds.length > 1 && (
+                  <button
+                    type="button"
+                    className="agent-thread-tab-close"
+                    onClick={(e) => handleCloseThreadTab(e, tid)}
+                    title="Đóng tab thread"
+                  >
+                    <X size={10} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {(provider === "codex" || provider === "claude") && status === "ready" && !isAuthenticated && (
+        <div className="codex-auth-banner">
+          <span>
+            {provider === "claude"
+              ? "Claude chưa đăng nhập. Bấm để đăng nhập Claude.ai hoặc Anthropic Console."
+              : "Codex chưa đăng nhập. Bấm để đăng nhập ChatGPT hoặc API Key."}
+          </span>
+          <button type="button" className="codex-auth-banner-btn" onClick={onOpenAccount}>
+            {provider === "claude" ? "Đăng nhập Claude" : "Đăng nhập Codex"}
+          </button>
+        </div>
+      )}
+
+      {errorMsg && <div className="agent-error">{errorMsg}</div>}
+
+      <div className="agent-messages" ref={messagesContainerRef}>
+        {isLoadingHistory && (
+          <div className="chat-system">
+            <Loader2 size={12} className="spin" style={{ verticalAlign: "-2px", marginRight: 6 }} />
+            Đang tải lịch sử thread...
+          </div>
+        )}
+        {messages.map((msg) => (
+          <ChatMessageRow
+            key={msg.id}
+            msg={msg}
+            workspaceDir={workspaceDir}
+            onOpenFile={onOpenFile}
+            isThoughtOpen={!!expandedThoughts[msg.id]}
+            isCurrentStreamingBubble={
+              isStreaming && activeAssistantBySessionRef.current[currentSessionId] === msg.id
+            }
+            onToggleThought={handleToggleThought}
+          />
+        ))}
+        <div ref={messagesEndRef} />
+      </div>
+
+      {/* Antigravity-style Queued Follow-Up Messages Tray */}
+      {activeQueue.length > 0 && (
+        <div className="queued-tray">
+          <div className="queued-tray-header">
+            <span>Queued ({activeQueue.length}) — tự động gửi khi lượt hiện tại xong</span>
+          </div>
+          <div className="queued-tray-list">
+            {activeQueue.map((qItem, idx) => (
+              <div key={qItem.id} className="queued-item">
+                <span className="queued-index">#{idx + 1}</span>
+                <div className="queued-item-body">
+                  <div className="queued-item-text">
+                    {qItem.rawPrompt.trim() || "(Attached files)"}
+                  </div>
+                  {qItem.attachmentLabels.length > 0 && (
+                    <div className="queued-item-atts">
+                      {qItem.attachmentLabels.join(", ")}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="queued-action-btn steer"
+                  onClick={() => void handleSendQueuedNow(currentSessionId, qItem.id)}
+                  title="Dừng lượt hiện tại và gửi tin nhắn này ngay"
+                >
+                  <CornerDownLeft size={11} />
+                  <span>Gửi ngay</span>
+                </button>
+                <button
+                  type="button"
+                  className="queued-action-btn remove"
+                  onClick={() => handleRemoveQueuedItem(currentSessionId, qItem.id)}
+                  title="Xoá khỏi hàng chờ"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Antigravity-style unified Composer Card */}
+      <form className="agent-composer" onSubmit={handleSubmit}>
+        <div className="composer-card">
+          {/* Attached Line Refs (from Cmd+L), Files & Pasted Images Chips */}
+          {(lineRefs.length > 0 || attachedPaths.length > 0 || pastedImages.length > 0) && (
+            <div className="composer-chips">
+              {lineRefs.map((ref) => {
+                const name = ref.path.split("/").pop() || ref.path;
+                return (
+                  <span
+                    key={ref.id}
+                    className="context-chip active"
+                    title={`${ref.path}:${ref.lineRange}`}
+                  >
+                    <AtSign size={10} />
+                    <span>
+                      {name}:{ref.lineRange}
+                    </span>
+                    <button
+                      type="button"
+                      className="attached-chip-remove"
+                      onClick={() => setLineRefs((prev) => prev.filter((r) => r.id !== ref.id))}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                );
+              })}
+
+              {attachedPaths.map((p) => {
+                const name = p.split("/").pop() || p;
+                return (
+                  <span key={p} className="attached-chip" title={p}>
+                    <FileIcon name={name} size={12} />
+                    <span className="attached-chip-name">{name}</span>
+                    <button
+                      type="button"
+                      className="attached-chip-remove"
+                      onClick={() => setAttachedPaths((prev) => prev.filter((x) => x !== p))}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                );
+              })}
+
+              {pastedImages.map((img) => (
+                <span key={img.id} className="attached-chip image" title={img.name}>
+                  <ImageIcon size={11} />
+                  <span className="attached-chip-name">{img.name}</span>
+                  <button
+                    type="button"
+                    className="attached-chip-remove"
+                    onClick={() => setPastedImages((prev) => prev.filter((x) => x.id !== img.id))}
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <textarea
+            ref={textareaRef}
+            className="composer-textarea"
+            rows={3}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
+            placeholder={
+              status === "ready"
+                ? isStreaming
+                  ? "Agent đang chạy — gõ để xếp hàng chờ (Enter), hoặc bấm + mở thread song song..."
+                  : `Ask ${providerLabel}... (⌘L gắn dòng đang chọn, kéo thả file/PDF, ⌘V dán ảnh)`
+                : workspaceDir
+                  ? `Connecting to ${
+                      provider === "codex"
+                        ? "Codex"
+                        : provider === "claude"
+                          ? "Claude"
+                          : "agy acp"
+                    }...`
+                  : "Thêm 1 dự án ở sidebar trái để bắt đầu..."
+            }
+            disabled={status !== "ready"}
+          />
+
+          {/* Bottom Composer Toolbar (Model Picker + Attach + Stop + Queue/Send) */}
+          <div className="composer-footer">
+            <div className="composer-footer-left">
+              <button
+                type="button"
+                className="composer-tool-btn"
+                onClick={handleAttachButton}
+                disabled={status !== "ready"}
+                title="Đính kèm file / PDF / ảnh..."
+              >
+                <Paperclip size={13} />
+              </button>
+
+              <div className="model-picker-wrap" ref={modelMenuRef}>
+                <button
+                  type="button"
+                  className={`model-picker-btn ${modelMenuOpen ? "open" : ""}`}
+                  onClick={() => setModelMenuOpen((v) => !v)}
+                  disabled={status !== "ready" || isStreaming || models.length === 0}
+                  title={`Switch ${providerLabel} Model`}
+                >
+                  {provider === "codex" ? (
+                    <Terminal size={11} className="accent-icon" />
+                  ) : provider === "claude" ? (
+                    <Bot size={11} className="accent-icon" />
+                  ) : (
+                    <Sparkles size={11} className="accent-icon" />
+                  )}
+                  <span className="model-picker-label">{currentModelLabel}</span>
+                  <ChevronUp size={12} className="model-picker-chevron" />
+                </button>
+
+                {modelMenuOpen && models.length > 0 && (
+                  <div className="model-popover">
+                    <div className="model-popover-header">Model</div>
+                    <div className="model-popover-list">
+                      {models.map((m) => {
+                        const isSelected = m.modelId === currentModelId;
+                        return (
+                          <button
+                            key={m.modelId}
+                            type="button"
+                            className={`model-option ${isSelected ? "selected" : ""}`}
+                            onClick={() => handleModelChange(m.modelId)}
+                          >
+                            <span className="model-option-name">{m.name}</span>
+                            {isSelected && <Check size={12} className="model-option-check" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="composer-footer-right">
+              {isStreaming && (
+                <button
+                  type="button"
+                  className="send-btn stop"
+                  onClick={handleStop}
+                  title="Stop current thread"
+                >
+                  <Square size={11} />
+                </button>
+              )}
+              <button
+                type="submit"
+                className={`send-btn ${isStreaming ? "queue-send" : ""}`}
+                disabled={status !== "ready" || !hasComposerContent}
+                title={
+                  isStreaming
+                    ? "Xếp vào hàng chờ (Enter)"
+                    : "Send (Enter)"
+                }
+              >
+                <ArrowUp size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+};

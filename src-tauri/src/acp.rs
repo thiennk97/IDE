@@ -1,0 +1,3678 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentProvider {
+    Antigravity,
+    Codex,
+    Claude,
+}
+
+impl Default for AgentProvider {
+    fn default() -> Self {
+        Self::Antigravity
+    }
+}
+
+impl AgentProvider {
+    fn parse(raw: Option<String>) -> Self {
+        match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref s) if s == "codex" => Self::Codex,
+            Some(ref s) if s == "claude" => Self::Claude,
+            _ => Self::Antigravity,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaBucket {
+    pub id: String,
+    pub name: String,
+    pub window: String,
+    pub remaining_percent: Option<u32>,
+    pub reset_time: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaGroup {
+    pub name: String,
+    pub description: String,
+    pub buckets: Vec<QuotaBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountQuotaResponse {
+    pub description: String,
+    pub groups: Vec<QuotaGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModel {
+    pub model_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionInfo {
+    pub provider: String,
+    pub session_id: String,
+    pub models: Vec<AcpModel>,
+    pub current_model_id: String,
+    pub agent_name: String,
+    pub agent_version: String,
+    pub tier_name: String,
+    pub authenticated: bool,
+    pub account_email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSummary {
+    pub session_id: String,
+    pub cwd: String,
+    pub title: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatusInfo {
+    pub provider: String,
+    pub authenticated: bool,
+    pub plan: String,
+    pub email: String,
+    pub detail: String,
+}
+
+struct ActiveCodexTurn {
+    turn_id: Option<String>,
+    done_tx: Option<oneshot::Sender<Result<Value, String>>>,
+}
+
+struct AcpProcess {
+    provider: AgentProvider,
+    child: Option<Child>,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    next_id: AtomicU64,
+    session_id: String,
+    workspace_dir: String,
+    claude_bin: String,
+    agent_name: String,
+    agent_version: String,
+    auto_approve: bool,
+    models: Vec<AcpModel>,
+    default_model_id: String,
+    tier_name: String,
+    authenticated: bool,
+    account_email: String,
+    thread_models: Arc<Mutex<HashMap<String, String>>>,
+    active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurn>>>,
+    claude_started_sessions: Arc<Mutex<HashSet<String>>>,
+    claude_active_pids: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+#[derive(Default)]
+pub struct AcpState {
+    active_provider: Mutex<AgentProvider>,
+    inner: Mutex<Option<AcpProcess>>,
+    login_stdin: Mutex<Option<Arc<Mutex<ChildStdin>>>>,
+    login_pid: Mutex<Option<u32>>,
+}
+
+impl AcpState {
+    pub fn kill_all_sync(&self) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            if let Some(mut proc) = guard.take() {
+                if let Some(mut child) = proc.child.take() {
+                    let _ = child.start_kill();
+                }
+                if let Ok(mut pids) = proc.claude_active_pids.try_lock() {
+                    for (_, pid) in pids.drain() {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-TERM", &pid.to_string()])
+                            .output();
+                    }
+                }
+            }
+        }
+        if let Ok(mut pid_guard) = self.login_pid.try_lock() {
+            if let Some(pid) = pid_guard.take() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .output();
+            }
+        }
+    }
+}
+
+fn resolve_agy_bin() -> String {
+    crate::deps::resolve_agy_bin()
+}
+
+fn resolve_codex_bin() -> String {
+    crate::deps::resolve_codex_bin()
+}
+
+fn resolve_claude_bin() -> String {
+    crate::deps::resolve_claude_bin()
+}
+
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn generate_uuid_v4() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let hi = splitmix64(nanos ^ (pid << 32) ^ seq);
+    let lo = splitmix64(hi ^ seq.wrapping_mul(0x517cc1b727220a95));
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head)
+    } else {
+        head
+    }
+}
+
+fn format_claude_plan(sub: &str, method: &str) -> String {
+    let s = sub.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "pro" => "Claude Pro".to_string(),
+        "max" => "Claude Max".to_string(),
+        "team" => "Claude Team".to_string(),
+        "enterprise" => "Claude Enterprise".to_string(),
+        "" => {
+            if method.to_ascii_lowercase().contains("api") {
+                "Anthropic API".to_string()
+            } else {
+                "Claude Account".to_string()
+            }
+        }
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("Claude {}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => "Claude Account".to_string(),
+            }
+        }
+    }
+}
+
+fn parse_claude_auth_status(stdout: &str, stderr: &str, success: bool) -> (bool, String, String, String) {
+    let raw = if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        let logged_in = v["loggedIn"].as_bool().unwrap_or(success);
+        let email = v["email"].as_str().unwrap_or("").to_string();
+        let sub = v["subscriptionType"].as_str().unwrap_or("");
+        let method = v["authMethod"].as_str().unwrap_or("");
+        if logged_in {
+            let plan = format_claude_plan(sub, method);
+            let detail = if !email.is_empty() {
+                email.clone()
+            } else if !method.is_empty() {
+                format!("Auth: {}", method)
+            } else {
+                "Đã đăng nhập Claude Code".to_string()
+            };
+            return (true, plan, email, detail);
+        }
+    }
+
+    if std::env::var("ANTHROPIC_API_KEY")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return (
+            true,
+            "Anthropic API Key".to_string(),
+            String::new(),
+            "ANTHROPIC_API_KEY".to_string(),
+        );
+    }
+
+    let detail = if !raw.is_empty() {
+        truncate_chars(raw, 120)
+    } else {
+        "Chưa đăng nhập Anthropic / Claude.ai".to_string()
+    };
+    (false, "Chưa đăng nhập".to_string(), String::new(), detail)
+}
+
+fn claude_default_models() -> Vec<AcpModel> {
+    let mut models = vec![
+        AcpModel {
+            model_id: "default".to_string(),
+            name: "Claude Default (Auto)".to_string(),
+        },
+        AcpModel {
+            model_id: "sonnet".to_string(),
+            name: "Claude Sonnet (Latest)".to_string(),
+        },
+        AcpModel {
+            model_id: "opus".to_string(),
+            name: "Claude Opus (Latest)".to_string(),
+        },
+        AcpModel {
+            model_id: "haiku".to_string(),
+            name: "Claude Haiku (Latest)".to_string(),
+        },
+    ];
+
+    if let Ok(home) = std::env::var("HOME") {
+        let settings_path = Path::new(&home).join(".claude").join("settings.json");
+        if let Ok(raw) = std::fs::read_to_string(settings_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !models.iter().any(|x| x.model_id == m) {
+                        models.insert(
+                            1,
+                            AcpModel {
+                                model_id: m.to_string(),
+                                name: m.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    models
+}
+
+fn encode_claude_project_slug(workspace_dir: &str) -> String {
+    workspace_dir
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn claude_projects_root() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let p = PathBuf::from(home).join(".claude").join("projects");
+    if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn find_claude_project_dirs(workspace_dir: Option<&str>) -> Vec<PathBuf> {
+    let Some(root) = claude_projects_root() else {
+        return Vec::new();
+    };
+    let Some(ws) = workspace_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return std::fs::read_dir(&root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+    };
+
+    let normalized_ws = ws.trim_end_matches('/');
+    let slug = encode_claude_project_slug(normalized_ws);
+    let exact = root.join(&slug);
+    let mut dirs = Vec::new();
+    if exact.is_dir() {
+        dirs.push(exact);
+    }
+
+    if dirs.is_empty() {
+        let slug_trim = slug.trim_start_matches('-');
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.trim_start_matches('-') == slug_trim {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn extract_claude_message_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if item["type"].as_str() == Some("text") {
+                if let Some(t) = item["text"].as_str() {
+                    parts.push(t.to_string());
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+fn describe_claude_tool(name: &str, input: &Value) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    let title = match lower.as_str() {
+        "bash" => {
+            let cmd = input["command"]
+                .as_str()
+                .or_else(|| input["description"].as_str())
+                .unwrap_or("shell command");
+            format!("Run: {}", truncate_chars(cmd.trim(), 72))
+        }
+        "read" | "edit" | "write" | "multiedit" | "notebookedit" => {
+            let fp = input["file_path"]
+                .as_str()
+                .or_else(|| input["notebook_path"].as_str())
+                .unwrap_or("");
+            let short = fp.rsplit('/').next().unwrap_or(fp);
+            if short.is_empty() {
+                name.to_string()
+            } else {
+                format!("{} {}", name, short)
+            }
+        }
+        "grep" | "glob" => {
+            let pat = input["pattern"].as_str().unwrap_or("");
+            if pat.is_empty() {
+                name.to_string()
+            } else {
+                format!("{} {}", name, truncate_chars(pat, 56))
+            }
+        }
+        "websearch" => {
+            let q = input["query"].as_str().unwrap_or("");
+            if q.is_empty() {
+                "WebSearch".to_string()
+            } else {
+                format!("Search: {}", truncate_chars(q, 56))
+            }
+        }
+        "webfetch" => {
+            let u = input["url"].as_str().unwrap_or("");
+            if u.is_empty() {
+                "WebFetch".to_string()
+            } else {
+                format!("Fetch: {}", truncate_chars(u, 56))
+            }
+        }
+        _ => {
+            if let Some(desc) = input["description"].as_str().filter(|s| !s.trim().is_empty()) {
+                format!("{}: {}", name, truncate_chars(desc.trim(), 56))
+            } else {
+                name.to_string()
+            }
+        }
+    };
+    let kind = match lower.as_str() {
+        "bash" => "command",
+        "edit" | "write" | "multiedit" | "notebookedit" => "file_change",
+        "read" | "grep" | "glob" => "read",
+        "websearch" | "webfetch" => "web_search",
+        _ => "tool",
+    };
+    (title, kind.to_string())
+}
+
+fn list_claude_sessions(workspace_dir: Option<&str>) -> Vec<AcpSessionSummary> {
+    let dirs = find_claude_project_dirs(workspace_dir);
+    let mut sessions = Vec::new();
+    let mut seen = HashSet::new();
+
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<(PathBuf, i64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                    return None;
+                }
+                let fname = p.file_name()?.to_string_lossy().to_string();
+                if fname.starts_with("agent-") {
+                    return None;
+                }
+                let mtime = std::fs::metadata(&p)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                Some((p, mtime))
+            })
+            .collect();
+
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+
+        for (path, mtime) in files.into_iter().take(60) {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !seen.insert(stem.to_string()) {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let reader = std::io::BufReader::new(file);
+            let mut title = String::new();
+            let mut cwd = workspace_dir.unwrap_or("").to_string();
+
+            use std::io::BufRead;
+            for line in reader.lines().take(80).flatten() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if cwd.is_empty() {
+                    if let Some(c) = v["cwd"].as_str().filter(|s| !s.is_empty()) {
+                        cwd = c.to_string();
+                    }
+                }
+                if title.is_empty()
+                    && v["type"].as_str() == Some("user")
+                    && !v["isMeta"].as_bool().unwrap_or(false)
+                {
+                    let txt = extract_claude_message_text(&v["message"]["content"]);
+                    let cleaned = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !cleaned.is_empty() && !cleaned.starts_with("<command-") {
+                        title = truncate_chars(&cleaned, 64);
+                        break;
+                    }
+                }
+            }
+
+            if title.is_empty() {
+                continue;
+            }
+
+            sessions.push(AcpSessionSummary {
+                session_id: stem.to_string(),
+                cwd,
+                title,
+                updated_at: unix_secs_to_iso8601(mtime),
+            });
+        }
+    }
+
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    sessions.truncate(50);
+    sessions
+}
+
+fn find_claude_session_file(workspace_dir: &str, session_id: &str) -> Option<PathBuf> {
+    let fname = format!("{}.jsonl", session_id);
+    for dir in find_claude_project_dirs(Some(workspace_dir)) {
+        let candidate = dir.join(&fname);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(root) = claude_projects_root() {
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for entry in rd.flatten() {
+                let candidate = entry.path().join(&fname);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn replay_claude_session_file(
+    app: &AppHandle,
+    workspace_dir: &str,
+    session_id: &str,
+) -> Option<String> {
+    let path = find_claude_session_file(workspace_dir, session_id)?;
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut last_model: Option<String> = None;
+
+    use std::io::BufRead;
+    for line in reader.lines().flatten() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let kind = v["type"].as_str().unwrap_or("");
+        match kind {
+            "user" => {
+                if v["isMeta"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                let content = &v["message"]["content"];
+                let text = extract_claude_message_text(content);
+                if !text.trim().is_empty() {
+                    emit_acp_chunk(
+                        app,
+                        session_id,
+                        json!({
+                            "sessionUpdate": "user_message_chunk",
+                            "content": { "type": "text", "text": text }
+                        }),
+                    );
+                }
+            }
+            "assistant" => {
+                if let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty()) {
+                    last_model = Some(m.to_string());
+                }
+                if let Some(arr) = v["message"]["content"].as_array() {
+                    for block in arr {
+                        match block["type"].as_str().unwrap_or("") {
+                            "thinking" => {
+                                if let Some(t) = block["thinking"].as_str().filter(|s| !s.is_empty())
+                                {
+                                    emit_acp_chunk(
+                                        app,
+                                        session_id,
+                                        json!({
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": format!("{}\n", t) }
+                                        }),
+                                    );
+                                }
+                            }
+                            "text" => {
+                                if let Some(t) = block["text"].as_str().filter(|s| !s.is_empty()) {
+                                    emit_acp_chunk(
+                                        app,
+                                        session_id,
+                                        json!({
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": t }
+                                        }),
+                                    );
+                                }
+                            }
+                            "tool_use" => {
+                                let call_id = block["id"]
+                                    .as_str()
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let name = block["name"].as_str().unwrap_or("Tool");
+                                let (title, tool_kind) =
+                                    describe_claude_tool(name, &block["input"]);
+                                emit_acp_chunk(
+                                    app,
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": call_id,
+                                        "title": title,
+                                        "status": "completed",
+                                        "kind": tool_kind
+                                    }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    last_model
+}
+
+fn build_enriched_path() -> String {
+    crate::deps::build_enriched_path()
+}
+
+fn unix_secs_to_iso8601(secs: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, minute, second
+    )
+}
+
+async fn send_raw(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    line.push('\n');
+    let mut guard = stdin.lock().await;
+    guard
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing to agent stdin: {}", e))?;
+    guard
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing agent stdin: {}", e))?;
+    Ok(())
+}
+
+async fn send_request(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut map = pending.lock().await;
+        map.insert(id, tx);
+    }
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+
+    if let Err(err) = send_raw(stdin, &req).await {
+        let mut map = pending.lock().await;
+        map.remove(&id);
+        return Err(err);
+    }
+
+    let resp = rx
+        .await
+        .map_err(|_| "Agent server closed before responding".to_string())?;
+
+    if let Some(err) = resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Agent error");
+        return Err(format!("Agent error: {}", msg));
+    }
+
+    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn parse_session_info(result: &Value, agent_name: &str, agent_version: &str) -> AcpSessionInfo {
+    let session_id = result["sessionId"].as_str().unwrap_or("").to_string();
+    let current_model_id = result["models"]["currentModelId"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let models = result["models"]["availableModels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m["modelId"].as_str()?.to_string();
+                    let name = m["name"].as_str().unwrap_or(&id).to_string();
+                    Some(AcpModel { model_id: id, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let tier_name = result["_meta"]["antigravity"]["tier"]["name"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+
+    AcpSessionInfo {
+        provider: AgentProvider::Antigravity.as_str().to_string(),
+        session_id,
+        models,
+        current_model_id,
+        agent_name: agent_name.to_string(),
+        agent_version: agent_version.to_string(),
+        tier_name,
+        authenticated: true,
+        account_email: String::new(),
+    }
+}
+
+fn parse_codex_account(account_res: &Value) -> (bool, String, String) {
+    let requires_auth = account_res["requiresOpenaiAuth"].as_bool().unwrap_or(true);
+    let acc = &account_res["account"];
+    if acc.is_null() {
+        return (!requires_auth, "Chưa đăng nhập".to_string(), String::new());
+    }
+    match acc["type"].as_str().unwrap_or("") {
+        "chatgpt" => {
+            let plan_raw = acc["planType"].as_str().unwrap_or("chatgpt");
+            let plan = match plan_raw {
+                "free" => "ChatGPT Free",
+                "plus" => "ChatGPT Plus",
+                "pro" => "ChatGPT Pro",
+                "team" => "ChatGPT Team",
+                "business" => "ChatGPT Business",
+                "enterprise" => "ChatGPT Enterprise",
+                "edu" => "ChatGPT Edu",
+                other => other,
+            }
+            .to_string();
+            let email = acc["email"].as_str().unwrap_or("").to_string();
+            (true, plan, email)
+        }
+        "apiKey" => (true, "OpenAI API Key".to_string(), "API Key".to_string()),
+        other => (
+            true,
+            if other.is_empty() {
+                "Codex Account".to_string()
+            } else {
+                other.to_string()
+            },
+            String::new(),
+        ),
+    }
+}
+
+fn describe_codex_item(item: &Value) -> Option<(String, String, String, String)> {
+    let item_type = item["type"].as_str()?;
+    let id = item["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    let raw_status = item["status"].as_str().unwrap_or("");
+    let mapped_status = match raw_status {
+        "failed" | "declined" => "failed",
+        "completed" => "completed",
+        _ => "in_progress",
+    }
+    .to_string();
+
+    match item_type {
+        "commandExecution" => {
+            let cmd = item["command"].as_str().unwrap_or("shell command");
+            let short = if cmd.len() > 72 {
+                format!("{}…", &cmd[..72])
+            } else {
+                cmd.to_string()
+            };
+            Some((id, format!("Run: {}", short), mapped_status, "execute".to_string()))
+        }
+        "fileChange" => {
+            let count = item["changes"].as_array().map(|a| a.len()).unwrap_or(0);
+            let first_path = item["changes"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|c| c["path"].as_str())
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
+            let title = match (first_path, count) {
+                (Some(f), n) if n > 1 => format!("Edit {} (+{} files)", f, n - 1),
+                (Some(f), _) => format!("Edit {}", f),
+                _ => "Edit files".to_string(),
+            };
+            Some((id, title, mapped_status, "edit".to_string()))
+        }
+        "mcpToolCall" => {
+            let server = item["server"].as_str().unwrap_or("mcp");
+            let tool = item["tool"].as_str().unwrap_or("tool");
+            Some((id, format!("MCP {}:{}", server, tool), mapped_status, "mcp".to_string()))
+        }
+        "webSearch" => {
+            let q = item["query"].as_str().unwrap_or("");
+            let title = if q.is_empty() {
+                "Web search".to_string()
+            } else {
+                format!("Search: {}", q)
+            };
+            Some((id, title, mapped_status, "search".to_string()))
+        }
+        "dynamicToolCall" | "collabAgentToolCall" => {
+            let tool = item["tool"].as_str().unwrap_or("agent tool");
+            Some((id, format!("Tool: {}", tool), mapped_status, "tool".to_string()))
+        }
+        "imageView" => {
+            let p = item["path"].as_str().unwrap_or("image");
+            let name = p.rsplit('/').next().unwrap_or(p);
+            Some((id, format!("View {}", name), mapped_status, "read".to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn emit_acp_chunk(app: &AppHandle, session_id: &str, update: Value) {
+    let _ = app.emit(
+        "acp-update",
+        json!({
+            "sessionId": session_id,
+            "update": update
+        }),
+    );
+}
+
+fn replay_codex_turns(app: &AppHandle, session_id: &str, turns: &[Value]) {
+    for turn in turns {
+        let Some(items) = turn["items"].as_array() else {
+            continue;
+        };
+        for item in items {
+            match item["type"].as_str().unwrap_or("") {
+                "userMessage" => {
+                    if let Some(content) = item["content"].as_array() {
+                        let mut parts = Vec::new();
+                        for part in content {
+                            if let Some(t) = part["text"].as_str() {
+                                if !t.is_empty() {
+                                    parts.push(t.to_string());
+                                }
+                            }
+                        }
+                        if !parts.is_empty() {
+                            emit_acp_chunk(
+                                app,
+                                session_id,
+                                json!({
+                                    "sessionUpdate": "user_message_chunk",
+                                    "content": { "type": "text", "text": parts.join("\n") }
+                                }),
+                            );
+                        }
+                    }
+                }
+                "reasoning" => {
+                    let mut text = String::new();
+                    if let Some(summary) = item["summary"].as_array() {
+                        for s in summary {
+                            if let Some(st) = s.as_str() {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(st);
+                            }
+                        }
+                    }
+                    if text.is_empty() {
+                        if let Some(content) = item["content"].as_array() {
+                            for s in content {
+                                if let Some(st) = s.as_str() {
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(st);
+                                }
+                            }
+                        }
+                    }
+                    if !text.is_empty() {
+                        emit_acp_chunk(
+                            app,
+                            session_id,
+                            json!({
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": { "type": "text", "text": text }
+                            }),
+                        );
+                    }
+                }
+                "agentMessage" => {
+                    if let Some(t) = item["text"].as_str() {
+                        if !t.is_empty() {
+                            emit_acp_chunk(
+                                app,
+                                session_id,
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": t }
+                                }),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    if let Some((id, title, status, kind)) = describe_codex_item(item) {
+                        let final_status = if status == "in_progress" {
+                            "completed".to_string()
+                        } else {
+                            status
+                        };
+                        emit_acp_chunk(
+                            app,
+                            session_id,
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": id,
+                                "title": title,
+                                "status": final_status,
+                                "kind": kind
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn start_antigravity_acp(
+    app: AppHandle,
+    workspace_dir: String,
+    auto_approve: bool,
+) -> Result<(AcpProcess, AcpSessionInfo), String> {
+    let agy_bin = resolve_agy_bin();
+    let mut cmd = Command::new(&agy_bin);
+    cmd.arg("acp");
+    if auto_approve {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+    cmd.current_dir(&workspace_dir)
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch '{} acp': {}", agy_bin, e))?;
+
+    let stdin = Arc::new(Mutex::new(
+        child.stdin.take().ok_or("Failed to open ACP stdin")?,
+    ));
+    let stdout = child.stdout.take().ok_or("Failed to open ACP stdout")?;
+    let stderr = child.stderr.take();
+
+    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Spawn stdout JSON-RPC reader
+    let reader_pending = Arc::clone(&pending);
+    let reader_stdin = Arc::clone(&stdin);
+    let reader_app = app.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+
+            let has_method = msg.get("method").and_then(|m| m.as_str());
+            let has_id = msg.get("id").and_then(|i| i.as_u64());
+
+            match (has_method, has_id) {
+                (None, Some(id)) => {
+                    let tx = {
+                        let mut map = reader_pending.lock().await;
+                        map.remove(&id)
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(msg);
+                    }
+                }
+                (Some("session/update"), _) => {
+                    if let Some(params) = msg.get("params") {
+                        let _ = reader_app.emit("acp-update", params);
+                    }
+                }
+                (Some("session/request_permission"), Some(req_id)) => {
+                    let option_id = msg["params"]["options"]
+                        .as_array()
+                        .and_then(|opts| {
+                            opts.iter()
+                                .find(|o| {
+                                    o["kind"]
+                                        .as_str()
+                                        .map(|k| k.starts_with("allow"))
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| opts.first())
+                        })
+                        .and_then(|o| o["optionId"].as_str())
+                        .unwrap_or("allow_once")
+                        .to_string();
+
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id
+                            }
+                        }
+                    });
+                    let _ = send_raw(&reader_stdin, &resp).await;
+                }
+                _ => {}
+            }
+        }
+        let _ = reader_app.emit("acp-disconnected", json!({ "provider": "antigravity" }));
+    });
+
+    // Drain stderr silently so child never blocks, without spamming WKWebView IPC
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+    }
+
+    let init_res = send_request(
+        &stdin,
+        &pending,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "MatchBoxIDE",
+                "version": "0.1.0"
+            }
+        }),
+    )
+    .await?;
+
+    let agent_name = init_res["agentInfo"]["name"]
+        .as_str()
+        .unwrap_or("Antigravity ACP")
+        .to_string();
+    let agent_version = init_res["agentInfo"]["version"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+
+    let sess_res = send_request(
+        &stdin,
+        &pending,
+        2,
+        "session/new",
+        json!({
+            "cwd": workspace_dir,
+            "mcpServers": []
+        }),
+    )
+    .await?;
+
+    let info = parse_session_info(&sess_res, &agent_name, &agent_version);
+
+    let proc = AcpProcess {
+        provider: AgentProvider::Antigravity,
+        child: Some(child),
+        stdin: Some(stdin),
+        pending,
+        next_id: AtomicU64::new(3),
+        session_id: info.session_id.clone(),
+        workspace_dir,
+        claude_bin: String::new(),
+        agent_name,
+        agent_version,
+        auto_approve,
+        models: info.models.clone(),
+        default_model_id: info.current_model_id.clone(),
+        tier_name: info.tier_name.clone(),
+        authenticated: true,
+        account_email: String::new(),
+        thread_models: Arc::new(Mutex::new(HashMap::new())),
+        active_turns: Arc::new(Mutex::new(HashMap::new())),
+        claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
+        claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    Ok((proc, info))
+}
+
+async fn start_codex_app_server(
+    app: AppHandle,
+    workspace_dir: String,
+    auto_approve: bool,
+) -> Result<(AcpProcess, AcpSessionInfo), String> {
+    let codex_bin = resolve_codex_bin();
+    let mut cmd = Command::new(&codex_bin);
+    cmd.args(["app-server", "--stdio"])
+        .current_dir(&workspace_dir)
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Không khởi động được Codex CLI ('{} app-server --stdio'): {}. Hãy cài bằng: npm i -g @openai/codex",
+            codex_bin, e
+        )
+    })?;
+
+    let stdin = Arc::new(Mutex::new(
+        child.stdin.take().ok_or("Failed to open Codex stdin")?,
+    ));
+    let stdout = child.stdout.take().ok_or("Failed to open Codex stdout")?;
+    let stderr = child.stderr.take();
+
+    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurn>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Spawn Codex JSON-RPC reader & event translator
+    let reader_pending = Arc::clone(&pending);
+    let reader_stdin = Arc::clone(&stdin);
+    let reader_turns = Arc::clone(&active_turns);
+    let reader_app = app.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+
+            let method = msg.get("method").and_then(|m| m.as_str());
+            let raw_id = msg.get("id");
+            let num_id = raw_id.and_then(|i| i.as_u64());
+
+            match (method, raw_id) {
+                // Response to our request
+                (None, Some(_)) => {
+                    if let Some(id) = num_id {
+                        let tx = {
+                            let mut map = reader_pending.lock().await;
+                            map.remove(&id)
+                        };
+                        if let Some(tx) = tx {
+                            let _ = tx.send(msg);
+                        }
+                    }
+                }
+                // Server-initiated request (approvals, etc.)
+                (Some(m), Some(req_id)) => {
+                    let result = match m {
+                        "item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval" => {
+                            json!({ "decision": "acceptForSession" })
+                        }
+                        "execCommandApproval" | "applyPatchApproval" => {
+                            json!({ "decision": "approved" })
+                        }
+                        "item/permissions/requestApproval" => {
+                            let perms = msg["params"]["permissions"].clone();
+                            json!({ "permissions": perms, "scope": "session" })
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": result
+                    });
+                    let _ = send_raw(&reader_stdin, &resp).await;
+                }
+                // Server notifications -> translate to unified `acp-update` events
+                (Some(m), None) => {
+                    let params = &msg["params"];
+                    match m {
+                        "item/agentMessage/delta" => {
+                            if let (Some(tid), Some(delta)) = (
+                                params["threadId"].as_str(),
+                                params["delta"].as_str(),
+                            ) {
+                                emit_acp_chunk(
+                                    &reader_app,
+                                    tid,
+                                    json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": delta }
+                                    }),
+                                );
+                            }
+                        }
+                        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                            if let (Some(tid), Some(delta)) = (
+                                params["threadId"].as_str(),
+                                params["delta"].as_str(),
+                            ) {
+                                emit_acp_chunk(
+                                    &reader_app,
+                                    tid,
+                                    json!({
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": { "type": "text", "text": delta }
+                                    }),
+                                );
+                            }
+                        }
+                        "item/reasoning/summaryPartAdded" => {
+                            if let Some(tid) = params["threadId"].as_str() {
+                                emit_acp_chunk(
+                                    &reader_app,
+                                    tid,
+                                    json!({
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": { "type": "text", "text": "\n" }
+                                    }),
+                                );
+                            }
+                        }
+                        "item/started" => {
+                            if let Some(tid) = params["threadId"].as_str() {
+                                if let Some((id, title, _, kind)) =
+                                    describe_codex_item(&params["item"])
+                                {
+                                    emit_acp_chunk(
+                                        &reader_app,
+                                        tid,
+                                        json!({
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": id,
+                                            "title": title,
+                                            "status": "in_progress",
+                                            "kind": kind
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        "item/completed" => {
+                            if let Some(tid) = params["threadId"].as_str() {
+                                if let Some((id, title, status, kind)) =
+                                    describe_codex_item(&params["item"])
+                                {
+                                    let final_status = if status == "in_progress" {
+                                        "completed".to_string()
+                                    } else {
+                                        status
+                                    };
+                                    emit_acp_chunk(
+                                        &reader_app,
+                                        tid,
+                                        json!({
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": id,
+                                            "title": title,
+                                            "status": final_status,
+                                            "kind": kind
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        "thread/tokenUsage/updated" => {
+                            if let Some(tid) = params["threadId"].as_str() {
+                                let used = params["tokenUsage"]["last"]["totalTokens"]
+                                    .as_u64()
+                                    .or_else(|| {
+                                        params["tokenUsage"]["total"]["totalTokens"].as_u64()
+                                    })
+                                    .unwrap_or(0);
+                                let size = params["tokenUsage"]["modelContextWindow"]
+                                    .as_u64()
+                                    .unwrap_or(272_000);
+                                emit_acp_chunk(
+                                    &reader_app,
+                                    tid,
+                                    json!({
+                                        "sessionUpdate": "usage_update",
+                                        "used": used,
+                                        "size": size
+                                    }),
+                                );
+                            }
+                        }
+                        "turn/completed" => {
+                            if let Some(tid) = params["threadId"].as_str() {
+                                let turn = params["turn"].clone();
+                                let turn_status = turn["status"].as_str().unwrap_or("completed");
+                                let res = if turn_status == "failed" {
+                                    let msg = turn["error"]["message"]
+                                        .as_str()
+                                        .unwrap_or("Codex turn failed")
+                                        .to_string();
+                                    Err(msg)
+                                } else {
+                                    Ok(turn)
+                                };
+                                let entry = {
+                                    let mut map = reader_turns.lock().await;
+                                    map.remove(tid)
+                                };
+                                if let Some(mut active) = entry {
+                                    if let Some(tx) = active.done_tx.take() {
+                                        let _ = tx.send(res);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Fail any in-flight turns when Codex disconnects
+        {
+            let mut map = reader_turns.lock().await;
+            for (_, mut active) in map.drain() {
+                if let Some(tx) = active.done_tx.take() {
+                    let _ = tx.send(Err("Codex server disconnected".to_string()));
+                }
+            }
+        }
+        let _ = reader_app.emit("acp-disconnected", json!({ "provider": "codex" }));
+    });
+
+    // Drain stderr silently so child never blocks, without spamming WKWebView IPC
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+    }
+
+    let init_res = send_request(
+        &stdin,
+        &pending,
+        1,
+        "initialize",
+        json!({
+            "clientInfo": {
+                "name": "MatchBoxIDE",
+                "version": "0.1.0"
+            }
+        }),
+    )
+    .await?;
+
+    let _ = send_raw(
+        &stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        }),
+    )
+    .await;
+
+    let ua = init_res["userAgent"].as_str().unwrap_or("");
+    let agent_version = ua
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.split('/').nth(1))
+        .unwrap_or("")
+        .to_string();
+    let agent_name = "Codex".to_string();
+
+    let account_res = send_request(&stdin, &pending, 2, "account/read", json!({}))
+        .await
+        .unwrap_or_else(|_| json!({ "account": null, "requiresOpenaiAuth": true }));
+    let (authenticated, tier_name, account_email) = parse_codex_account(&account_res);
+
+    let models_res = send_request(
+        &stdin,
+        &pending,
+        3,
+        "model/list",
+        json!({ "limit": 50 }),
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "data": [] }));
+
+    let mut default_model_id = String::new();
+    let models: Vec<AcpModel> = models_res["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
+                .filter_map(|m| {
+                    let id = m["model"]
+                        .as_str()
+                        .or_else(|| m["id"].as_str())?
+                        .to_string();
+                    let name = m["displayName"].as_str().unwrap_or(&id).to_string();
+                    if m["isDefault"].as_bool().unwrap_or(false) && default_model_id.is_empty() {
+                        default_model_id = id.clone();
+                    }
+                    Some(AcpModel { model_id: id, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let approval_policy = if auto_approve { "never" } else { "on-request" };
+    let sandbox = if auto_approve {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+
+    let thread_res = send_request(
+        &stdin,
+        &pending,
+        4,
+        "thread/start",
+        json!({
+            "cwd": workspace_dir,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox
+        }),
+    )
+    .await?;
+
+    let session_id = thread_res["thread"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let current_model_id = thread_res["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if !default_model_id.is_empty() {
+                Some(default_model_id.clone())
+            } else {
+                models.first().map(|m| m.model_id.clone())
+            }
+        })
+        .unwrap_or_default();
+
+    if default_model_id.is_empty() {
+        default_model_id = current_model_id.clone();
+    }
+
+    let thread_models = Arc::new(Mutex::new(HashMap::new()));
+    if !session_id.is_empty() && !current_model_id.is_empty() {
+        let mut map = thread_models.lock().await;
+        map.insert(session_id.clone(), current_model_id.clone());
+    }
+
+    let info = AcpSessionInfo {
+        provider: AgentProvider::Codex.as_str().to_string(),
+        session_id: session_id.clone(),
+        models: models.clone(),
+        current_model_id,
+        agent_name: agent_name.clone(),
+        agent_version: agent_version.clone(),
+        tier_name: tier_name.clone(),
+        authenticated,
+        account_email: account_email.clone(),
+    };
+
+    let proc = AcpProcess {
+        provider: AgentProvider::Codex,
+        child: Some(child),
+        stdin: Some(stdin),
+        pending,
+        next_id: AtomicU64::new(5),
+        session_id,
+        workspace_dir,
+        claude_bin: String::new(),
+        agent_name,
+        agent_version,
+        auto_approve,
+        models,
+        default_model_id,
+        tier_name,
+        authenticated,
+        account_email,
+        thread_models,
+        active_turns,
+        claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
+        claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    Ok((proc, info))
+}
+
+async fn start_claude_session(
+    workspace_dir: String,
+    auto_approve: bool,
+) -> Result<(AcpProcess, AcpSessionInfo), String> {
+    let claude_bin = resolve_claude_bin();
+    let ver_output = Command::new(&claude_bin)
+        .arg("--version")
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| {
+            format!(
+                "Không tìm thấy Claude Code CLI ('{}'): {}. Hãy mở Setup để tự cài hoặc chạy: curl -fsSL https://claude.ai/install.sh | bash",
+                claude_bin, e
+            )
+        })?;
+
+    if !ver_output.status.success() {
+        let err = String::from_utf8_lossy(&ver_output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("Không khởi động được Claude Code CLI ('{}')", claude_bin)
+        } else {
+            err
+        });
+    }
+
+    let ver_stdout = String::from_utf8_lossy(&ver_output.stdout);
+    let agent_version = ver_stdout
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let auth_out = Command::new(&claude_bin)
+        .args(["auth", "status"])
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+
+    let (authenticated, tier_name, account_email) = match auth_out {
+        Ok(o) => {
+            let out_s = String::from_utf8_lossy(&o.stdout).to_string();
+            let err_s = String::from_utf8_lossy(&o.stderr).to_string();
+            let (ok, plan, email, _) = parse_claude_auth_status(&out_s, &err_s, o.status.success());
+            (ok, plan, email)
+        }
+        Err(_) => (false, "Chưa đăng nhập".to_string(), String::new()),
+    };
+
+    let models = claude_default_models();
+    let default_model_id = models
+        .first()
+        .map(|m| m.model_id.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let session_id = generate_uuid_v4();
+    let thread_models = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let mut map = thread_models.lock().await;
+        map.insert(session_id.clone(), default_model_id.clone());
+    }
+
+    let agent_name = "Claude".to_string();
+    let info = AcpSessionInfo {
+        provider: AgentProvider::Claude.as_str().to_string(),
+        session_id: session_id.clone(),
+        models: models.clone(),
+        current_model_id: default_model_id.clone(),
+        agent_name: agent_name.clone(),
+        agent_version: agent_version.clone(),
+        tier_name: tier_name.clone(),
+        authenticated,
+        account_email: account_email.clone(),
+    };
+
+    let proc = AcpProcess {
+        provider: AgentProvider::Claude,
+        child: None,
+        stdin: None,
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        next_id: AtomicU64::new(1),
+        session_id,
+        workspace_dir,
+        claude_bin,
+        agent_name,
+        agent_version,
+        auto_approve,
+        models,
+        default_model_id,
+        tier_name,
+        authenticated,
+        account_email,
+        thread_models,
+        active_turns: Arc::new(Mutex::new(HashMap::new())),
+        claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
+        claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    Ok((proc, info))
+}
+
+#[tauri::command]
+pub async fn acp_start(
+    app: AppHandle,
+    state: State<'_, AcpState>,
+    workspace_dir: String,
+    auto_approve: Option<bool>,
+    provider: Option<String>,
+) -> Result<AcpSessionInfo, String> {
+    let target_provider = AgentProvider::parse(provider);
+    {
+        let mut prov_guard = state.active_provider.lock().await;
+        *prov_guard = target_provider;
+    }
+
+    // Stop existing process if any
+    {
+        let mut guard = state.inner.lock().await;
+        if let Some(mut existing) = guard.take() {
+            if let Some(mut child) = existing.child.take() {
+                let _ = child.kill().await;
+            }
+            let mut pids = existing.claude_active_pids.lock().await;
+            for (_, pid) in pids.drain() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+        }
+    }
+
+    let approve = auto_approve.unwrap_or(true);
+    let (proc, info) = match target_provider {
+        AgentProvider::Antigravity => start_antigravity_acp(app, workspace_dir, approve).await?,
+        AgentProvider::Codex => start_codex_app_server(app, workspace_dir, approve).await?,
+        AgentProvider::Claude => start_claude_session(workspace_dir, approve).await?,
+    };
+
+    let mut guard = state.inner.lock().await;
+    *guard = Some(proc);
+
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn acp_new_session(
+    state: State<'_, AcpState>,
+    workspace_dir: String,
+) -> Result<AcpSessionInfo, String> {
+    let (
+        provider,
+        stdin,
+        pending,
+        id,
+        agent_name,
+        agent_version,
+        auto_approve,
+        models,
+        default_model_id,
+        tier_name,
+        authenticated,
+        account_email,
+        thread_models,
+    ) = {
+        let guard = state.inner.lock().await;
+        let proc = guard.as_ref().ok_or("Agent not started")?;
+        (
+            proc.provider,
+            proc.stdin.clone(),
+            Arc::clone(&proc.pending),
+            proc.next_id.fetch_add(1, Ordering::SeqCst),
+            proc.agent_name.clone(),
+            proc.agent_version.clone(),
+            proc.auto_approve,
+            proc.models.clone(),
+            proc.default_model_id.clone(),
+            proc.tier_name.clone(),
+            proc.authenticated,
+            proc.account_email.clone(),
+            Arc::clone(&proc.thread_models),
+        )
+    };
+
+    let info = match provider {
+        AgentProvider::Antigravity => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let sess_res = send_request(
+                &stdin,
+                &pending,
+                id,
+                "session/new",
+                json!({
+                    "cwd": workspace_dir,
+                    "mcpServers": []
+                }),
+            )
+            .await?;
+            parse_session_info(&sess_res, &agent_name, &agent_version)
+        }
+        AgentProvider::Codex => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let approval_policy = if auto_approve { "never" } else { "on-request" };
+            let sandbox = if auto_approve {
+                "danger-full-access"
+            } else {
+                "workspace-write"
+            };
+            let thread_res = send_request(
+                &stdin,
+                &pending,
+                id,
+                "thread/start",
+                json!({
+                    "cwd": workspace_dir,
+                    "model": if default_model_id.is_empty() { Value::Null } else { json!(default_model_id) },
+                    "approvalPolicy": approval_policy,
+                    "sandbox": sandbox
+                }),
+            )
+            .await?;
+            let session_id = thread_res["thread"]["id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let current_model_id = thread_res["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(default_model_id);
+            if !session_id.is_empty() && !current_model_id.is_empty() {
+                let mut map = thread_models.lock().await;
+                map.insert(session_id.clone(), current_model_id.clone());
+            }
+            AcpSessionInfo {
+                provider: AgentProvider::Codex.as_str().to_string(),
+                session_id,
+                models,
+                current_model_id,
+                agent_name,
+                agent_version,
+                tier_name,
+                authenticated,
+                account_email,
+            }
+        }
+        AgentProvider::Claude => {
+            let session_id = generate_uuid_v4();
+            let current_model_id = if default_model_id.is_empty() {
+                "default".to_string()
+            } else {
+                default_model_id
+            };
+            {
+                let mut map = thread_models.lock().await;
+                map.insert(session_id.clone(), current_model_id.clone());
+            }
+            AcpSessionInfo {
+                provider: AgentProvider::Claude.as_str().to_string(),
+                session_id,
+                models,
+                current_model_id,
+                agent_name,
+                agent_version,
+                tier_name,
+                authenticated,
+                account_email,
+            }
+        }
+    };
+
+    {
+        let mut guard = state.inner.lock().await;
+        if let Some(proc) = guard.as_mut() {
+            proc.session_id = info.session_id.clone();
+        }
+    }
+
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn acp_list_sessions(
+    state: State<'_, AcpState>,
+    workspace_dir: Option<String>,
+) -> Result<Vec<AcpSessionSummary>, String> {
+    let (provider, stdin, pending, id) = {
+        let guard = state.inner.lock().await;
+        let proc = guard.as_ref().ok_or("Agent not started")?;
+        (
+            proc.provider,
+            proc.stdin.clone(),
+            Arc::clone(&proc.pending),
+            proc.next_id.fetch_add(1, Ordering::SeqCst),
+        )
+    };
+
+    match provider {
+        AgentProvider::Antigravity => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let params = match workspace_dir.filter(|d| !d.trim().is_empty()) {
+                Some(cwd) => json!({ "cwd": cwd }),
+                None => json!({}),
+            };
+
+            let res = send_request(&stdin, &pending, id, "session/list", params).await?;
+
+            let mut sessions: Vec<AcpSessionSummary> = res["sessions"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let session_id = item["sessionId"].as_str()?.to_string();
+                            let cwd = item["cwd"].as_str().unwrap_or("").to_string();
+                            let title = item["title"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Untitled thread")
+                                .to_string();
+                            let updated_at = item["updatedAt"].as_str().unwrap_or("").to_string();
+                            Some(AcpSessionSummary {
+                                session_id,
+                                cwd,
+                                title,
+                                updated_at,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            Ok(sessions)
+        }
+        AgentProvider::Codex => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let mut params = json!({
+                "limit": 50,
+                "sortKey": "updated_at",
+                "sortDirection": "desc"
+            });
+            if let Some(cwd) = workspace_dir.filter(|d| !d.trim().is_empty()) {
+                params["cwd"] = json!(cwd);
+            }
+
+            let res = send_request(&stdin, &pending, id, "thread/list", params).await?;
+
+            let mut sessions: Vec<AcpSessionSummary> = res["data"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let session_id = item["id"].as_str()?.to_string();
+                            let cwd = item["cwd"].as_str().unwrap_or("").to_string();
+                            let raw_title = item["name"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    item["preview"].as_str().filter(|s| !s.trim().is_empty())
+                                })
+                                .unwrap_or("Untitled thread");
+                            let title = raw_title
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let title = truncate_chars(&title, 64);
+                            let updated_secs = item["updatedAt"].as_i64().unwrap_or(0);
+                            let updated_at = unix_secs_to_iso8601(updated_secs);
+                            Some(AcpSessionSummary {
+                                session_id,
+                                cwd,
+                                title,
+                                updated_at,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            Ok(sessions)
+        }
+        AgentProvider::Claude => {
+            let ws = workspace_dir;
+            tokio::task::spawn_blocking(move || list_claude_sessions(ws.as_deref()))
+                .await
+                .map_err(|e| format!("Failed listing Claude sessions: {}", e))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn acp_load_session(
+    app: AppHandle,
+    state: State<'_, AcpState>,
+    workspace_dir: String,
+    session_id: String,
+) -> Result<AcpSessionInfo, String> {
+    let (
+        provider,
+        stdin,
+        pending,
+        id,
+        agent_name,
+        agent_version,
+        auto_approve,
+        models,
+        default_model_id,
+        tier_name,
+        authenticated,
+        account_email,
+        thread_models,
+        claude_started_sessions,
+    ) = {
+        let guard = state.inner.lock().await;
+        let proc = guard.as_ref().ok_or("Agent not started")?;
+        (
+            proc.provider,
+            proc.stdin.clone(),
+            Arc::clone(&proc.pending),
+            proc.next_id.fetch_add(1, Ordering::SeqCst),
+            proc.agent_name.clone(),
+            proc.agent_version.clone(),
+            proc.auto_approve,
+            proc.models.clone(),
+            proc.default_model_id.clone(),
+            proc.tier_name.clone(),
+            proc.authenticated,
+            proc.account_email.clone(),
+            Arc::clone(&proc.thread_models),
+            Arc::clone(&proc.claude_started_sessions),
+        )
+    };
+
+    let info = match provider {
+        AgentProvider::Antigravity => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let sess_res = send_request(
+                &stdin,
+                &pending,
+                id,
+                "session/load",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": workspace_dir,
+                    "mcpServers": []
+                }),
+            )
+            .await?;
+
+            let mut info = parse_session_info(&sess_res, &agent_name, &agent_version);
+            if info.session_id.is_empty() {
+                info.session_id = session_id;
+            }
+            info
+        }
+        AgentProvider::Codex => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let approval_policy = if auto_approve { "never" } else { "on-request" };
+            let sandbox = if auto_approve {
+                "danger-full-access"
+            } else {
+                "workspace-write"
+            };
+            let res = send_request(
+                &stdin,
+                &pending,
+                id,
+                "thread/resume",
+                json!({
+                    "threadId": session_id,
+                    "cwd": workspace_dir,
+                    "approvalPolicy": approval_policy,
+                    "sandbox": sandbox
+                }),
+            )
+            .await?;
+
+            let mut turns = res["thread"]["turns"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+
+            if turns.is_empty() {
+                let read_id = {
+                    let guard = state.inner.lock().await;
+                    guard
+                        .as_ref()
+                        .map(|p| p.next_id.fetch_add(1, Ordering::SeqCst))
+                        .unwrap_or(id + 1)
+                };
+                if let Ok(read_res) = send_request(
+                    &stdin,
+                    &pending,
+                    read_id,
+                    "thread/read",
+                    json!({
+                        "threadId": session_id,
+                        "includeTurns": true
+                    }),
+                )
+                .await
+                {
+                    if let Some(arr) = read_res["thread"]["turns"].as_array() {
+                        turns = arr.clone();
+                    }
+                }
+            }
+
+            replay_codex_turns(&app, &session_id, &turns);
+
+            let current_model_id = res["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(default_model_id);
+            if !current_model_id.is_empty() {
+                let mut map = thread_models.lock().await;
+                map.insert(session_id.clone(), current_model_id.clone());
+            }
+
+            AcpSessionInfo {
+                provider: AgentProvider::Codex.as_str().to_string(),
+                session_id,
+                models,
+                current_model_id,
+                agent_name,
+                agent_version,
+                tier_name,
+                authenticated,
+                account_email,
+            }
+        }
+        AgentProvider::Claude => {
+            let app_clone = app.clone();
+            let ws_clone = workspace_dir.clone();
+            let sid_clone = session_id.clone();
+            let _last_model = tokio::task::spawn_blocking(move || {
+                replay_claude_session_file(&app_clone, &ws_clone, &sid_clone)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            {
+                let mut started = claude_started_sessions.lock().await;
+                started.insert(session_id.clone());
+            }
+
+            let current_model_id = {
+                let map = thread_models.lock().await;
+                map.get(&session_id)
+                    .cloned()
+                    .unwrap_or_else(|| default_model_id.clone())
+            };
+
+            AcpSessionInfo {
+                provider: AgentProvider::Claude.as_str().to_string(),
+                session_id,
+                models,
+                current_model_id,
+                agent_name,
+                agent_version,
+                tier_name,
+                authenticated,
+                account_email,
+            }
+        }
+    };
+
+    {
+        let mut guard = state.inner.lock().await;
+        if let Some(proc) = guard.as_mut() {
+            proc.session_id = info.session_id.clone();
+        }
+    }
+
+    Ok(info)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() >= 3 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() == 4 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Some(out)
+}
+
+fn image_mime_for_path(path: &str) -> Option<&'static str> {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else if lower.ends_with(".bmp") {
+        Some("image/bmp")
+    } else if lower.ends_with(".ico") {
+        Some("image/x-icon")
+    } else if lower.ends_with(".avif") {
+        Some("image/avif")
+    } else if lower.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else if lower.ends_with(".heic") {
+        Some("image/heic")
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        Some("image/tiff")
+    } else {
+        None
+    }
+}
+
+fn resolve_attachment_path(workspace_dir: &str, raw: &str) -> String {
+    let stripped = raw.trim().strip_prefix("file://").unwrap_or(raw.trim());
+    let p = Path::new(stripped);
+    if p.is_absolute() || workspace_dir.trim().is_empty() {
+        stripped.to_string()
+    } else {
+        Path::new(workspace_dir)
+            .join(p)
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+fn ext_for_mime(mime: &str) -> &'static str {
+    if mime.contains("jpeg") || mime.contains("jpg") {
+        "jpg"
+    } else if mime.contains("webp") {
+        "webp"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "png"
+    }
+}
+
+#[tauri::command]
+pub async fn acp_prompt(
+    app: AppHandle,
+    state: State<'_, AcpState>,
+    session_id: Option<String>,
+    prompt: String,
+    attached_paths: Option<Vec<String>>,
+    inline_images: Option<Vec<InlineImageAttachment>>,
+) -> Result<Value, String> {
+    let (
+        provider,
+        stdin,
+        pending,
+        id,
+        target_session_id,
+        thread_models,
+        active_turns,
+        workspace_dir,
+        claude_bin,
+        auto_approve,
+        claude_started_sessions,
+        claude_active_pids,
+    ) = {
+        let guard = state.inner.lock().await;
+        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let sid = session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| proc.session_id.clone());
+        (
+            proc.provider,
+            proc.stdin.clone(),
+            Arc::clone(&proc.pending),
+            proc.next_id.fetch_add(1, Ordering::SeqCst),
+            sid,
+            Arc::clone(&proc.thread_models),
+            Arc::clone(&proc.active_turns),
+            proc.workspace_dir.clone(),
+            proc.claude_bin.clone(),
+            proc.auto_approve,
+            Arc::clone(&proc.claude_started_sessions),
+            Arc::clone(&proc.claude_active_pids),
+        )
+    };
+
+    match provider {
+        AgentProvider::Antigravity => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let mut prompt_blocks: Vec<Value> = Vec::new();
+            let mut path_refs: Vec<String> = Vec::new();
+
+            if let Some(paths) = attached_paths {
+                for raw_p in paths {
+                    let p = resolve_attachment_path(&workspace_dir, &raw_p);
+                    path_refs.push(format!("@[{}]", p));
+                    if let Some(mime) = image_mime_for_path(&p) {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            if bytes.len() <= 20 * 1024 * 1024 {
+                                prompt_blocks.push(json!({
+                                    "type": "image",
+                                    "mimeType": mime,
+                                    "data": encode_base64(&bytes)
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(imgs) = inline_images {
+                for img in imgs {
+                    prompt_blocks.push(json!({
+                        "type": "image",
+                        "mimeType": img.mime_type,
+                        "data": img.data_base64
+                    }));
+                }
+            }
+
+            let final_text = if path_refs.is_empty() {
+                prompt
+            } else {
+                format!("{}\n{}", path_refs.join(" "), prompt)
+            };
+
+            prompt_blocks.insert(
+                0,
+                json!({
+                    "type": "text",
+                    "text": final_text
+                }),
+            );
+
+            send_request(
+                &stdin,
+                &pending,
+                id,
+                "session/prompt",
+                json!({
+                    "sessionId": target_session_id,
+                    "prompt": prompt_blocks
+                }),
+            )
+            .await
+        }
+        AgentProvider::Codex => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let mut input_items: Vec<Value> = Vec::new();
+            let mut path_refs: Vec<String> = Vec::new();
+            let mut temp_files: Vec<std::path::PathBuf> = Vec::new();
+
+            if let Some(paths) = attached_paths {
+                for raw_p in paths {
+                    let p = resolve_attachment_path(&workspace_dir, &raw_p);
+                    if image_mime_for_path(&p).is_some() {
+                        input_items.push(json!({
+                            "type": "localImage",
+                            "path": p
+                        }));
+                    } else {
+                        path_refs.push(format!("@[{}]", p));
+                    }
+                }
+            }
+
+            if let Some(imgs) = inline_images {
+                for (idx, img) in imgs.iter().enumerate() {
+                    if let Some(bytes) = decode_base64(&img.data_base64) {
+                        let ext = ext_for_mime(&img.mime_type);
+                        let tmp = std::env::temp_dir().join(format!(
+                            "matchbox-codex-img-{}-{}-{}.{}",
+                            std::process::id(),
+                            id,
+                            idx,
+                            ext
+                        ));
+                        if std::fs::write(&tmp, bytes).is_ok() {
+                            input_items.push(json!({
+                                "type": "localImage",
+                                "path": tmp.to_string_lossy().to_string()
+                            }));
+                            temp_files.push(tmp);
+                        }
+                    }
+                }
+            }
+
+            let final_text = if path_refs.is_empty() {
+                prompt
+            } else {
+                format!("{}\n{}", path_refs.join(" "), prompt)
+            };
+
+            input_items.insert(
+                0,
+                json!({
+                    "type": "text",
+                    "text": final_text,
+                    "text_elements": []
+                }),
+            );
+
+            let selected_model = {
+                let map = thread_models.lock().await;
+                map.get(&target_session_id).cloned()
+            };
+
+            let (done_tx, done_rx) = oneshot::channel();
+            {
+                let mut map = active_turns.lock().await;
+                map.insert(
+                    target_session_id.clone(),
+                    ActiveCodexTurn {
+                        turn_id: None,
+                        done_tx: Some(done_tx),
+                    },
+                );
+            }
+
+            let mut params = json!({
+                "threadId": target_session_id,
+                "input": input_items
+            });
+            if let Some(m) = selected_model.filter(|s| !s.is_empty()) {
+                params["model"] = json!(m);
+            }
+
+            let start_res = send_request(&stdin, &pending, id, "turn/start", params).await;
+            let start_val = match start_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut map = active_turns.lock().await;
+                    map.remove(&target_session_id);
+                    for f in temp_files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                    return Err(e);
+                }
+            };
+
+            if let Some(turn_id) = start_val["turn"]["id"].as_str() {
+                let mut map = active_turns.lock().await;
+                if let Some(active) = map.get_mut(&target_session_id) {
+                    active.turn_id = Some(turn_id.to_string());
+                }
+            }
+
+            let result = match done_rx.await {
+                Ok(res) => res,
+                Err(_) => Err("Codex turn interrupted before completion".to_string()),
+            };
+
+            for f in temp_files {
+                let _ = std::fs::remove_file(f);
+            }
+
+            result
+        }
+        AgentProvider::Claude => {
+            let mut path_refs: Vec<String> = Vec::new();
+            let mut image_paths: Vec<String> = Vec::new();
+            let mut temp_files: Vec<PathBuf> = Vec::new();
+
+            if let Some(paths) = attached_paths {
+                for raw_p in paths {
+                    let p = resolve_attachment_path(&workspace_dir, &raw_p);
+                    if image_mime_for_path(&p).is_some() {
+                        image_paths.push(p);
+                    } else {
+                        path_refs.push(format!("@[{}]", p));
+                    }
+                }
+            }
+
+            if let Some(imgs) = inline_images {
+                for (idx, img) in imgs.iter().enumerate() {
+                    if let Some(bytes) = decode_base64(&img.data_base64) {
+                        let ext = ext_for_mime(&img.mime_type);
+                        let tmp = std::env::temp_dir().join(format!(
+                            "matchbox-claude-img-{}-{}-{}.{}",
+                            std::process::id(),
+                            id,
+                            idx,
+                            ext
+                        ));
+                        if std::fs::write(&tmp, bytes).is_ok() {
+                            image_paths.push(tmp.to_string_lossy().to_string());
+                            temp_files.push(tmp);
+                        }
+                    }
+                }
+            }
+
+            let mut header_parts: Vec<String> = Vec::new();
+            if !path_refs.is_empty() {
+                header_parts.push(path_refs.join(" "));
+            }
+            if !image_paths.is_empty() {
+                let list = image_paths
+                    .iter()
+                    .map(|p| format!("- {}", p))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                header_parts.push(format!(
+                    "Attached image file(s) (please use the Read tool to view them):\n{}",
+                    list
+                ));
+            }
+            let final_text = if header_parts.is_empty() {
+                prompt
+            } else {
+                format!("{}\n\n{}", header_parts.join("\n"), prompt)
+            };
+
+            let selected_model = {
+                let map = thread_models.lock().await;
+                map.get(&target_session_id).cloned()
+            };
+
+            let should_resume = {
+                let started = claude_started_sessions.lock().await;
+                started.contains(&target_session_id)
+                    || find_claude_session_file(&workspace_dir, &target_session_id).is_some()
+            };
+
+            let bin = if claude_bin.is_empty() {
+                resolve_claude_bin()
+            } else {
+                claude_bin
+            };
+
+            let mut cmd = Command::new(&bin);
+            cmd.args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+            ]);
+            if auto_approve {
+                cmd.args(["--permission-mode", "bypassPermissions"]);
+            }
+            if let Some(m) = selected_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "default")
+            {
+                cmd.args(["--model", m]);
+            }
+            if should_resume {
+                cmd.args(["--resume", &target_session_id]);
+            } else {
+                cmd.args(["--session-id", &target_session_id]);
+            }
+
+            cmd.current_dir(&workspace_dir)
+                .env("PATH", build_enriched_path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    for f in temp_files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                    return Err(format!("Không thể chạy Claude CLI ('{}'): {}", bin, e));
+                }
+            };
+
+            if let Some(pid) = child.id() {
+                let mut pids = claude_active_pids.lock().await;
+                pids.insert(target_session_id.clone(), pid);
+            }
+
+            if let Some(mut child_stdin) = child.stdin.take() {
+                let _ = child_stdin.write_all(final_text.as_bytes()).await;
+                let _ = child_stdin.flush().await;
+                drop(child_stdin);
+            }
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let err_task = tokio::spawn(async move {
+                let mut tail: Vec<String> = Vec::new();
+                if let Some(err) = stderr {
+                    let mut lines = BufReader::new(err).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if !line.trim().is_empty() {
+                            tail.push(line);
+                            if tail.len() > 8 {
+                                tail.remove(0);
+                            }
+                        }
+                    }
+                }
+                tail.join("\n")
+            });
+
+            let mut streamed_text_in_msg = false;
+            let mut result_error: Option<String> = None;
+            let mut active_tool_ids: HashMap<usize, String> = HashMap::new();
+
+            if let Some(out) = stdout {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+
+                    match msg["type"].as_str().unwrap_or("") {
+                        "system" => {
+                            if msg["subtype"].as_str() == Some("init") {
+                                let mut started = claude_started_sessions.lock().await;
+                                started.insert(target_session_id.clone());
+                            }
+                        }
+                        "stream_event" => {
+                            let ev = &msg["event"];
+                            match ev["type"].as_str().unwrap_or("") {
+                                "message_start" => {
+                                    streamed_text_in_msg = false;
+                                    active_tool_ids.clear();
+                                    if let Some(usage) = ev["message"]["usage"].as_object() {
+                                        let used = usage
+                                            .get("input_tokens")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0)
+                                            + usage
+                                                .get("cache_creation_input_tokens")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0)
+                                            + usage
+                                                .get("cache_read_input_tokens")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0);
+                                        if used > 0 {
+                                            emit_acp_chunk(
+                                                &app,
+                                                &target_session_id,
+                                                json!({
+                                                    "sessionUpdate": "usage_update",
+                                                    "used": used,
+                                                    "size": 200000
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                                "content_block_start" => {
+                                    let idx = ev["index"].as_u64().unwrap_or(0) as usize;
+                                    let cb = &ev["content_block"];
+                                    if cb["type"].as_str() == Some("tool_use") {
+                                        let call_id = cb["id"]
+                                            .as_str()
+                                            .unwrap_or("tool")
+                                            .to_string();
+                                        let name = cb["name"].as_str().unwrap_or("Tool");
+                                        let (title, kind) =
+                                            describe_claude_tool(name, &cb["input"]);
+                                        active_tool_ids.insert(idx, call_id.clone());
+                                        emit_acp_chunk(
+                                            &app,
+                                            &target_session_id,
+                                            json!({
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": call_id,
+                                                "title": title,
+                                                "status": "in_progress",
+                                                "kind": kind
+                                            }),
+                                        );
+                                    }
+                                }
+                                "content_block_delta" => {
+                                    let delta = &ev["delta"];
+                                    match delta["type"].as_str().unwrap_or("") {
+                                        "text_delta" => {
+                                            if let Some(txt) =
+                                                delta["text"].as_str().filter(|s| !s.is_empty())
+                                            {
+                                                streamed_text_in_msg = true;
+                                                emit_acp_chunk(
+                                                    &app,
+                                                    &target_session_id,
+                                                    json!({
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": txt }
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        "thinking_delta" => {
+                                            if let Some(th) =
+                                                delta["thinking"].as_str().filter(|s| !s.is_empty())
+                                            {
+                                                emit_acp_chunk(
+                                                    &app,
+                                                    &target_session_id,
+                                                    json!({
+                                                        "sessionUpdate": "agent_thought_chunk",
+                                                        "content": { "type": "text", "text": th }
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        "assistant" => {
+                            if let Some(arr) = msg["message"]["content"].as_array() {
+                                for block in arr {
+                                    match block["type"].as_str().unwrap_or("") {
+                                        "tool_use" => {
+                                            let call_id = block["id"]
+                                                .as_str()
+                                                .unwrap_or("tool")
+                                                .to_string();
+                                            let name = block["name"].as_str().unwrap_or("Tool");
+                                            let (title, kind) =
+                                                describe_claude_tool(name, &block["input"]);
+                                            emit_acp_chunk(
+                                                &app,
+                                                &target_session_id,
+                                                json!({
+                                                    "sessionUpdate": "tool_call_update",
+                                                    "toolCallId": call_id,
+                                                    "title": title,
+                                                    "status": "in_progress",
+                                                    "kind": kind
+                                                }),
+                                            );
+                                        }
+                                        "text" if !streamed_text_in_msg => {
+                                            if let Some(txt) =
+                                                block["text"].as_str().filter(|s| !s.is_empty())
+                                            {
+                                                emit_acp_chunk(
+                                                    &app,
+                                                    &target_session_id,
+                                                    json!({
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": txt }
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(usage) = msg["message"]["usage"].as_object() {
+                                let used = usage
+                                    .get("input_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    + usage
+                                        .get("cache_creation_input_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                    + usage
+                                        .get("cache_read_input_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                    + usage
+                                        .get("output_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                if used > 0 {
+                                    emit_acp_chunk(
+                                        &app,
+                                        &target_session_id,
+                                        json!({
+                                            "sessionUpdate": "usage_update",
+                                            "used": used,
+                                            "size": 200000
+                                        }),
+                                    );
+                                }
+                            }
+                            streamed_text_in_msg = false;
+                        }
+                        "user" => {
+                            if let Some(arr) = msg["message"]["content"].as_array() {
+                                for block in arr {
+                                    if block["type"].as_str() == Some("tool_result") {
+                                        if let Some(call_id) = block["tool_use_id"].as_str() {
+                                            let is_err =
+                                                block["is_error"].as_bool().unwrap_or(false);
+                                            emit_acp_chunk(
+                                                &app,
+                                                &target_session_id,
+                                                json!({
+                                                    "sessionUpdate": "tool_call_update",
+                                                    "toolCallId": call_id,
+                                                    "status": if is_err { "failed" } else { "completed" }
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "result" => {
+                            if msg["is_error"].as_bool().unwrap_or(false) {
+                                let err_msg = msg["result"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("Claude turn failed")
+                                    .to_string();
+                                result_error = Some(err_msg);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let status = child.wait().await;
+            {
+                let mut pids = claude_active_pids.lock().await;
+                pids.remove(&target_session_id);
+            }
+            {
+                let mut started = claude_started_sessions.lock().await;
+                started.insert(target_session_id.clone());
+            }
+            let err_str = err_task.await.unwrap_or_default();
+
+            for f in temp_files {
+                let _ = std::fs::remove_file(f);
+            }
+
+            if let Some(err) = result_error {
+                return Err(err);
+            }
+            match status {
+                Ok(s) if s.success() => Ok(json!({ "status": "completed" })),
+                Ok(s) => {
+                    if !err_str.is_empty() {
+                        Err(err_str)
+                    } else {
+                        Err(format!("Claude exited with status {:?}", s.code()))
+                    }
+                }
+                Err(e) => Err(format!("Failed waiting for Claude: {}", e)),
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn acp_cancel(
+    state: State<'_, AcpState>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let (provider, stdin, pending, id, target_session_id, active_turns, claude_active_pids) = {
+        let guard = state.inner.lock().await;
+        let proc = guard.as_ref().ok_or("Agent not started")?;
+        let sid = session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| proc.session_id.clone());
+        (
+            proc.provider,
+            proc.stdin.clone(),
+            Arc::clone(&proc.pending),
+            proc.next_id.fetch_add(1, Ordering::SeqCst),
+            sid,
+            Arc::clone(&proc.active_turns),
+            Arc::clone(&proc.claude_active_pids),
+        )
+    };
+
+    match provider {
+        AgentProvider::Antigravity => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": target_session_id }
+            });
+            send_raw(&stdin, &notif).await
+        }
+        AgentProvider::Codex => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let turn_id = {
+                let map = active_turns.lock().await;
+                map.get(&target_session_id)
+                    .and_then(|t| t.turn_id.clone())
+            };
+            if let Some(tid) = turn_id {
+                let _ = send_request(
+                    &stdin,
+                    &pending,
+                    id,
+                    "turn/interrupt",
+                    json!({
+                        "threadId": target_session_id,
+                        "turnId": tid
+                    }),
+                )
+                .await;
+            }
+            Ok(())
+        }
+        AgentProvider::Claude => {
+            let pid = {
+                let mut map = claude_active_pids.lock().await;
+                map.remove(&target_session_id)
+            };
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn acp_set_model(
+    state: State<'_, AcpState>,
+    session_id: Option<String>,
+    model_id: String,
+) -> Result<(), String> {
+    let (provider, stdin, pending, id, target_session_id, thread_models) = {
+        let mut guard = state.inner.lock().await;
+        let proc = guard.as_mut().ok_or("Agent not started")?;
+        proc.default_model_id = model_id.clone();
+        let sid = session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| proc.session_id.clone());
+        (
+            proc.provider,
+            proc.stdin.clone(),
+            Arc::clone(&proc.pending),
+            proc.next_id.fetch_add(1, Ordering::SeqCst),
+            sid,
+            Arc::clone(&proc.thread_models),
+        )
+    };
+
+    match provider {
+        AgentProvider::Antigravity => {
+            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let _ = send_request(
+                &stdin,
+                &pending,
+                id,
+                "session/set_model",
+                json!({
+                    "sessionId": target_session_id,
+                    "modelId": model_id
+                }),
+            )
+            .await?;
+            Ok(())
+        }
+        AgentProvider::Codex | AgentProvider::Claude => {
+            let mut map = thread_models.lock().await;
+            map.insert(target_session_id, model_id);
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
+    let mut guard = state.inner.lock().await;
+    if let Some(mut proc) = guard.take() {
+        if let Some(mut child) = proc.child.take() {
+            let _ = child.kill().await;
+        }
+        let mut pids = proc.claude_active_pids.lock().await;
+        for (_, pid) in pids.drain() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn acp_auth_status(
+    state: State<'_, AcpState>,
+    provider: Option<String>,
+) -> Result<AuthStatusInfo, String> {
+    let target = match provider {
+        Some(p) => AgentProvider::parse(Some(p)),
+        None => *state.active_provider.lock().await,
+    };
+
+    match target {
+        AgentProvider::Antigravity => {
+            let guard = state.inner.lock().await;
+            if let Some(proc) = guard.as_ref().filter(|p| p.provider == AgentProvider::Antigravity)
+            {
+                return Ok(AuthStatusInfo {
+                    provider: "antigravity".to_string(),
+                    authenticated: true,
+                    plan: if proc.tier_name.is_empty() {
+                        "Google Account".to_string()
+                    } else {
+                        proc.tier_name.clone()
+                    },
+                    email: String::new(),
+                    detail: format!("{} {}", proc.agent_name, proc.agent_version)
+                        .trim()
+                        .to_string(),
+                });
+            }
+            Ok(AuthStatusInfo {
+                provider: "antigravity".to_string(),
+                authenticated: false,
+                plan: "Chưa kết nối".to_string(),
+                email: String::new(),
+                detail: "Antigravity ACP".to_string(),
+            })
+        }
+        AgentProvider::Codex => {
+            let live_rpc = {
+                let guard = state.inner.lock().await;
+                guard
+                    .as_ref()
+                    .filter(|p| p.provider == AgentProvider::Codex)
+                    .and_then(|p| {
+                        Some((
+                            p.stdin.clone()?,
+                            Arc::clone(&p.pending),
+                            p.next_id.fetch_add(1, Ordering::SeqCst),
+                        ))
+                    })
+            };
+
+            if let Some((stdin, pending, id)) = live_rpc {
+                if let Ok(res) = send_request(&stdin, &pending, id, "account/read", json!({})).await
+                {
+                    let (authenticated, plan, email) = parse_codex_account(&res);
+                    return Ok(AuthStatusInfo {
+                        provider: "codex".to_string(),
+                        authenticated,
+                        plan,
+                        email: email.clone(),
+                        detail: if authenticated {
+                            if email.is_empty() {
+                                "Đã đăng nhập Codex".to_string()
+                            } else {
+                                email
+                            }
+                        } else {
+                            "Chưa đăng nhập OpenAI / ChatGPT".to_string()
+                        },
+                    });
+                }
+            }
+
+            let codex_bin = resolve_codex_bin();
+            let output = Command::new(&codex_bin)
+                .args(["login", "status"])
+                .env("PATH", build_enriched_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .map_err(|e| format!("Failed running '{} login status': {}", codex_bin, e))?;
+
+            let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if !out.is_empty() { out } else { err };
+            let logged_in = output.status.success()
+                && !detail.to_ascii_lowercase().contains("not logged in");
+
+            Ok(AuthStatusInfo {
+                provider: "codex".to_string(),
+                authenticated: logged_in,
+                plan: if logged_in {
+                    "Codex Account".to_string()
+                } else {
+                    "Chưa đăng nhập".to_string()
+                },
+                email: String::new(),
+                detail,
+            })
+        }
+        AgentProvider::Claude => {
+            let claude_bin = resolve_claude_bin();
+            let output = Command::new(&claude_bin)
+                .args(["auth", "status"])
+                .env("PATH", build_enriched_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .map_err(|e| format!("Failed running '{} auth status': {}", claude_bin, e))?;
+
+            let out = String::from_utf8_lossy(&output.stdout).to_string();
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            let (authenticated, plan, email, detail) =
+                parse_claude_auth_status(&out, &err, output.status.success());
+
+            Ok(AuthStatusInfo {
+                provider: "claude".to_string(),
+                authenticated,
+                plan,
+                email,
+                detail,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn acp_logout(
+    state: State<'_, AcpState>,
+    provider: Option<String>,
+) -> Result<(), String> {
+    let target = match provider {
+        Some(p) => AgentProvider::parse(Some(p)),
+        None => *state.active_provider.lock().await,
+    };
+
+    // Stop active process if it belongs to this provider
+    {
+        let mut guard = state.inner.lock().await;
+        if guard.as_ref().map(|p| p.provider) == Some(target) {
+            if let Some(mut proc) = guard.take() {
+                if let Some(mut child) = proc.child.take() {
+                    let _ = child.kill().await;
+                }
+                let mut pids = proc.claude_active_pids.lock().await;
+                for (_, pid) in pids.drain() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .output();
+                }
+            }
+        }
+    }
+
+    match target {
+        AgentProvider::Antigravity => {
+            let _ = Command::new(resolve_agy_bin())
+                .arg("logout")
+                .env("PATH", build_enriched_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        AgentProvider::Codex => {
+            let _ = Command::new(resolve_codex_bin())
+                .arg("logout")
+                .env("PATH", build_enriched_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        AgentProvider::Claude => {
+            let _ = Command::new(resolve_claude_bin())
+                .args(["auth", "logout"])
+                .env("PATH", build_enriched_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn acp_login(
+    app: AppHandle,
+    state: State<'_, AcpState>,
+    no_browser: Option<bool>,
+    provider: Option<String>,
+    codex_mode: Option<String>,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let target = match provider {
+        Some(p) => AgentProvider::parse(Some(p)),
+        None => *state.active_provider.lock().await,
+    };
+
+    // Cancel any previous in-flight login process
+    {
+        let mut pid_guard = state.login_pid.lock().await;
+        if let Some(old_pid) = pid_guard.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &old_pid.to_string()])
+                .output();
+        }
+        let mut stdin_guard = state.login_stdin.lock().await;
+        *stdin_guard = None;
+    }
+
+    let (bin, mut cmd, initial_stdin_payload) = match target {
+        AgentProvider::Antigravity => {
+            let agy_bin = resolve_agy_bin();
+            let mut c = Command::new(&agy_bin);
+            c.arg("login");
+            if no_browser.unwrap_or(false) {
+                c.arg("--no-browser");
+            }
+            (agy_bin, c, None)
+        }
+        AgentProvider::Codex => {
+            let codex_bin = resolve_codex_bin();
+            let mut c = Command::new(&codex_bin);
+            c.arg("login");
+            let mode = codex_mode
+                .as_deref()
+                .unwrap_or(if no_browser.unwrap_or(false) {
+                    "device"
+                } else {
+                    "chatgpt"
+                });
+            let payload = match mode {
+                "apiKey" => {
+                    let key = api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Vui lòng nhập OpenAI API Key")?
+                        .to_string();
+                    c.arg("--with-api-key");
+                    Some(format!("{}\n", key))
+                }
+                "device" => {
+                    c.arg("--device-auth");
+                    None
+                }
+                _ => None,
+            };
+            (codex_bin, c, payload)
+        }
+        AgentProvider::Claude => {
+            let claude_bin = resolve_claude_bin();
+            let mut c = Command::new(&claude_bin);
+            c.args(["auth", "login"]);
+            if codex_mode.as_deref() == Some("console") {
+                c.arg("--console");
+            }
+            (claude_bin, c, None)
+        }
+    };
+
+    let mut child = cmd
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed launching '{} login': {}", bin, e))?;
+
+    if let Some(pid) = child.id() {
+        let mut pid_guard = state.login_pid.lock().await;
+        *pid_guard = Some(pid);
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(payload) = initial_stdin_payload {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        } else {
+            let mut stdin_guard = state.login_stdin.lock().await;
+            *stdin_guard = Some(Arc::new(Mutex::new(stdin)));
+        }
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let app_out = app.clone();
+    let out_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(out) = stdout {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    let _ = app_out.emit("acp-auth-log", &line);
+                    collected.push(line);
+                }
+            }
+        }
+        collected.join("\n")
+    });
+
+    let app_err = app.clone();
+    let err_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(err) = stderr {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    let _ = app_err.emit("acp-auth-log", &line);
+                    collected.push(line);
+                }
+            }
+        }
+        collected.join("\n")
+    });
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting for login: {}", e))?;
+
+    {
+        let mut pid_guard = state.login_pid.lock().await;
+        *pid_guard = None;
+        let mut stdin_guard = state.login_stdin.lock().await;
+        *stdin_guard = None;
+    }
+
+    let out_str = out_task.await.unwrap_or_default();
+    let err_str = err_task.await.unwrap_or_default();
+
+    if status.success() {
+        Ok(if out_str.is_empty() {
+            "Signed in successfully.".to_string()
+        } else {
+            out_str
+        })
+    } else {
+        Err(if !err_str.is_empty() {
+            err_str
+        } else if !out_str.is_empty() {
+            out_str
+        } else {
+            "Sign-in was cancelled or failed.".to_string()
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn acp_submit_login_code(
+    state: State<'_, AcpState>,
+    code: String,
+) -> Result<(), String> {
+    let stdin = {
+        let guard = state.login_stdin.lock().await;
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or("No active login session waiting for code")?
+    };
+
+    let mut payload = code.trim().to_string();
+    payload.push('\n');
+    let mut guard = stdin.lock().await;
+    guard
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| format!("Failed sending code: {}", e))?;
+    guard
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing code: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn acp_cancel_login(state: State<'_, AcpState>) -> Result<(), String> {
+    let mut pid_guard = state.login_pid.lock().await;
+    if let Some(pid) = pid_guard.take() {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .output();
+    }
+    let mut stdin_guard = state.login_stdin.lock().await;
+    *stdin_guard = None;
+    Ok(())
+}
+
+fn build_codex_quota_group(name: String, snap: &Value) -> Option<QuotaGroup> {
+    let mut buckets = Vec::new();
+    for (slot, key) in [("primary", "primary"), ("secondary", "secondary")] {
+        let w = &snap[key];
+        if w.is_null() || !w.is_object() {
+            continue;
+        }
+        let used = w["usedPercent"].as_f64();
+        let remaining_percent = used.map(|u| (100.0 - u).round().clamp(0.0, 100.0) as u32);
+        let mins = w["windowDurationMins"].as_i64().unwrap_or(0);
+        let window = if mins >= 6_000 {
+            "weekly".to_string()
+        } else if mins > 0 && mins <= 600 {
+            "5h".to_string()
+        } else if slot == "primary" {
+            "5h".to_string()
+        } else {
+            "weekly".to_string()
+        };
+        let reset_time = w["resetsAt"]
+            .as_i64()
+            .filter(|&t| t > 0)
+            .map(unix_secs_to_iso8601);
+
+        buckets.push(QuotaBucket {
+            id: format!("{}-{}", name, slot),
+            name: if window == "5h" {
+                "5-Hour Limit".to_string()
+            } else {
+                "Weekly Limit".to_string()
+            },
+            window,
+            remaining_percent,
+            reset_time,
+            description: None,
+        });
+    }
+
+    if buckets.is_empty() {
+        return None;
+    }
+
+    Some(QuotaGroup {
+        name,
+        description: String::new(),
+        buckets,
+    })
+}
+
+#[tauri::command]
+pub async fn acp_fetch_quota(
+    state: State<'_, AcpState>,
+    provider: Option<String>,
+) -> Result<AccountQuotaResponse, String> {
+    let target = match provider {
+        Some(p) => AgentProvider::parse(Some(p)),
+        None => *state.active_provider.lock().await,
+    };
+
+    if target == AgentProvider::Claude {
+        let claude_bin = resolve_claude_bin();
+        let output = Command::new(&claude_bin)
+            .args(["auth", "status"])
+            .env("PATH", build_enriched_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+
+        let desc = match output {
+            Ok(o) => {
+                let out_s = String::from_utf8_lossy(&o.stdout).to_string();
+                let err_s = String::from_utf8_lossy(&o.stderr).to_string();
+                let (ok, plan, email, _) = parse_claude_auth_status(&out_s, &err_s, o.status.success());
+                if ok {
+                    if email.is_empty() {
+                        format!("{} (Claude CLI chưa cung cấp API quota %)", plan)
+                    } else {
+                        format!("{} • {} (Claude CLI chưa cung cấp API quota %)", plan, email)
+                    }
+                } else {
+                    "Claude chưa đăng nhập".to_string()
+                }
+            }
+            Err(_) => "Claude CLI chưa được cài đặt".to_string(),
+        };
+
+        return Ok(AccountQuotaResponse {
+            description: desc,
+            groups: vec![],
+        });
+    }
+
+    if target == AgentProvider::Codex {
+        let live_rpc = {
+            let guard = state.inner.lock().await;
+            guard
+                .as_ref()
+                .filter(|p| p.provider == AgentProvider::Codex)
+                .and_then(|p| {
+                    Some((
+                        p.stdin.clone()?,
+                        Arc::clone(&p.pending),
+                        p.next_id.fetch_add(1, Ordering::SeqCst),
+                    ))
+                })
+        };
+
+        let Some((stdin, pending, id)) = live_rpc else {
+            return Ok(AccountQuotaResponse {
+                description: "Codex chưa kết nối".to_string(),
+                groups: vec![],
+            });
+        };
+
+        let res = send_request(&stdin, &pending, id, "account/rateLimits/read", json!({})).await?;
+        let mut groups = Vec::new();
+
+        if let Some(map) = res["rateLimitsByLimitId"].as_object() {
+            for (k, v) in map {
+                let label = v["limitName"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(k.as_str())
+                    .to_string();
+                if let Some(grp) = build_codex_quota_group(label, v) {
+                    groups.push(grp);
+                }
+            }
+        }
+        if groups.is_empty() && res["rateLimits"].is_object() {
+            let label = res["rateLimits"]["limitName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Codex")
+                .to_string();
+            if let Some(grp) = build_codex_quota_group(label, &res["rateLimits"]) {
+                groups.push(grp);
+            }
+        }
+
+        return Ok(AccountQuotaResponse {
+            description: "Codex Rate Limits".to_string(),
+            groups,
+        });
+    }
+
+    let agy_bin = resolve_agy_bin();
+    let output = Command::new(&agy_bin)
+        .args(["usage", "--json"])
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("Failed running '{} usage --json': {}", agy_bin, e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Failed to fetch quota".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid quota JSON: {}", e))?;
+
+    let data = &parsed["command"]["data"];
+    let description = data["description"].as_str().unwrap_or("").to_string();
+    let groups = data["groups"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|g| {
+                    let buckets = g["buckets"]
+                        .as_array()
+                        .map(|barr| {
+                            barr.iter()
+                                .map(|b| {
+                                    let remaining_percent = b["remaining_fraction"]
+                                        .as_f64()
+                                        .map(|f| (f * 100.0).round().clamp(0.0, 100.0) as u32);
+                                    QuotaBucket {
+                                        id: b["id"].as_str().unwrap_or("").to_string(),
+                                        name: b["name"].as_str().unwrap_or("").to_string(),
+                                        window: b["window"].as_str().unwrap_or("").to_string(),
+                                        remaining_percent,
+                                        reset_time: b["reset_time"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| s.to_string()),
+                                        description: b["description"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| s.to_string()),
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    QuotaGroup {
+                        name: g["name"].as_str().unwrap_or("").to_string(),
+                        description: g["description"].as_str().unwrap_or("").to_string(),
+                        buckets,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(AccountQuotaResponse {
+        description,
+        groups,
+    })
+}

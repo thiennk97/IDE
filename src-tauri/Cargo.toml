@@ -1,0 +1,21 @@
+[package]
+name = "matchbox-ide"
+version = "0.1.0"
+description = "MatchBoxIDE — Lightweight Sublime-style IDE with native Antigravity ACP agent"
+authors = ["MatchBox"]
+edition = "2021"
+
+[lib]
+name = "matchbox_ide_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+ignore = "0.4"
