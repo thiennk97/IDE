@@ -28,3 +28,4 @@ npm run tauri:build
 - `Cmd+L`: Toggle right Antigravity Agent sidebar
 # IDE
 # IDE
+# IDE
