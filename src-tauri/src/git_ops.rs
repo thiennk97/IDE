@@ -31,10 +31,17 @@ pub struct GitBlameInfo {
     pub summary: String,
 }
 
+fn new_git_command(root: &str) -> Command {
+    let mut cmd = Command::new("git");
+    crate::deps::configure_std_command(&mut cmd);
+    cmd.env("PATH", crate::deps::build_enriched_path())
+        .current_dir(root);
+    cmd
+}
+
 fn run_git(root: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = new_git_command(root)
         .args(args)
-        .current_dir(root)
         .output()
         .map_err(|e| format!("Failed to run git: {}", e))?;
 
@@ -52,9 +59,8 @@ fn run_git(root: &str, args: &[&str]) -> Result<String, String> {
 
 #[tauri::command]
 pub fn git_changed_files(root: String) -> Result<Vec<GitChangedFile>, String> {
-    let output = Command::new("git")
+    let output = new_git_command(&root)
         .args(["status", "--porcelain=v1", "-uall"])
-        .current_dir(&root)
         .output()
         .map_err(|e| format!("git status failed: {}", e))?;
 
@@ -84,7 +90,19 @@ pub fn git_changed_files(root: String) -> Result<Vec<GitChangedFile>, String> {
         let untracked = x == '?' && y == '?';
         let staged = !untracked && x != ' ';
         let unstaged = !untracked && y != ' ';
-        let abs_path = root_path.join(&path_part).to_string_lossy().to_string();
+        let abs_path = {
+            #[cfg(windows)]
+            {
+                root_path
+                    .join(path_part.replace('/', "\\"))
+                    .to_string_lossy()
+                    .to_string()
+            }
+            #[cfg(not(windows))]
+            {
+                root_path.join(&path_part).to_string_lossy().to_string()
+            }
+        };
 
         files.push(GitChangedFile {
             path: path_part,
@@ -192,9 +210,8 @@ fn parse_hunk_range(token: &str) -> (usize, usize) {
 
 #[tauri::command]
 pub fn git_file_gutter(root: String, abs_path: String) -> Result<Vec<GitLineHunk>, String> {
-    let output = Command::new("git")
+    let output = new_git_command(&root)
         .args(["diff", "-U0", "--no-color", "--", &abs_path])
-        .current_dir(&root)
         .output()
         .map_err(|e| format!("git diff failed: {}", e))?;
 
@@ -243,15 +260,22 @@ pub fn git_file_gutter(root: String, abs_path: String) -> Result<Vec<GitLineHunk
 }
 
 fn format_unix_date(ts: i64) -> String {
-    let output = Command::new("date")
-        .args(["-r", &ts.to_string(), "+%Y-%m-%d"])
-        .output();
-    if let Ok(out) = output {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
+    if ts <= 0 {
+        return String::new();
     }
-    ts.to_string()
+    let days = ts.div_euclid(86_400);
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02}", year, m, d)
 }
 
 #[tauri::command]
@@ -264,9 +288,8 @@ pub fn git_line_blame(
         return Ok(None);
     }
     let range = format!("{},{}", line, line);
-    let output = Command::new("git")
+    let output = new_git_command(&root)
         .args(["blame", "-L", &range, "--porcelain", "--", &abs_path])
-        .current_dir(&root)
         .output()
         .map_err(|e| format!("git blame failed: {}", e))?;
 

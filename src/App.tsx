@@ -69,6 +69,21 @@ import {
   type SymbolDefinition,
 } from "./lib/tauri";
 import {
+  MOD_LABEL,
+  MOD_SYMBOL,
+  REVEAL_IN_OS_LABEL,
+  SHIFT_SYMBOL,
+  isMac,
+  isSameOrSubpathOf,
+  isSubpathOf,
+  joinPath,
+  pathBasename,
+  pathDirname,
+  pathToFileUrl,
+  relativePathFrom,
+  stripTrailingSep,
+} from "./lib/pathUtils";
+import {
   EDITOR_THEMES,
   detectLanguageLabel,
   detectLspLanguage,
@@ -139,7 +154,7 @@ function buildGitDecorations(
 ): { fileMap: Record<string, GitDecorStatus>; dirtyDirs: Set<string> } {
   const fileMap: Record<string, GitDecorStatus> = {};
   const dirtyDirs = new Set<string>();
-  const normRoot = root.replace(/\/+$/, "");
+  const normRoot = stripTrailingSep(root);
 
   for (const f of changed) {
     let status: GitDecorStatus = "modified";
@@ -153,9 +168,9 @@ function buildGitDecorations(
     // Mark every ancestor folder up to project root
     let cur = f.absPath;
     while (cur.length > normRoot.length) {
-      const idx = cur.lastIndexOf("/");
-      if (idx <= normRoot.length) break;
-      cur = cur.slice(0, idx);
+      const parent = pathDirname(cur);
+      if (!parent || parent === cur || parent.length <= normRoot.length) break;
+      cur = parent;
       dirtyDirs.add(cur);
     }
   }
@@ -506,8 +521,8 @@ export default function App() {
     e.stopPropagation();
     const nextProjects = projects.filter((p) => p !== dir);
     setProjects(nextProjects);
-    setTabs((prev) => prev.filter((t) => !t.path.startsWith(`${dir}/`)));
-    if (activeTabPath && activeTabPath.startsWith(`${dir}/`)) {
+    setTabs((prev) => prev.filter((t) => !isSubpathOf(t.path, dir)));
+    if (activeTabPath && isSubpathOf(activeTabPath, dir)) {
       setActiveTabPath(null);
     }
     if (workspaceDir === dir) {
@@ -538,7 +553,7 @@ export default function App() {
       }
 
       try {
-        const name = absPath.split("/").pop() || absPath;
+        const name = pathBasename(absPath) || absPath;
         if (!forceText && isImageFilePath(absPath)) {
           const img = await readFileImage(absPath);
           const newTab: OpenTab = {
@@ -805,10 +820,7 @@ export default function App() {
     []
   );
 
-  const parentDirOf = (p: string) => {
-    const idx = p.lastIndexOf("/");
-    return idx > 0 ? p.slice(0, idx) : "/";
-  };
+  const parentDirOf = (p: string) => pathDirname(p) || p;
 
   const copyToClipboard = async (text: string, label: string) => {
     try {
@@ -827,7 +839,7 @@ export default function App() {
 
     try {
       if (filePrompt.mode === "new_file") {
-        const fullPath = `${filePrompt.targetDir.replace(/\/+$/, "")}/${name}`;
+        const fullPath = joinPath(filePrompt.targetDir, name);
         await createFile(fullPath);
         setTreeRefreshSeq((n) => n + 1);
         setGitRefreshSeq((n) => n + 1);
@@ -835,22 +847,22 @@ export default function App() {
         await openFile(fullPath);
         showToast(`Created ${name}`);
       } else if (filePrompt.mode === "new_folder") {
-        const fullPath = `${filePrompt.targetDir.replace(/\/+$/, "")}/${name}`;
+        const fullPath = joinPath(filePrompt.targetDir, name);
         await createDir(fullPath);
         setTreeRefreshSeq((n) => n + 1);
         setFilePrompt(null);
         showToast(`Created folder ${name}`);
       } else if (filePrompt.mode === "rename" && filePrompt.oldPath) {
         const oldPath = filePrompt.oldPath;
-        const newPath = `${filePrompt.targetDir.replace(/\/+$/, "")}/${name}`;
+        const newPath = joinPath(filePrompt.targetDir, name);
         if (oldPath !== newPath) {
           await renamePath(oldPath, newPath);
           setTabs((prev) =>
             prev.map((t) => {
               if (t.path === oldPath) {
-                return { ...t, path: newPath, name: newPath.split("/").pop() || name };
+                return { ...t, path: newPath, name: pathBasename(newPath) || name };
               }
-              if (t.path.startsWith(`${oldPath}/`)) {
+              if (isSubpathOf(t.path, oldPath)) {
                 const updated = `${newPath}${t.path.slice(oldPath.length)}`;
                 return { ...t, path: updated };
               }
@@ -859,7 +871,7 @@ export default function App() {
           );
           if (activeTabPath === oldPath) {
             setActiveTabPath(newPath);
-          } else if (activeTabPath && activeTabPath.startsWith(`${oldPath}/`)) {
+          } else if (activeTabPath && isSubpathOf(activeTabPath, oldPath)) {
             setActiveTabPath(`${newPath}${activeTabPath.slice(oldPath.length)}`);
           }
           setTreeRefreshSeq((n) => n + 1);
@@ -878,13 +890,8 @@ export default function App() {
     if (!window.confirm(`Permanently delete ${label}?`)) return;
     try {
       await deletePath(entry.path);
-      setTabs((prev) =>
-        prev.filter((t) => t.path !== entry.path && !t.path.startsWith(`${entry.path}/`))
-      );
-      if (
-        activeTabPath &&
-        (activeTabPath === entry.path || activeTabPath.startsWith(`${entry.path}/`))
-      ) {
+      setTabs((prev) => prev.filter((t) => !isSameOrSubpathOf(t.path, entry.path)));
+      if (activeTabPath && isSameOrSubpathOf(activeTabPath, entry.path)) {
         setActiveTabPath(null);
       }
       setTreeRefreshSeq((n) => n + 1);
@@ -903,10 +910,7 @@ export default function App() {
   // Auto-expand the containing project group in the left sidebar when switching active file
   useEffect(() => {
     if (!activeTabPath) return;
-    const ownerProj = projects.find((p) => {
-      const prefix = p.endsWith("/") ? p : `${p}/`;
-      return activeTabPath.startsWith(prefix);
-    });
+    const ownerProj = projects.find((p) => isSubpathOf(activeTabPath, p));
     if (ownerProj) {
       setCollapsedProjects((prev) => (prev[ownerProj] ? { ...prev, [ownerProj]: false } : prev));
     }
@@ -1127,12 +1131,24 @@ export default function App() {
   // Global Sublime-inspired shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Ctrl+- / Ctrl+Shift+- (Sublime / VS Code Navigate Back & Forward)
-      if (e.ctrlKey && !e.metaKey && (e.key === "-" || e.key === "_")) {
+      // Navigate Back & Forward: Ctrl+- / Ctrl+Shift+- on macOS; Alt+Left / Alt+Right on Windows/Linux
+      if (isMac && e.ctrlKey && !e.metaKey && (e.key === "-" || e.key === "_")) {
         e.preventDefault();
         if (e.shiftKey) navigateForward();
         else navigateBack();
         return;
+      }
+      if (!isMac && e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          navigateBack();
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          navigateForward();
+          return;
+        }
       }
 
       const mod = e.metaKey || e.ctrlKey;
@@ -1215,7 +1231,7 @@ export default function App() {
     navigateForward,
   ]);
 
-  const workspaceName = workspaceDir.split("/").filter(Boolean).pop() || "No Project";
+  const workspaceName = pathBasename(workspaceDir) || "No Project";
   const activeDiagnostics = activeTabPath ? diagnosticsMap[activeTabPath] || [] : [];
   const activeLspLang = activeTabPath ? detectLspLanguage(activeTabPath) : null;
   const activeLspState = activeLspLang ? lspServers[activeLspLang.serverKey] : null;
@@ -1238,17 +1254,17 @@ export default function App() {
             className="topbar-btn"
             onClick={() => workspaceDir && setQuickOpenVisible(true)}
             disabled={!workspaceDir}
-            title="Goto Anything (Cmd+P)"
+            title={`Goto Anything (${MOD_LABEL}+P)`}
           >
             <Search size={13} />
             <span>Goto Anything</span>
-            <kbd>⌘P</kbd>
+            <kbd>{MOD_SYMBOL}P</kbd>
           </button>
         </div>
 
         <div className="topbar-right">
           {activeTab && activeTab.content !== activeTab.savedContent && (
-            <button className="topbar-btn accent" onClick={saveActiveFile} title="Save (Cmd+S)">
+            <button className="topbar-btn accent" onClick={saveActiveFile} title={`Save (${MOD_LABEL}+S)`}>
               <Save size={13} />
               <span>Save</span>
             </button>
@@ -1297,14 +1313,14 @@ export default function App() {
           <button
             className={`icon-btn ${showLeft ? "active" : ""}`}
             onClick={() => setShowLeft((v) => !v)}
-            title="Toggle Sidebar (Cmd+B)"
+            title={`Toggle Sidebar (${MOD_LABEL}+B)`}
           >
             <PanelLeft size={15} />
           </button>
           <button
             className={`icon-btn ${showRight ? "active" : ""}`}
             onClick={() => setShowRight((v) => !v)}
-            title="Toggle Antigravity Agent (Cmd+L)"
+            title={`Toggle Antigravity Agent (${MOD_LABEL}+L)`}
           >
             <PanelRight size={15} />
           </button>
@@ -1378,7 +1394,7 @@ export default function App() {
                     </div>
                   ) : (
                     projects.map((projDir) => {
-                      const projName = projDir.split("/").filter(Boolean).pop() || projDir;
+                      const projName = pathBasename(projDir) || projDir;
                       const isActiveProject = projDir === workspaceDir;
                       const isCollapsed = !!collapsedProjects[projDir];
                       return (
@@ -1522,7 +1538,7 @@ export default function App() {
                   <button
                     className="tab-close"
                     onClick={(e) => closeTab(tab.path, e)}
-                    title={isDirty ? "Unsaved changes (click to close)" : "Close (Cmd+W)"}
+                    title={isDirty ? "Unsaved changes (click to close)" : `Close (${MOD_LABEL}+W)`}
                   >
                     {isDirty && <span className="dirty-dot" />}
                     <X size={11} className="tab-close-x" />
@@ -1595,12 +1611,12 @@ export default function App() {
                 <div className="welcome-logo">MatchBoxIDE</div>
                 <p className="welcome-sub">Sublime Adaptive + Git + LSP + Antigravity ACP</p>
                 <div className="shortcut-grid">
-                  <div><kbd>⌘P</kbd> Goto Anything (file / file:line)</div>
-                  <div><kbd>⌘⇧F</kbd> Find in Workspace (Ripgrep)</div>
-                  <div><kbd>⌘⇧G</kbd> Git Source Control & Diff</div>
-                  <div><kbd>⌘I</kbd> Inline Antigravity Edit</div>
-                  <div><kbd>F12</kbd> / <kbd>⌘Click</kbd> Go to Definition (LSP)</div>
-                  <div><kbd>⌘+</kbd> / <kbd>⌘-</kbd> Zoom Font Size</div>
+                  <div><kbd>{MOD_SYMBOL}P</kbd> Goto Anything (file / file:line)</div>
+                  <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}F</kbd> Find in Workspace (Ripgrep)</div>
+                  <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}G</kbd> Git Source Control & Diff</div>
+                  <div><kbd>{MOD_SYMBOL}I</kbd> Inline Antigravity Edit</div>
+                  <div><kbd>F12</kbd> / <kbd>{MOD_SYMBOL}Click</kbd> Go to Definition (LSP)</div>
+                  <div><kbd>{MOD_SYMBOL}+</kbd> / <kbd>{MOD_SYMBOL}-</kbd> Zoom Font Size</div>
                 </div>
                 <button className="welcome-btn" onClick={addProjectFolder}>
                   <FolderOpen size={14} /> Add Project Folder
@@ -1648,7 +1664,7 @@ export default function App() {
                 setLeftTab("git");
                 setGitRefreshSeq((n) => n + 1);
               }}
-              title="Open Git Panel (Cmd+Shift+G)"
+              title={`Open Git Panel (${MOD_LABEL}+Shift+G)`}
             >
               <GitBranch size={12} />
               <span>{gitStatus.branch}</span>
@@ -1946,11 +1962,7 @@ export default function App() {
       {contextMenu && (() => {
         const { entry, rootPath, isProjectRoot } = contextMenu;
         const targetDir = entry.isDir ? entry.path : parentDirOf(entry.path);
-        const relPath = entry.path.startsWith(`${rootPath}/`)
-          ? entry.path.slice(rootPath.length + 1)
-          : entry.path === rootPath
-            ? ""
-            : entry.path;
+        const relPath = relativePathFrom(entry.path, rootPath);
 
         return (
           <div
@@ -1989,7 +2001,7 @@ export default function App() {
                   setShowLeft(true);
                   setLeftTab("search");
                   setSearchPresetWhere({
-                    glob: relPath ? `${relPath}/**` : "",
+                    glob: relPath ? `${relPath.replace(/\\/g, "/")}/**` : "",
                     seq: Date.now(),
                   });
                 }}
@@ -2059,7 +2071,7 @@ export default function App() {
               className="context-menu-item"
               onClick={() => {
                 setContextMenu(null);
-                void copyToClipboard(`file://${encodeURI(entry.path)}`, "File URL");
+                void copyToClipboard(pathToFileUrl(entry.path), "File URL");
               }}
             >
               <Link2 size={13} />
@@ -2076,7 +2088,7 @@ export default function App() {
               }}
             >
               <FolderOpen size={13} />
-              <span>Reveal in Finder</span>
+              <span>{REVEAL_IN_OS_LABEL}</span>
             </button>
 
             {!entry.isDir && (

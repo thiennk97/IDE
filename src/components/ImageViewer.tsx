@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Code2, FolderOpen, Maximize2, MessageSquarePlus, ZoomIn, ZoomOut } from "lucide-react";
+import { OS_FILE_MANAGER_NAME } from "../lib/pathUtils";
 
 interface ImageViewerProps {
   path: string;
@@ -108,7 +109,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             type="button"
             className="image-viewer-btn"
             onClick={() => onRevealInFinder(path)}
-            title="Hiển thị trong Finder"
+            title={`Hiển thị trong ${OS_FILE_MANAGER_NAME}`}
           >
             <FolderOpen size={13} />
           </button>
@@ -136,8 +137,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
       >
         {loadError ? (
           <div className="image-viewer-error">
-            Không thể hiển thị định dạng ảnh này trong WebView ({mimeType}). Bạn có thể bấm nút
-            Finder hoặc gửi trực tiếp cho Agent.
+            Không thể hiển thị định dạng ảnh này trong WebView ({mimeType}). Bạn có thể bấm nút{" "}
+            {OS_FILE_MANAGER_NAME} hoặc gửi trực tiếp cho Agent.
           </div>
         ) : (
           <img

@@ -9,7 +9,9 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "release": "tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg ."
+    "release": "tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
+    "release:mac": "tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
+    "release:win": "tauri build --bundles nsis"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.6",

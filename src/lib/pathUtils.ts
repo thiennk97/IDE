@@ -1,0 +1,99 @@
+export const isMac: boolean =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+
+export const MOD_SYMBOL = isMac ? "⌘" : "Ctrl+";
+export const MOD_LABEL = isMac ? "Cmd" : "Ctrl";
+export const SHIFT_SYMBOL = isMac ? "⇧" : "Shift+";
+export const REVEAL_IN_OS_LABEL = isMac ? "Reveal in Finder" : "Show in Explorer";
+export const OS_FILE_MANAGER_NAME = isMac ? "Finder" : "Explorer";
+
+export function pathSepFor(p: string): "\\" | "/" {
+  if (p.includes("\\") || /^[a-zA-Z]:/.test(p)) return "\\";
+  return "/";
+}
+
+export function stripTrailingSep(p: string): string {
+  if (!p) return "";
+  if (p === "/" || /^[a-zA-Z]:[\\/]?$/.test(p)) return p;
+  return p.replace(/[\\/]+$/, "");
+}
+
+export function splitPathSegments(p: string): string[] {
+  return p.split(/[\\/]+/).filter(Boolean);
+}
+
+export function pathBasename(p: string): string {
+  const trimmed = stripTrailingSep(p);
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+export function pathDirname(p: string): string {
+  const trimmed = stripTrailingSep(p);
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (idx < 0) return "";
+  if (idx === 0) return "/";
+  if (idx === 2 && /^[a-zA-Z]:/.test(trimmed)) return trimmed.slice(0, 3);
+  return trimmed.slice(0, idx);
+}
+
+export function joinPath(base: string, ...segments: string[]): string {
+  const sep = pathSepFor(base);
+  let acc = stripTrailingSep(base);
+  for (const raw of segments) {
+    const clean = raw.replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
+    if (!clean) continue;
+    if (!acc) {
+      acc = clean;
+    } else if (acc.endsWith("/") || acc.endsWith("\\")) {
+      acc = `${acc}${clean}`;
+    } else {
+      acc = `${acc}${sep}${clean}`;
+    }
+  }
+  return acc;
+}
+
+export function isAbsolutePath(p: string): boolean {
+  return /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(p);
+}
+
+function normalizeForCompare(p: string): string {
+  const unified = stripTrailingSep(p).replace(/\\/g, "/");
+  return /^[a-zA-Z]:/.test(unified) ? unified.toLowerCase() : unified;
+}
+
+export function isSubpathOf(child: string, parent: string): boolean {
+  if (!child || !parent) return false;
+  const c = normalizeForCompare(child);
+  const p = normalizeForCompare(parent);
+  if (!p) return false;
+  if (p === "/") return c.startsWith("/") && c.length > 1;
+  return c.startsWith(`${p}/`);
+}
+
+export function isSameOrSubpathOf(child: string, parent: string): boolean {
+  if (!child || !parent) return false;
+  const c = normalizeForCompare(child);
+  const p = normalizeForCompare(parent);
+  return c === p || isSubpathOf(child, parent);
+}
+
+export function relativePathFrom(absPath: string, root: string): string {
+  const cleanRoot = stripTrailingSep(root);
+  if (!cleanRoot) return absPath;
+  if (normalizeForCompare(absPath) === normalizeForCompare(cleanRoot)) return "";
+  if (isSubpathOf(absPath, cleanRoot)) {
+    const sliced = absPath.slice(cleanRoot.length).replace(/^[\\/]+/, "");
+    return sliced;
+  }
+  return absPath;
+}
+
+export function pathToFileUrl(p: string): string {
+  const forward = p.replace(/\\/g, "/");
+  const encoded = encodeURI(forward).replace(/#/g, "%23");
+  return forward.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+}

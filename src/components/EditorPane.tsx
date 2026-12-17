@@ -49,6 +49,7 @@ import {
   type EditorThemeName,
 } from "../lib/languages";
 import { createIndentGuidesExtension } from "../lib/indentGuides";
+import { isMac, pathBasename } from "../lib/pathUtils";
 import {
   findSymbolDefinitions,
   lspCompletion,
@@ -308,7 +309,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
     const cmdClickDefHandler = EditorView.domEventHandlers({
       mousedown(event, view) {
-        if (event.metaKey && event.button === 0) {
+        const modClick = isMac ? event.metaKey : event.ctrlKey;
+        if (modClick && event.button === 0) {
           const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
           if (pos !== null) {
             event.preventDefault();
@@ -510,7 +512,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         <form className="inline-agent-bar" onSubmit={submitInline}>
           <Sparkles size={14} className="inline-agent-icon" />
           <span className="inline-agent-badge">
-            {filePath.split("/").pop()}:{lineRangeLabel}
+            {pathBasename(filePath)}:{lineRangeLabel}
           </span>
           <input
             ref={inlineInputRef}

@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
@@ -114,6 +114,235 @@ struct ActiveCodexTurn {
     done_tx: Option<oneshot::Sender<Result<Value, String>>>,
 }
 
+struct AgyWorker {
+    child: Mutex<Option<Child>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    next_id: AtomicU64,
+    in_flight: AtomicUsize,
+    closed: Arc<AtomicBool>,
+    session_tag: Arc<Mutex<Option<String>>>,
+}
+
+struct InFlightGuard {
+    counter: Arc<AgyWorker>,
+}
+
+impl InFlightGuard {
+    fn new(worker: Arc<AgyWorker>) -> Self {
+        worker.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self { counter: worker }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl AgyWorker {
+    async fn spawn(
+        app: AppHandle,
+        workspace_dir: &str,
+        auto_approve: bool,
+        initial_session_tag: Option<String>,
+    ) -> Result<(Arc<Self>, String, String), String> {
+        let agy_bin = resolve_agy_bin();
+        let mut cmd = Command::new(&agy_bin);
+        crate::deps::configure_tokio_command(&mut cmd);
+        cmd.arg("acp");
+        if auto_approve {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        cmd.current_dir(workspace_dir)
+            .env("PATH", build_enriched_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to launch '{} acp': {}", agy_bin, e))?;
+
+        let stdin = Arc::new(Mutex::new(
+            child.stdin.take().ok_or("Failed to open ACP stdin")?,
+        ));
+        let stdout = child.stdout.take().ok_or("Failed to open ACP stdout")?;
+        let stderr = child.stderr.take();
+
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let session_tag = Arc::new(Mutex::new(initial_session_tag));
+
+        // Spawn stdout JSON-RPC reader
+        let reader_pending = Arc::clone(&pending);
+        let reader_stdin = Arc::clone(&stdin);
+        let reader_closed = Arc::clone(&closed);
+        let reader_tag = Arc::clone(&session_tag);
+        let reader_app = app.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+
+                let has_method = msg.get("method").and_then(|m| m.as_str());
+                let has_id = msg.get("id").and_then(|i| i.as_u64());
+
+                match (has_method, has_id) {
+                    (None, Some(id)) => {
+                        let tx = {
+                            let mut map = reader_pending.lock().await;
+                            map.remove(&id)
+                        };
+                        if let Some(tx) = tx {
+                            let _ = tx.send(msg);
+                        }
+                    }
+                    (Some("session/update"), _) => {
+                        if let Some(params) = msg.get("params") {
+                            let _ = reader_app.emit("acp-update", params);
+                        }
+                    }
+                    (Some("session/request_permission"), Some(req_id)) => {
+                        let option_id = msg["params"]["options"]
+                            .as_array()
+                            .and_then(|opts| {
+                                opts.iter()
+                                    .find(|o| {
+                                        o["kind"]
+                                            .as_str()
+                                            .map(|k| k.starts_with("allow"))
+                                            .unwrap_or(false)
+                                    })
+                                    .or_else(|| opts.first())
+                            })
+                            .and_then(|o| o["optionId"].as_str())
+                            .unwrap_or("allow_once")
+                            .to_string();
+
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": option_id
+                                }
+                            }
+                        });
+                        let stdin_for_reply = Arc::clone(&reader_stdin);
+                        tokio::spawn(async move {
+                            let _ = send_raw(&stdin_for_reply, &resp).await;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if !reader_closed.load(Ordering::SeqCst) {
+                let sid = reader_tag.lock().await.clone();
+                let payload = match sid {
+                    Some(s) => json!({ "provider": "antigravity", "sessionId": s }),
+                    None => json!({ "provider": "antigravity" }),
+                };
+                let _ = reader_app.emit("acp-disconnected", payload);
+            }
+        });
+
+        // Drain stderr silently so child never blocks
+        if let Some(stderr) = stderr {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(_)) = lines.next_line().await {}
+            });
+        }
+
+        let init_res = send_request(
+            &stdin,
+            &pending,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "MatchBoxIDE",
+                    "version": "0.1.0"
+                }
+            }),
+        )
+        .await?;
+
+        let agent_name = init_res["agentInfo"]["name"]
+            .as_str()
+            .unwrap_or("Antigravity ACP")
+            .to_string();
+        let agent_version = init_res["agentInfo"]["version"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+
+        let worker = Arc::new(Self {
+            child: Mutex::new(Some(child)),
+            stdin,
+            pending,
+            next_id: AtomicU64::new(2),
+            in_flight: AtomicUsize::new(0),
+            closed,
+            session_tag,
+        });
+
+        Ok((worker, agent_name, agent_version))
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        send_request(&self.stdin, &self.pending, id, method, params).await
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        send_raw(&self.stdin, &notif).await
+    }
+
+    async fn set_session_tag(&self, sid: String) {
+        let mut guard = self.session_tag.lock().await;
+        *guard = Some(sid);
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && self.in_flight.load(Ordering::SeqCst) == 0
+    }
+
+    fn kill_sync(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.start_kill();
+            }
+        }
+    }
+
+    async fn kill_async(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let mut guard = self.child.lock().await;
+        if let Some(mut c) = guard.take() {
+            let _ = c.kill().await;
+        }
+    }
+}
+
 struct AcpProcess {
     provider: AgentProvider,
     child: Option<Child>,
@@ -135,6 +364,40 @@ struct AcpProcess {
     active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurn>>>,
     claude_started_sessions: Arc<Mutex<HashSet<String>>>,
     claude_active_pids: Arc<Mutex<HashMap<String, u32>>>,
+    agy_workers: Arc<Mutex<HashMap<String, Arc<AgyWorker>>>>,
+    agy_control_worker: Arc<Mutex<Option<Arc<AgyWorker>>>>,
+}
+
+impl AcpProcess {
+    fn kill_agy_workers_sync(&self) {
+        if let Ok(mut map) = self.agy_workers.try_lock() {
+            for (_, w) in map.drain() {
+                w.kill_sync();
+            }
+        }
+        if let Ok(mut ctrl) = self.agy_control_worker.try_lock() {
+            if let Some(w) = ctrl.take() {
+                w.kill_sync();
+            }
+        }
+    }
+
+    async fn kill_agy_workers_async(&self) {
+        let workers: Vec<Arc<AgyWorker>> = {
+            let mut map = self.agy_workers.lock().await;
+            map.drain().map(|(_, w)| w).collect()
+        };
+        for w in workers {
+            w.kill_async().await;
+        }
+        let ctrl = {
+            let mut guard = self.agy_control_worker.lock().await;
+            guard.take()
+        };
+        if let Some(w) = ctrl {
+            w.kill_async().await;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -152,20 +415,17 @@ impl AcpState {
                 if let Some(mut child) = proc.child.take() {
                     let _ = child.start_kill();
                 }
+                proc.kill_agy_workers_sync();
                 if let Ok(mut pids) = proc.claude_active_pids.try_lock() {
                     for (_, pid) in pids.drain() {
-                        let _ = std::process::Command::new("kill")
-                            .args(["-TERM", &pid.to_string()])
-                            .output();
+                        crate::deps::kill_pid(pid, false);
                     }
                 }
             }
         }
         if let Ok(mut pid_guard) = self.login_pid.try_lock() {
             if let Some(pid) = pid_guard.take() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", &pid.to_string()])
-                    .output();
+                crate::deps::kill_pid(pid, true);
             }
         }
     }
@@ -311,7 +571,8 @@ fn claude_default_models() -> Vec<AcpModel> {
         },
     ];
 
-    if let Ok(home) = std::env::var("HOME") {
+    let home = crate::deps::home_dir();
+    if !home.is_empty() {
         let settings_path = Path::new(&home).join(".claude").join("settings.json");
         if let Ok(raw) = std::fs::read_to_string(settings_path) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -346,7 +607,10 @@ fn encode_claude_project_slug(workspace_dir: &str) -> String {
 }
 
 fn claude_projects_root() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
+    let home = crate::deps::home_dir();
+    if home.is_empty() {
+        return None;
+    }
     let p = PathBuf::from(home).join(".claude").join("projects");
     if p.is_dir() {
         Some(p)
@@ -369,7 +633,7 @@ fn find_claude_project_dirs(workspace_dir: Option<&str>) -> Vec<PathBuf> {
             .collect();
     };
 
-    let normalized_ws = ws.trim_end_matches('/');
+    let normalized_ws = ws.trim_end_matches(&['/', '\\'][..]);
     let slug = encode_claude_project_slug(normalized_ws);
     let exact = root.join(&slug);
     let mut dirs = Vec::new();
@@ -428,7 +692,7 @@ fn describe_claude_tool(name: &str, input: &Value) -> (String, String) {
                 .as_str()
                 .or_else(|| input["notebook_path"].as_str())
                 .unwrap_or("");
-            let short = fp.rsplit('/').next().unwrap_or(fp);
+            let short = fp.rsplit(&['/', '\\'][..]).next().unwrap_or(fp);
             if short.is_empty() {
                 name.to_string()
             } else {
@@ -881,7 +1145,7 @@ fn describe_codex_item(item: &Value) -> Option<(String, String, String, String)>
                 .as_array()
                 .and_then(|a| a.first())
                 .and_then(|c| c["path"].as_str())
-                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
+                .map(|p| p.rsplit(&['/', '\\'][..]).next().unwrap_or(p).to_string());
             let title = match (first_path, count) {
                 (Some(f), n) if n > 1 => format!("Edit {} (+{} files)", f, n - 1),
                 (Some(f), _) => format!("Edit {}", f),
@@ -909,7 +1173,7 @@ fn describe_codex_item(item: &Value) -> Option<(String, String, String, String)>
         }
         "imageView" => {
             let p = item["path"].as_str().unwrap_or("image");
-            let name = p.rsplit('/').next().unwrap_or(p);
+            let name = p.rsplit(&['/', '\\'][..]).next().unwrap_or(p);
             Some((id, format!("View {}", name), mapped_status, "read".to_string()))
         }
         _ => None,
@@ -1034,152 +1298,36 @@ async fn start_antigravity_acp(
     workspace_dir: String,
     auto_approve: bool,
 ) -> Result<(AcpProcess, AcpSessionInfo), String> {
-    let agy_bin = resolve_agy_bin();
-    let mut cmd = Command::new(&agy_bin);
-    cmd.arg("acp");
-    if auto_approve {
-        cmd.arg("--dangerously-skip-permissions");
-    }
-    cmd.current_dir(&workspace_dir)
-        .env("PATH", build_enriched_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let (worker, agent_name, agent_version) =
+        AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch '{} acp': {}", agy_bin, e))?;
-
-    let stdin = Arc::new(Mutex::new(
-        child.stdin.take().ok_or("Failed to open ACP stdin")?,
-    ));
-    let stdout = child.stdout.take().ok_or("Failed to open ACP stdout")?;
-    let stderr = child.stderr.take();
-
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
-    // Spawn stdout JSON-RPC reader
-    let reader_pending = Arc::clone(&pending);
-    let reader_stdin = Arc::clone(&stdin);
-    let reader_app = app.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-
-            let has_method = msg.get("method").and_then(|m| m.as_str());
-            let has_id = msg.get("id").and_then(|i| i.as_u64());
-
-            match (has_method, has_id) {
-                (None, Some(id)) => {
-                    let tx = {
-                        let mut map = reader_pending.lock().await;
-                        map.remove(&id)
-                    };
-                    if let Some(tx) = tx {
-                        let _ = tx.send(msg);
-                    }
-                }
-                (Some("session/update"), _) => {
-                    if let Some(params) = msg.get("params") {
-                        let _ = reader_app.emit("acp-update", params);
-                    }
-                }
-                (Some("session/request_permission"), Some(req_id)) => {
-                    let option_id = msg["params"]["options"]
-                        .as_array()
-                        .and_then(|opts| {
-                            opts.iter()
-                                .find(|o| {
-                                    o["kind"]
-                                        .as_str()
-                                        .map(|k| k.starts_with("allow"))
-                                        .unwrap_or(false)
-                                })
-                                .or_else(|| opts.first())
-                        })
-                        .and_then(|o| o["optionId"].as_str())
-                        .unwrap_or("allow_once")
-                        .to_string();
-
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "outcome": {
-                                "outcome": "selected",
-                                "optionId": option_id
-                            }
-                        }
-                    });
-                    let _ = send_raw(&reader_stdin, &resp).await;
-                }
-                _ => {}
-            }
-        }
-        let _ = reader_app.emit("acp-disconnected", json!({ "provider": "antigravity" }));
-    });
-
-    // Drain stderr silently so child never blocks, without spamming WKWebView IPC
-    if let Some(stderr) = stderr {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(_)) = lines.next_line().await {}
-        });
-    }
-
-    let init_res = send_request(
-        &stdin,
-        &pending,
-        1,
-        "initialize",
-        json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": "MatchBoxIDE",
-                "version": "0.1.0"
-            }
-        }),
-    )
-    .await?;
-
-    let agent_name = init_res["agentInfo"]["name"]
-        .as_str()
-        .unwrap_or("Antigravity ACP")
-        .to_string();
-    let agent_version = init_res["agentInfo"]["version"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-
-    let sess_res = send_request(
-        &stdin,
-        &pending,
-        2,
-        "session/new",
-        json!({
-            "cwd": workspace_dir,
-            "mcpServers": []
-        }),
-    )
-    .await?;
+    let sess_res = worker
+        .request(
+            "session/new",
+            json!({
+                "cwd": workspace_dir,
+                "mcpServers": []
+            }),
+        )
+        .await?;
 
     let info = parse_session_info(&sess_res, &agent_name, &agent_version);
+    if !info.session_id.is_empty() {
+        worker.set_session_tag(info.session_id.clone()).await;
+    }
+
+    let agy_workers = Arc::new(Mutex::new(HashMap::new()));
+    if !info.session_id.is_empty() {
+        let mut map = agy_workers.lock().await;
+        map.insert(info.session_id.clone(), Arc::clone(&worker));
+    }
 
     let proc = AcpProcess {
         provider: AgentProvider::Antigravity,
-        child: Some(child),
-        stdin: Some(stdin),
-        pending,
-        next_id: AtomicU64::new(3),
+        child: None,
+        stdin: Some(Arc::clone(&worker.stdin)),
+        pending: Arc::clone(&worker.pending),
+        next_id: AtomicU64::new(100),
         session_id: info.session_id.clone(),
         workspace_dir,
         claude_bin: String::new(),
@@ -1195,6 +1343,8 @@ async fn start_antigravity_acp(
         active_turns: Arc::new(Mutex::new(HashMap::new())),
         claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
         claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
+        agy_workers,
+        agy_control_worker: Arc::new(Mutex::new(None)),
     };
 
     Ok((proc, info))
@@ -1207,6 +1357,7 @@ async fn start_codex_app_server(
 ) -> Result<(AcpProcess, AcpSessionInfo), String> {
     let codex_bin = resolve_codex_bin();
     let mut cmd = Command::new(&codex_bin);
+    crate::deps::configure_tokio_command(&mut cmd);
     cmd.args(["app-server", "--stdio"])
         .current_dir(&workspace_dir)
         .env("PATH", build_enriched_path())
@@ -1286,7 +1437,10 @@ async fn start_codex_app_server(
                         "id": req_id,
                         "result": result
                     });
-                    let _ = send_raw(&reader_stdin, &resp).await;
+                    let stdin_for_reply = Arc::clone(&reader_stdin);
+                    tokio::spawn(async move {
+                        let _ = send_raw(&stdin_for_reply, &resp).await;
+                    });
                 }
                 // Server notifications -> translate to unified `acp-update` events
                 (Some(m), None) => {
@@ -1599,6 +1753,8 @@ async fn start_codex_app_server(
         active_turns,
         claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
         claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
+        agy_workers: Arc::new(Mutex::new(HashMap::new())),
+        agy_control_worker: Arc::new(Mutex::new(None)),
     };
 
     Ok((proc, info))
@@ -1609,7 +1765,9 @@ async fn start_claude_session(
     auto_approve: bool,
 ) -> Result<(AcpProcess, AcpSessionInfo), String> {
     let claude_bin = resolve_claude_bin();
-    let ver_output = Command::new(&claude_bin)
+    let mut ver_cmd = Command::new(&claude_bin);
+    crate::deps::configure_tokio_command(&mut ver_cmd);
+    let ver_output = ver_cmd
         .arg("--version")
         .env("PATH", build_enriched_path())
         .stdin(Stdio::null())
@@ -1641,7 +1799,9 @@ async fn start_claude_session(
         .trim()
         .to_string();
 
-    let auth_out = Command::new(&claude_bin)
+    let mut auth_cmd = Command::new(&claude_bin);
+    crate::deps::configure_tokio_command(&mut auth_cmd);
+    let auth_out = auth_cmd
         .args(["auth", "status"])
         .env("PATH", build_enriched_path())
         .stdin(Stdio::null())
@@ -1706,6 +1866,8 @@ async fn start_claude_session(
         active_turns: Arc::new(Mutex::new(HashMap::new())),
         claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
         claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
+        agy_workers: Arc::new(Mutex::new(HashMap::new())),
+        agy_control_worker: Arc::new(Mutex::new(None)),
     };
 
     Ok((proc, info))
@@ -1732,11 +1894,10 @@ pub async fn acp_start(
             if let Some(mut child) = existing.child.take() {
                 let _ = child.kill().await;
             }
+            existing.kill_agy_workers_async().await;
             let mut pids = existing.claude_active_pids.lock().await;
             for (_, pid) in pids.drain() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .output();
+                crate::deps::kill_pid(pid, false);
             }
         }
     }
@@ -1756,6 +1917,7 @@ pub async fn acp_start(
 
 #[tauri::command]
 pub async fn acp_new_session(
+    app: AppHandle,
     state: State<'_, AcpState>,
     workspace_dir: String,
 ) -> Result<AcpSessionInfo, String> {
@@ -1773,6 +1935,7 @@ pub async fn acp_new_session(
         authenticated,
         account_email,
         thread_models,
+        agy_workers,
     ) = {
         let guard = state.inner.lock().await;
         let proc = guard.as_ref().ok_or("Agent not started")?;
@@ -1790,24 +1953,36 @@ pub async fn acp_new_session(
             proc.authenticated,
             proc.account_email.clone(),
             Arc::clone(&proc.thread_models),
+            Arc::clone(&proc.agy_workers),
         )
     };
 
     let info = match provider {
         AgentProvider::Antigravity => {
-            let stdin = stdin.ok_or("Agent stdin unavailable")?;
-            let sess_res = send_request(
-                &stdin,
-                &pending,
-                id,
-                "session/new",
-                json!({
-                    "cwd": workspace_dir,
-                    "mcpServers": []
-                }),
-            )
-            .await?;
-            parse_session_info(&sess_res, &agent_name, &agent_version)
+            // Spawn a dedicated agy acp worker process for every parallel thread so multiple
+            // threads execute concurrently without blocking each other (just like Antigravity).
+            let (worker, w_name, w_ver) =
+                AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
+            let sess_res = worker
+                .request(
+                    "session/new",
+                    json!({
+                        "cwd": workspace_dir,
+                        "mcpServers": []
+                    }),
+                )
+                .await?;
+            let info = parse_session_info(
+                &sess_res,
+                if w_name.is_empty() { &agent_name } else { &w_name },
+                if w_ver.is_empty() { &agent_version } else { &w_ver },
+            );
+            if !info.session_id.is_empty() {
+                worker.set_session_tag(info.session_id.clone()).await;
+                let mut map = agy_workers.lock().await;
+                map.insert(info.session_id.clone(), worker);
+            }
+            info
         }
         AgentProvider::Codex => {
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
@@ -1892,10 +2067,11 @@ pub async fn acp_new_session(
 
 #[tauri::command]
 pub async fn acp_list_sessions(
+    app: AppHandle,
     state: State<'_, AcpState>,
     workspace_dir: Option<String>,
 ) -> Result<Vec<AcpSessionSummary>, String> {
-    let (provider, stdin, pending, id) = {
+    let (provider, stdin, pending, id, default_ws, auto_approve, agy_workers, agy_control_worker) = {
         let guard = state.inner.lock().await;
         let proc = guard.as_ref().ok_or("Agent not started")?;
         (
@@ -1903,18 +2079,47 @@ pub async fn acp_list_sessions(
             proc.stdin.clone(),
             Arc::clone(&proc.pending),
             proc.next_id.fetch_add(1, Ordering::SeqCst),
+            proc.workspace_dir.clone(),
+            proc.auto_approve,
+            Arc::clone(&proc.agy_workers),
+            Arc::clone(&proc.agy_control_worker),
         )
     };
 
     match provider {
         AgentProvider::Antigravity => {
-            let stdin = stdin.ok_or("Agent stdin unavailable")?;
-            let params = match workspace_dir.filter(|d| !d.trim().is_empty()) {
+            let params = match workspace_dir.as_deref().filter(|d| !d.trim().is_empty()) {
                 Some(cwd) => json!({ "cwd": cwd }),
                 None => json!({}),
             };
 
-            let res = send_request(&stdin, &pending, id, "session/list", params).await?;
+            // Pick an idle worker so listing history never blocks on streaming threads
+            let idle_worker = {
+                let map = agy_workers.lock().await;
+                map.values().find(|w| w.is_idle()).cloned()
+            };
+            let worker = if let Some(w) = idle_worker {
+                w
+            } else {
+                let existing_ctrl = {
+                    let guard = agy_control_worker.lock().await;
+                    guard.as_ref().filter(|w| w.is_idle()).cloned()
+                };
+                if let Some(w) = existing_ctrl {
+                    w
+                } else {
+                    let ws = workspace_dir
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .unwrap_or(&default_ws);
+                    let (w, _, _) = AgyWorker::spawn(app, ws, auto_approve, None).await?;
+                    let mut guard = agy_control_worker.lock().await;
+                    *guard = Some(Arc::clone(&w));
+                    w
+                }
+            };
+
+            let res = worker.request("session/list", params).await?;
 
             let mut sessions: Vec<AcpSessionSummary> = res["sessions"]
                 .as_array()
@@ -2022,6 +2227,7 @@ pub async fn acp_load_session(
         account_email,
         thread_models,
         claude_started_sessions,
+        agy_workers,
     ) = {
         let guard = state.inner.lock().await;
         let proc = guard.as_ref().ok_or("Agent not started")?;
@@ -2040,24 +2246,43 @@ pub async fn acp_load_session(
             proc.account_email.clone(),
             Arc::clone(&proc.thread_models),
             Arc::clone(&proc.claude_started_sessions),
+            Arc::clone(&proc.agy_workers),
         )
     };
 
     let info = match provider {
         AgentProvider::Antigravity => {
-            let stdin = stdin.ok_or("Agent stdin unavailable")?;
-            let sess_res = send_request(
-                &stdin,
-                &pending,
-                id,
-                "session/load",
-                json!({
-                    "sessionId": session_id,
-                    "cwd": workspace_dir,
-                    "mcpServers": []
-                }),
-            )
-            .await?;
+            // Reuse existing worker for this session or spawn a dedicated one so loading
+            // history never interrupts or waits for other running threads.
+            let existing = {
+                let map = agy_workers.lock().await;
+                map.get(&session_id).filter(|w| !w.closed.load(Ordering::SeqCst)).cloned()
+            };
+            let worker = if let Some(w) = existing {
+                w
+            } else {
+                let (w, _, _) = AgyWorker::spawn(
+                    app.clone(),
+                    &workspace_dir,
+                    auto_approve,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                let mut map = agy_workers.lock().await;
+                map.insert(session_id.clone(), Arc::clone(&w));
+                w
+            };
+
+            let sess_res = worker
+                .request(
+                    "session/load",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": workspace_dir,
+                        "mcpServers": []
+                    }),
+                )
+                .await?;
 
             let mut info = parse_session_info(&sess_res, &agent_name, &agent_version);
             if info.session_id.is_empty() {
@@ -2324,6 +2549,7 @@ pub async fn acp_prompt(
         auto_approve,
         claude_started_sessions,
         claude_active_pids,
+        agy_workers,
     ) = {
         let guard = state.inner.lock().await;
         let proc = guard.as_ref().ok_or("Agent not started")?;
@@ -2343,12 +2569,45 @@ pub async fn acp_prompt(
             proc.auto_approve,
             Arc::clone(&proc.claude_started_sessions),
             Arc::clone(&proc.claude_active_pids),
+            Arc::clone(&proc.agy_workers),
         )
     };
 
     match provider {
         AgentProvider::Antigravity => {
-            let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            let existing = {
+                let map = agy_workers.lock().await;
+                map.get(&target_session_id)
+                    .filter(|w| !w.closed.load(Ordering::SeqCst))
+                    .cloned()
+            };
+            let worker = if let Some(w) = existing {
+                w
+            } else {
+                // Recover seamlessly by spawning a dedicated worker and loading the session
+                let (w, _, _) = AgyWorker::spawn(
+                    app.clone(),
+                    &workspace_dir,
+                    auto_approve,
+                    Some(target_session_id.clone()),
+                )
+                .await?;
+                let _ = w
+                    .request(
+                        "session/load",
+                        json!({
+                            "sessionId": target_session_id,
+                            "cwd": workspace_dir,
+                            "mcpServers": []
+                        }),
+                    )
+                    .await;
+                let mut map = agy_workers.lock().await;
+                map.insert(target_session_id.clone(), Arc::clone(&w));
+                w
+            };
+
+            let _guard = InFlightGuard::new(Arc::clone(&worker));
             let mut prompt_blocks: Vec<Value> = Vec::new();
             let mut path_refs: Vec<String> = Vec::new();
 
@@ -2394,17 +2653,15 @@ pub async fn acp_prompt(
                 }),
             );
 
-            send_request(
-                &stdin,
-                &pending,
-                id,
-                "session/prompt",
-                json!({
-                    "sessionId": target_session_id,
-                    "prompt": prompt_blocks
-                }),
-            )
-            .await
+            worker
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": target_session_id,
+                        "prompt": prompt_blocks
+                    }),
+                )
+                .await
         }
         AgentProvider::Codex => {
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
@@ -2593,6 +2850,7 @@ pub async fn acp_prompt(
             };
 
             let mut cmd = Command::new(&bin);
+            crate::deps::configure_tokio_command(&mut cmd);
             cmd.args([
                 "-p",
                 "--output-format",
@@ -2926,7 +3184,7 @@ pub async fn acp_cancel(
     state: State<'_, AcpState>,
     session_id: Option<String>,
 ) -> Result<(), String> {
-    let (provider, stdin, pending, id, target_session_id, active_turns, claude_active_pids) = {
+    let (provider, stdin, pending, id, target_session_id, active_turns, claude_active_pids, agy_workers) = {
         let guard = state.inner.lock().await;
         let proc = guard.as_ref().ok_or("Agent not started")?;
         let sid = session_id
@@ -2940,18 +3198,29 @@ pub async fn acp_cancel(
             sid,
             Arc::clone(&proc.active_turns),
             Arc::clone(&proc.claude_active_pids),
+            Arc::clone(&proc.agy_workers),
         )
     };
 
     match provider {
         AgentProvider::Antigravity => {
-            let stdin = stdin.ok_or("Agent stdin unavailable")?;
-            let notif = json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": target_session_id }
-            });
-            send_raw(&stdin, &notif).await
+            let worker = {
+                let map = agy_workers.lock().await;
+                map.get(&target_session_id).cloned()
+            };
+            if let Some(w) = worker {
+                w.notify("session/cancel", json!({ "sessionId": target_session_id }))
+                    .await
+            } else if let Some(stdin) = stdin {
+                let notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": target_session_id }
+                });
+                send_raw(&stdin, &notif).await
+            } else {
+                Ok(())
+            }
         }
         AgentProvider::Codex => {
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
@@ -2981,9 +3250,7 @@ pub async fn acp_cancel(
                 map.remove(&target_session_id)
             };
             if let Some(pid) = pid {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .output();
+                crate::deps::kill_pid(pid, false);
             }
             Ok(())
         }
@@ -2996,7 +3263,7 @@ pub async fn acp_set_model(
     session_id: Option<String>,
     model_id: String,
 ) -> Result<(), String> {
-    let (provider, stdin, pending, id, target_session_id, thread_models) = {
+    let (provider, stdin, pending, id, target_session_id, thread_models, agy_workers) = {
         let mut guard = state.inner.lock().await;
         let proc = guard.as_mut().ok_or("Agent not started")?;
         proc.default_model_id = model_id.clone();
@@ -3010,23 +3277,40 @@ pub async fn acp_set_model(
             proc.next_id.fetch_add(1, Ordering::SeqCst),
             sid,
             Arc::clone(&proc.thread_models),
+            Arc::clone(&proc.agy_workers),
         )
     };
 
     match provider {
         AgentProvider::Antigravity => {
-            let stdin = stdin.ok_or("Agent stdin unavailable")?;
-            let _ = send_request(
-                &stdin,
-                &pending,
-                id,
-                "session/set_model",
-                json!({
-                    "sessionId": target_session_id,
-                    "modelId": model_id
-                }),
-            )
-            .await?;
+            let worker = {
+                let map = agy_workers.lock().await;
+                map.get(&target_session_id).cloned()
+            };
+            if let Some(w) = worker {
+                let _ = w
+                    .request(
+                        "session/set_model",
+                        json!({
+                            "sessionId": target_session_id,
+                            "modelId": model_id
+                        }),
+                    )
+                    .await?;
+            } else {
+                let stdin = stdin.ok_or("Agent stdin unavailable")?;
+                let _ = send_request(
+                    &stdin,
+                    &pending,
+                    id,
+                    "session/set_model",
+                    json!({
+                        "sessionId": target_session_id,
+                        "modelId": model_id
+                    }),
+                )
+                .await?;
+            }
             Ok(())
         }
         AgentProvider::Codex | AgentProvider::Claude => {
@@ -3038,17 +3322,53 @@ pub async fn acp_set_model(
 }
 
 #[tauri::command]
+pub async fn acp_close_session(
+    state: State<'_, AcpState>,
+    session_id: String,
+) -> Result<(), String> {
+    let (agy_workers, thread_models, claude_active_pids) = {
+        let guard = state.inner.lock().await;
+        let Some(proc) = guard.as_ref() else {
+            return Ok(());
+        };
+        (
+            Arc::clone(&proc.agy_workers),
+            Arc::clone(&proc.thread_models),
+            Arc::clone(&proc.claude_active_pids),
+        )
+    };
+
+    let worker = {
+        let mut map = agy_workers.lock().await;
+        map.remove(&session_id)
+    };
+    if let Some(w) = worker {
+        w.kill_async().await;
+    }
+    {
+        let mut map = thread_models.lock().await;
+        map.remove(&session_id);
+    }
+    {
+        let mut pids = claude_active_pids.lock().await;
+        if let Some(pid) = pids.remove(&session_id) {
+            crate::deps::kill_pid(pid, false);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
     let mut guard = state.inner.lock().await;
     if let Some(mut proc) = guard.take() {
         if let Some(mut child) = proc.child.take() {
             let _ = child.kill().await;
         }
+        proc.kill_agy_workers_async().await;
         let mut pids = proc.claude_active_pids.lock().await;
         for (_, pid) in pids.drain() {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .output();
+            crate::deps::kill_pid(pid, false);
         }
     }
     Ok(())
@@ -3129,7 +3449,9 @@ pub async fn acp_auth_status(
             }
 
             let codex_bin = resolve_codex_bin();
-            let output = Command::new(&codex_bin)
+            let mut status_cmd = Command::new(&codex_bin);
+            crate::deps::configure_tokio_command(&mut status_cmd);
+            let output = status_cmd
                 .args(["login", "status"])
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
@@ -3159,7 +3481,9 @@ pub async fn acp_auth_status(
         }
         AgentProvider::Claude => {
             let claude_bin = resolve_claude_bin();
-            let output = Command::new(&claude_bin)
+            let mut status_cmd = Command::new(&claude_bin);
+            crate::deps::configure_tokio_command(&mut status_cmd);
+            let output = status_cmd
                 .args(["auth", "status"])
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
@@ -3203,11 +3527,10 @@ pub async fn acp_logout(
                 if let Some(mut child) = proc.child.take() {
                     let _ = child.kill().await;
                 }
+                proc.kill_agy_workers_async().await;
                 let mut pids = proc.claude_active_pids.lock().await;
                 for (_, pid) in pids.drain() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .output();
+                    crate::deps::kill_pid(pid, false);
                 }
             }
         }
@@ -3215,7 +3538,9 @@ pub async fn acp_logout(
 
     match target {
         AgentProvider::Antigravity => {
-            let _ = Command::new(resolve_agy_bin())
+            let mut c = Command::new(resolve_agy_bin());
+            crate::deps::configure_tokio_command(&mut c);
+            let _ = c
                 .arg("logout")
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
@@ -3225,7 +3550,9 @@ pub async fn acp_logout(
                 .await;
         }
         AgentProvider::Codex => {
-            let _ = Command::new(resolve_codex_bin())
+            let mut c = Command::new(resolve_codex_bin());
+            crate::deps::configure_tokio_command(&mut c);
+            let _ = c
                 .arg("logout")
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
@@ -3235,7 +3562,9 @@ pub async fn acp_logout(
                 .await;
         }
         AgentProvider::Claude => {
-            let _ = Command::new(resolve_claude_bin())
+            let mut c = Command::new(resolve_claude_bin());
+            crate::deps::configure_tokio_command(&mut c);
+            let _ = c
                 .args(["auth", "logout"])
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
@@ -3267,9 +3596,7 @@ pub async fn acp_login(
     {
         let mut pid_guard = state.login_pid.lock().await;
         if let Some(old_pid) = pid_guard.take() {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", &old_pid.to_string()])
-                .output();
+            crate::deps::kill_pid(old_pid, true);
         }
         let mut stdin_guard = state.login_stdin.lock().await;
         *stdin_guard = None;
@@ -3326,6 +3653,7 @@ pub async fn acp_login(
         }
     };
 
+    crate::deps::configure_tokio_command(&mut cmd);
     let mut child = cmd
         .env("PATH", build_enriched_path())
         .stdin(Stdio::piped())
@@ -3446,9 +3774,7 @@ pub async fn acp_submit_login_code(
 pub async fn acp_cancel_login(state: State<'_, AcpState>) -> Result<(), String> {
     let mut pid_guard = state.login_pid.lock().await;
     if let Some(pid) = pid_guard.take() {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .output();
+        crate::deps::kill_pid(pid, true);
     }
     let mut stdin_guard = state.login_stdin.lock().await;
     *stdin_guard = None;
@@ -3516,7 +3842,9 @@ pub async fn acp_fetch_quota(
 
     if target == AgentProvider::Claude {
         let claude_bin = resolve_claude_bin();
-        let output = Command::new(&claude_bin)
+        let mut status_cmd = Command::new(&claude_bin);
+        crate::deps::configure_tokio_command(&mut status_cmd);
+        let output = status_cmd
             .args(["auth", "status"])
             .env("PATH", build_enriched_path())
             .stdin(Stdio::null())
@@ -3604,7 +3932,9 @@ pub async fn acp_fetch_quota(
     }
 
     let agy_bin = resolve_agy_bin();
-    let output = Command::new(&agy_bin)
+    let mut usage_cmd = Command::new(&agy_bin);
+    crate::deps::configure_tokio_command(&mut usage_cmd);
+    let output = usage_cmd
         .args(["usage", "--json"])
         .env("PATH", build_enriched_path())
         .stdin(Stdio::null())

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { listDir, type FileEntry } from "../lib/tauri";
 import { FileIcon, FolderIcon } from "./FileIcon";
+import { isSubpathOf } from "../lib/pathUtils";
 
 export type GitDecorStatus = "modified" | "staged" | "untracked" | "deleted";
 
@@ -42,8 +43,7 @@ function statusLetter(st: GitDecorStatus): string {
 
 function isAncestorDir(dirPath: string, targetFilePath: string | null): boolean {
   if (!targetFilePath) return false;
-  const prefix = dirPath.endsWith("/") ? dirPath : `${dirPath}/`;
-  return targetFilePath.startsWith(prefix);
+  return isSubpathOf(targetFilePath, dirPath);
 }
 
 const TreeNode: React.FC<TreeNodeProps> = ({

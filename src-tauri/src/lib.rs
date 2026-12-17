@@ -60,6 +60,7 @@ pub fn run() {
             acp::acp_prompt,
             acp::acp_cancel,
             acp::acp_set_model,
+            acp::acp_close_session,
             acp::acp_stop,
             acp::acp_logout,
             acp::acp_login,

@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { DepStatus } from "../lib/tauri";
+import { isMac } from "../lib/pathUtils";
 
 interface SetupModalProps {
   open: boolean;
@@ -83,8 +84,8 @@ export const SetupModal: React.FC<SetupModalProps> = ({
             <div className="setup-banner running">
               <Loader2 size={14} className="spin" />
               <span>
-                Đang tự động cài đặt{activeDep ? `: ${activeDep.name}` : "..."} (có thể hiện hộp thoại
-                hỏi quyền macOS nếu cần)
+                Đang tự động cài đặt{activeDep ? `: ${activeDep.name}` : "..."}
+                {isMac ? " (có thể hiện hộp thoại hỏi quyền macOS nếu cần)" : ""}
               </span>
             </div>
           ) : allInstalled ? (

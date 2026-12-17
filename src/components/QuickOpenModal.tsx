@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FileIcon } from "./FileIcon";
+import { joinPath, splitPathSegments } from "../lib/pathUtils";
 import type { GitDecorStatus } from "./FileTree";
 
 interface QuickOpenModalProps {
@@ -80,8 +81,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
 
   if (!open) return null;
 
-  const toAbs = (relPath: string) =>
-    rootPath.endsWith("/") ? `${rootPath}${relPath}` : `${rootPath}/${relPath}`;
+  const toAbs = (relPath: string) => joinPath(rootPath, relPath);
 
   const choose = (relPath: string) => {
     onOpenFile(toAbs(relPath), targetLine);
@@ -117,7 +117,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
         />
         <div className="quick-open-list">
           {filtered.map((relPath, idx) => {
-            const parts = relPath.split("/");
+            const parts = splitPathSegments(relPath);
             const base = parts.pop() || relPath;
             const dir = parts.join("/");
             const gitSt = gitFileMap[toAbs(relPath)];

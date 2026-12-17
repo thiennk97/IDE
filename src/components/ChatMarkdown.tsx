@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Check, Copy, ExternalLink } from "lucide-react";
 import { FileIcon } from "./FileIcon";
+import { isAbsolutePath, joinPath, pathBasename } from "../lib/pathUtils";
 
 interface ChatMarkdownProps {
   text: string;
@@ -35,6 +36,11 @@ function parseFileHref(href: string): ParsedFileHref | null {
     rest = decodeURIComponent(rest);
   } catch {
     // keep raw path if malformed
+  }
+
+  // Handle file:///C:/... on Windows
+  if (/^\/[a-zA-Z]:\//.test(rest)) {
+    rest = rest.slice(1);
   }
 
   return { absPath: rest, line, lineLabel };
@@ -155,7 +161,7 @@ function renderInline(
         const href = m[2];
         const parsedFile = parseFileHref(href);
         if (parsedFile) {
-          const base = parsedFile.absPath.split("/").pop() || label;
+          const base = pathBasename(parsedFile.absPath) || label;
           nodes.push(
             <button
               key={key++}
@@ -191,12 +197,12 @@ function renderInline(
       const colonMatch = inner.match(/^(.+?):L(\d+)(?:-L(\d+))?$/);
       const rawPath = colonMatch ? colonMatch[1] : inner;
       const line = colonMatch ? parseInt(colonMatch[2], 10) : undefined;
-      const absPath = rawPath.startsWith("/")
+      const absPath = isAbsolutePath(rawPath)
         ? rawPath
         : workspaceDir
-          ? `${workspaceDir.replace(/\/+$/, "")}/${rawPath}`
+          ? joinPath(workspaceDir, rawPath)
           : rawPath;
-      const base = absPath.split("/").pop() || rawPath;
+      const base = pathBasename(absPath) || rawPath;
       nodes.push(
         <button
           key={key++}

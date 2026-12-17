@@ -58,7 +58,7 @@ export interface LspLanguageInfo {
 
 export function detectLspLanguage(filePath: string): LspLanguageInfo | null {
   const lower = filePath.toLowerCase();
-  const name = lower.split("/").pop() || "";
+  const name = lower.split(/[\\/]/).pop() || "";
 
   if (
     lower.endsWith(".rb") ||
@@ -238,7 +238,7 @@ const enhancedRubyLanguage = StreamLanguage.define({
 
 export function detectLanguageExtension(filePath: string): Extension[] {
   const lower = filePath.toLowerCase();
-  const name = lower.split("/").pop() || "";
+  const name = lower.split(/[\\/]/).pop() || "";
 
   if (
     lower.endsWith(".rb") ||
@@ -307,7 +307,7 @@ export function detectLanguageExtension(filePath: string): Extension[] {
 
 export function detectLanguageLabel(filePath: string): string {
   const lower = filePath.toLowerCase();
-  const name = lower.split("/").pop() || "";
+  const name = lower.split(/[\\/]/).pop() || "";
   if (
     lower.endsWith(".rb") ||
     lower.endsWith(".rake") ||

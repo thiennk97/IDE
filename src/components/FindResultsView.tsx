@@ -2,6 +2,7 @@ import React from "react";
 import { Search, X } from "lucide-react";
 import type { SearchResponse, SearchResultLine } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
+import { MOD_LABEL, pathBasename } from "../lib/pathUtils";
 
 interface FindResultsViewProps {
   response: SearchResponse;
@@ -57,7 +58,7 @@ export const FindResultsView: React.FC<FindResultsViewProps> = ({
             <span className="find-results-time">({response.elapsedMs}ms)</span>
           </span>
         </div>
-        <button className="icon-btn" onClick={onClose} title="Close Find Results (Cmd+W)">
+        <button className="icon-btn" onClick={onClose} title={`Close Find Results (${MOD_LABEL}+W)`}>
           <X size={14} />
         </button>
       </div>
@@ -69,7 +70,7 @@ export const FindResultsView: React.FC<FindResultsViewProps> = ({
           </div>
         ) : (
           response.groups.map((group) => {
-            const base = group.relPath.split("/").pop() || group.relPath;
+            const base = pathBasename(group.relPath) || group.relPath;
             return (
               <div key={group.path} className="find-results-group">
                 <div

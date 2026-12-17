@@ -6,6 +6,7 @@ import {
   type SearchResponse,
 } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
+import { pathBasename, pathDirname } from "../lib/pathUtils";
 import { renderHighlightedLine } from "./FindResultsView";
 
 interface SearchPanelProps {
@@ -180,7 +181,8 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
 
       <div className="search-results">
         {response?.groups.map((group) => {
-          const base = group.relPath.split("/").pop() || group.relPath;
+          const base = pathBasename(group.relPath) || group.relPath;
+          const relDir = pathDirname(group.relPath);
           const isCollapsed = !!collapsedFiles[group.path];
           return (
             <div key={group.path} className="search-group">
@@ -199,11 +201,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                 </span>
                 <FileIcon name={base} size={13} />
                 <span className="search-group-name">{base}</span>
-                <span className="search-group-dir">
-                  {group.relPath.includes("/")
-                    ? group.relPath.slice(0, group.relPath.lastIndexOf("/"))
-                    : ""}
-                </span>
+                <span className="search-group-dir">{relDir}</span>
                 <span className="search-group-count">{group.matchCount}</span>
               </div>
 

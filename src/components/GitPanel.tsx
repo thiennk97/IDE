@@ -18,6 +18,7 @@ import {
   type GitChangedFile,
 } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
+import { MOD_LABEL, pathBasename } from "../lib/pathUtils";
 
 interface GitPanelProps {
   rootPath: string;
@@ -93,7 +94,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
           rows={2}
           value={commitMsg}
           onChange={(e) => setCommitMsg(e.target.value)}
-          placeholder="Commit message (Cmd+Enter to commit)"
+          placeholder={`Commit message (${MOD_LABEL}+Enter to commit)`}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
@@ -136,7 +137,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
       <div className="git-lists">
         <div className="git-section-title">Staged Changes ({stagedFiles.length})</div>
         {stagedFiles.map((f) => {
-          const base = f.path.split("/").pop() || f.path;
+          const base = pathBasename(f.path) || f.path;
           return (
             <div
               key={`staged-${f.path}`}
@@ -175,7 +176,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
 
         <div className="git-section-title">Changes ({unstagedFiles.length})</div>
         {unstagedFiles.map((f) => {
-          const base = f.path.split("/").pop() || f.path;
+          const base = pathBasename(f.path) || f.path;
           return (
             <div
               key={`unstaged-${f.path}`}

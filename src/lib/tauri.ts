@@ -395,6 +395,9 @@ export const acpCancel = (sessionId?: string) =>
 export const acpSetModel = (modelId: string, sessionId?: string) =>
   invoke<void>("acp_set_model", { sessionId: sessionId || null, modelId });
 
+export const acpCloseSession = (sessionId: string) =>
+  invoke<void>("acp_close_session", { sessionId });
+
 export const acpStop = () => invoke<void>("acp_stop");
 
 export const acpLogout = (provider?: AgentProvider) =>
@@ -430,5 +433,12 @@ export const onAcpAuthLog = (cb: (line: string) => void): Promise<UnlistenFn> =>
 export const onAcpUpdate = (cb: (payload: AcpUpdatePayload) => void): Promise<UnlistenFn> =>
   listen<AcpUpdatePayload>("acp-update", (e) => cb(e.payload));
 
-export const onAcpDisconnected = (cb: () => void): Promise<UnlistenFn> =>
-  listen("acp-disconnected", () => cb());
+export interface AcpDisconnectedPayload {
+  provider?: string;
+  sessionId?: string;
+}
+
+export const onAcpDisconnected = (
+  cb: (payload?: AcpDisconnectedPayload) => void
+): Promise<UnlistenFn> =>
+  listen<AcpDisconnectedPayload>("acp-disconnected", (e) => cb(e.payload));

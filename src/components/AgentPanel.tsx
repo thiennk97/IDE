@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import {
   acpCancel,
+  acpCloseSession,
   acpListSessions,
   acpLoadSession,
   acpNewSession,
@@ -47,6 +48,7 @@ import {
 } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { MOD_SYMBOL, pathBasename } from "../lib/pathUtils";
 
 interface ToolCallItem {
   id: string;
@@ -676,7 +678,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         info.sessionId,
         initModelId,
         "New thread",
-        `${info.agentName} ${info.agentVersion} • ${dir.split("/").pop()}`.trim()
+        `${info.agentName} ${info.agentVersion} • ${pathBasename(dir)}`.trim()
       );
       initThread.usage = {
         used: 0,
@@ -945,8 +947,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
       unlistenUpdate = fnUpdate;
 
-      const fnDisconnect = await onAcpDisconnected(() => {
+      const fnDisconnect = await onAcpDisconnected((payload) => {
         flushPendingDeltas();
+        const disconnectedSid = payload?.sessionId;
+        if (disconnectedSid) {
+          // Only mark this specific parallel worker thread as interrupted; keep other threads running
+          streamingSessionsRef.current.delete(disconnectedSid);
+          delete activeAssistantBySessionRef.current[disconnectedSid];
+          setThreadsById((prev) => {
+            const t = prev[disconnectedSid];
+            if (!t) return prev;
+            return {
+              ...prev,
+              [disconnectedSid]: {
+                ...t,
+                isStreaming: false,
+                errorMsg: "Thread worker disconnected (gửi tin nhắn mới để tự kết nối lại).",
+              },
+            };
+          });
+          return;
+        }
         streamingSessionsRef.current.clear();
         activeAssistantBySessionRef.current = {};
         setStatus("error");
@@ -1124,8 +1145,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
 
     const attachmentLabels = [
-      ...refsToSend.map((r) => `${r.path.split("/").pop() || r.path}:${r.lineRange}`),
-      ...filesToSend.map((p) => p.split("/").pop() || p),
+      ...refsToSend.map((r) => `${pathBasename(r.path) || r.path}:${r.lineRange}`),
+      ...filesToSend.map((p) => pathBasename(p) || p),
       ...imagesToSend.map((img) => img.name),
     ];
 
@@ -1314,6 +1335,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (t?.isStreaming || openThreadIds.length <= 1) return;
     const nextOpen = openThreadIds.filter((id) => id !== sessionId);
     setOpenThreadIds(nextOpen);
+    void acpCloseSession(sessionId).catch(() => {});
     if (currentSessionId === sessionId && nextOpen.length > 0) {
       setCurrentSessionId(nextOpen[0]);
       activeSessionIdRef.current = nextOpen[0];
@@ -1767,7 +1789,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           {(lineRefs.length > 0 || attachedPaths.length > 0 || pastedImages.length > 0) && (
             <div className="composer-chips">
               {lineRefs.map((ref) => {
-                const name = ref.path.split("/").pop() || ref.path;
+                const name = pathBasename(ref.path) || ref.path;
                 return (
                   <span
                     key={ref.id}
@@ -1790,7 +1812,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               })}
 
               {attachedPaths.map((p) => {
-                const name = p.split("/").pop() || p;
+                const name = pathBasename(p) || p;
                 return (
                   <span key={p} className="attached-chip" title={p}>
                     <FileIcon name={name} size={12} />
@@ -1839,7 +1861,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               status === "ready"
                 ? isStreaming
                   ? "Agent đang chạy — gõ để xếp hàng chờ (Enter), hoặc bấm + mở thread song song..."
-                  : `Ask ${providerLabel}... (⌘L gắn dòng đang chọn, kéo thả file/PDF, ⌘V dán ảnh)`
+                  : `Ask ${providerLabel}... (${MOD_SYMBOL}L gắn dòng đang chọn, kéo thả file/PDF, ${MOD_SYMBOL}V dán ảnh)`
                 : workspaceDir
                   ? `Connecting to ${
                       provider === "codex"

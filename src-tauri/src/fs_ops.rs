@@ -91,9 +91,19 @@ fn file_mtime_ms(path: &Path) -> u64 {
 
 #[tauri::command]
 pub fn default_workspace_dir() -> String {
-    std::env::var("HOME")
-        .map(|h| format!("{}/Documents", h))
-        .unwrap_or_else(|_| "/".to_string())
+    let home = crate::deps::home_dir();
+    if !home.is_empty() {
+        let docs = std::path::PathBuf::from(&home).join("Documents");
+        if docs.is_dir() {
+            return docs.to_string_lossy().to_string();
+        }
+        return home;
+    }
+    if cfg!(windows) {
+        r"C:\".to_string()
+    } else {
+        "/".to_string()
+    }
 }
 
 #[tauri::command]
@@ -316,11 +326,44 @@ pub fn delete_path(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn reveal_in_finder(path: String) -> Result<(), String> {
-    Command::new("open")
-        .args(["-R", &path])
-        .spawn()
-        .map_err(|e| format!("Failed opening Finder: {}", e))?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| format!("Failed opening Finder: {}", e))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win_path = path.replace('/', "\\");
+        let p = Path::new(&win_path);
+        if p.is_dir() {
+            Command::new("explorer.exe")
+                .arg(&win_path)
+                .spawn()
+                .map_err(|e| format!("Failed opening Explorer: {}", e))?;
+        } else {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{}", win_path))
+                .spawn()
+                .map_err(|e| format!("Failed opening Explorer: {}", e))?;
+        }
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let target = Path::new(&path)
+            .parent()
+            .unwrap_or_else(|| Path::new(&path))
+            .to_string_lossy()
+            .to_string();
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed opening file manager: {}", e))?;
+        Ok(())
+    }
 }
 
 fn resolve_rg() -> String {
@@ -366,7 +409,7 @@ pub async fn search_workspace(
     {
         let mut pid_guard = state.active_pid.lock().await;
         if let Some(old_pid) = pid_guard.take() {
-            let _ = Command::new("kill").args(["-9", &old_pid.to_string()]).output();
+            crate::deps::kill_pid(old_pid, true);
         }
     }
 
@@ -375,6 +418,7 @@ pub async fn search_workspace(
     let per_file_limit = if ctx > 0 { 40 } else { 12 };
 
     let mut cmd = AsyncCommand::new(resolve_rg());
+    crate::deps::configure_tokio_command(&mut cmd);
     cmd.env("PATH", crate::deps::build_enriched_path());
     cmd.arg("--json")
         .arg("--mmap")
@@ -610,7 +654,9 @@ pub async fn find_symbol_definitions(
         esc = esc
     );
 
-    let output = AsyncCommand::new(resolve_rg())
+    let mut cmd = AsyncCommand::new(resolve_rg());
+    crate::deps::configure_tokio_command(&mut cmd);
+    let output = cmd
         .env("PATH", crate::deps::build_enriched_path())
         .arg("--json")
         .arg("--mmap")
@@ -681,7 +727,10 @@ pub async fn find_symbol_definitions(
 
 #[tauri::command]
 pub fn get_git_status(root: String) -> Result<GitStatusSummary, String> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::deps::configure_std_command(&mut cmd);
+    let output = cmd
+        .env("PATH", crate::deps::build_enriched_path())
         .args(["status", "--short", "--branch"])
         .current_dir(&root)
         .output()

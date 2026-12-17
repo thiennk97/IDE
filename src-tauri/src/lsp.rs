@@ -73,15 +73,38 @@ fn build_enriched_path() -> String {
 }
 
 fn path_to_uri(path: &str) -> String {
-    let encoded = path.replace('%', "%25").replace(' ', "%20");
-    format!("file://{}", encoded)
+    let normalized = path.replace('\\', "/");
+    let encoded = normalized
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23");
+    if encoded.starts_with('/') {
+        format!("file://{}", encoded)
+    } else {
+        // Windows drive path like C:/Users/... -> file:///C:/Users/...
+        format!("file:///{}", encoded)
+    }
 }
 
 fn uri_to_path(uri: &str) -> String {
-    uri.strip_prefix("file://")
+    let mut rest = uri
+        .strip_prefix("file://")
         .unwrap_or(uri)
+        .replace("%3A", ":")
+        .replace("%3a", ":")
+        .replace("%23", "#")
         .replace("%20", " ")
-        .replace("%25", "%")
+        .replace("%25", "%");
+    // Strip leading slash before Windows drive letter: /C:/foo -> C:/foo
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        rest.remove(0);
+    }
+    #[cfg(windows)]
+    {
+        rest = rest.replace('/', "\\");
+    }
+    rest
 }
 
 fn resolve_server_command(language: &str, workspace_dir: &str) -> Result<(String, Vec<String>, String), String> {
@@ -225,6 +248,7 @@ pub async fn lsp_start(
 
     let (bin, args, server_name) = resolve_server_command(&language, &workspace_dir)?;
     let mut cmd = Command::new(&bin);
+    crate::deps::configure_tokio_command(&mut cmd);
     cmd.args(&args)
         .current_dir(&workspace_dir)
         .env("PATH", build_enriched_path())

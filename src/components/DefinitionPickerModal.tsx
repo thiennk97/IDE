@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import type { SymbolDefinition } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
+import { pathBasename } from "../lib/pathUtils";
 
 interface DefinitionPickerModalProps {
   symbol: string | null;
@@ -60,7 +61,7 @@ export const DefinitionPickerModal: React.FC<DefinitionPickerModalProps> = ({
         </div>
         <div className="def-picker-list">
           {definitions.map((d, idx) => {
-            const base = d.relPath.split("/").pop() || d.relPath;
+            const base = pathBasename(d.relPath) || d.relPath;
             return (
               <div
                 key={`${d.path}:${d.line}:${idx}`}
