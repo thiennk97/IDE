@@ -1122,22 +1122,59 @@ body,
 .streaming-indicator {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   color: var(--text-muted);
-  font-size: 13.5px;
+  font-size: 13px;
+}
+
+.streaming-indicator.persistent {
+  display: flex;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .mb-logo-loading {
   display: inline-block;
   flex-shrink: 0;
-  border-radius: 3px;
+  border-radius: 50%;
   object-fit: cover;
-  animation: mbLogoPulse 1.15s ease-in-out infinite;
+  transform-origin: center center;
+  will-change: transform, filter, box-shadow;
+  animation:
+    mbLogoSpin 0.45s linear infinite,
+    mbLogoGlow 1.05s ease-in-out infinite;
 }
 
 .inline-logo-loading {
   vertical-align: -2px;
   margin-right: 6px;
+}
+
+@keyframes mbLogoSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mbLogoGlow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px rgba(255, 138, 76, 0.45),
+      0 0 4px rgba(255, 122, 46, 0.45);
+    filter: brightness(1) drop-shadow(0 0 2px rgba(255, 122, 46, 0.4));
+  }
+  50% {
+    box-shadow:
+      0 0 0 1.5px rgba(255, 178, 102, 0.95),
+      0 0 10px rgba(255, 122, 46, 0.92),
+      0 0 16px rgba(255, 98, 28, 0.5);
+    filter: brightness(1.22) drop-shadow(0 0 5px rgba(255, 145, 65, 0.88));
+  }
 }
 
 @keyframes mbLogoPulse {

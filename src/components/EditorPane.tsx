@@ -50,6 +50,7 @@ import {
   type EditorThemeName,
 } from "../lib/languages";
 import { createIndentGuidesExtension } from "../lib/indentGuides";
+import { renderLspHoverDom } from "../lib/hoverMarkdown";
 import { isMac, pathBasename } from "../lib/pathUtils";
 import {
   findSymbolDefinitions,
@@ -191,7 +192,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   workspaceDirRef.current = workspaceDir;
   lspReadyRef.current = lspReady;
 
-  const extractWordAtPos = (view: EditorView, pos: number): string => {
+  const getWordRangeAtPos = (view: EditorView, pos: number) => {
     const lineObj = view.state.doc.lineAt(pos);
     const text = lineObj.text;
     const offset = pos - lineObj.from;
@@ -200,8 +201,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     let end = offset;
     while (start > 0 && isWordChar(text[start - 1])) start--;
     while (end < text.length && isWordChar(text[end])) end++;
-    return text.slice(start, end);
+    return {
+      from: lineObj.from + start,
+      to: lineObj.from + end,
+      word: text.slice(start, end),
+    };
   };
+
+  const extractWordAtPos = (view: EditorView, pos: number): string =>
+    getWordRangeAtPos(view, pos).word;
 
   const triggerDefinitionAtPos = async (view: EditorView, pos: number) => {
     const lspLang = detectLspLanguage(filePath);
@@ -287,6 +295,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       async (view, pos) => {
         if (!lspLang || !lspReadyRef.current) return null;
         const lineObj = view.state.doc.lineAt(pos);
+        const wordRange = getWordRangeAtPos(view, pos);
         try {
           const text = await lspHover(
             lspLang.serverKey,
@@ -295,13 +304,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             pos - lineObj.from
           );
           if (!text) return null;
+          const dom = renderLspHoverDom(text, (targetPath, targetLine) => {
+            onNavigateRef.current(targetPath, targetLine);
+          });
+          if (dom.childNodes.length === 0) return null;
           return {
-            pos,
+            pos: wordRange.word ? wordRange.from : pos,
+            end: wordRange.word ? wordRange.to : undefined,
             above: true,
             create() {
-              const dom = document.createElement("div");
-              dom.className = "cm-lsp-hover";
-              dom.textContent = text;
               return { dom };
             },
           };

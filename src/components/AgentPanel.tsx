@@ -319,19 +319,29 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           </div>
         )}
 
-        <div className="chat-bubble assistant">
-          {msg.text ? (
-            <ChatMarkdown
-              text={msg.text}
-              workspaceDir={workspaceDir}
-              onOpenFile={onOpenFile}
-            />
-          ) : isCurrentStreamingBubble ? (
-            <span className="streaming-indicator">
-              <LogoLoading size={16} /> Thinking...
-            </span>
-          ) : null}
-        </div>
+        {(msg.text || isCurrentStreamingBubble) && (
+          <div className="chat-bubble assistant">
+            {msg.text && (
+              <ChatMarkdown
+                text={msg.text}
+                workspaceDir={workspaceDir}
+                onOpenFile={onOpenFile}
+              />
+            )}
+            {isCurrentStreamingBubble && (
+              <div className={`streaming-indicator ${msg.text ? "persistent" : ""}`}>
+                <LogoLoading size={16} />
+                <span>
+                  {msg.tools?.some((t) => t.status !== "completed" && t.status !== "failed")
+                    ? "Đang chạy tiến trình..."
+                    : msg.text
+                      ? "Đang xử lý..."
+                      : "Thinking..."}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
         {msg.text && !isCurrentStreamingBubble && (
           <div className="msg-hover-actions assistant">
             <button
@@ -1303,6 +1313,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       streamingSessionsRef.current.delete(sessionId);
       delete activeAssistantBySessionRef.current[sessionId];
 
+      const settleTools = (msgs: ChatMessage[]) =>
+        msgs.map((m) =>
+          m.id === assistantId && m.tools?.some((tl) => tl.status !== "completed" && tl.status !== "failed")
+            ? {
+                ...m,
+                tools: m.tools.map((tl) =>
+                  tl.status !== "completed" && tl.status !== "failed"
+                    ? { ...tl, status: "completed" }
+                    : tl
+                ),
+              }
+            : m
+        );
+
       // Auto-drain next queued message for this thread (Antigravity-style follow-up queue)
       const pendingQueue = queueBySessionRef.current[sessionId] || [];
       if (pendingQueue.length > 0 && pendingQueue[0].id !== editingQueueIdRef.current) {
@@ -1310,7 +1334,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         queueBySessionRef.current[sessionId] = rest;
         updateThread(sessionId, (t) => ({
           ...t,
-          isStreaming: false,
+          messages: settleTools(t.messages),
+          isStreaming: true,
           queue: rest,
         }));
         onAgentTurnComplete();
@@ -1318,6 +1343,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       } else {
         updateThread(sessionId, (t) => ({
           ...t,
+          messages: settleTools(t.messages),
           isStreaming: false,
           hasUnreadDone: activeSessionIdRef.current !== sessionId,
         }));
@@ -2036,6 +2062,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }}
             />
           ))}
+          {isStreaming &&
+            !messages.some(
+              (m) => m.id === activeAssistantBySessionRef.current[currentSessionId]
+            ) && (
+            <div className="chat-msg assistant">
+              <div className="chat-bubble assistant">
+                <div className="streaming-indicator">
+                  <LogoLoading size={16} />
+                  <span>Đang xử lý...</span>
+                </div>
+              </div>
+            </div>
+          )}
           <div ref={messagesEndRef} />
         </div>
         {showScrollBottom && (

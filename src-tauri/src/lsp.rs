@@ -376,7 +376,7 @@ pub async fn lsp_start(
                     "completion": {
                         "completionItem": { "snippetSupport": false }
                     },
-                    "hover": { "contentFormat": ["plaintext", "markdown"] },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
                     "publishDiagnostics": {}
                 }
@@ -533,21 +533,31 @@ pub async fn lsp_hover(
         return Ok(None);
     }
 
+    let extract_hover_item = |item: &Value| -> Option<String> {
+        if let Some(s) = item.as_str() {
+            let t = s.trim();
+            return if t.is_empty() { None } else { Some(t.to_string()) };
+        }
+        let val = item.get("value").and_then(|x| x.as_str())?.trim();
+        if val.is_empty() {
+            return None;
+        }
+        if let Some(lang) = item.get("language").and_then(|x| x.as_str()) {
+            if !val.starts_with("```") {
+                return Some(format!("```{}\n{}\n```", lang.trim(), val));
+            }
+        }
+        Some(val.to_string())
+    };
+
     let contents = &res["contents"];
-    let text = if let Some(s) = contents.as_str() {
-        s.to_string()
-    } else if let Some(v) = contents.get("value").and_then(|x| x.as_str()) {
-        v.to_string()
-    } else if let Some(arr) = contents.as_array() {
+    let text = if let Some(arr) = contents.as_array() {
         arr.iter()
-            .filter_map(|item| {
-                item.as_str()
-                    .or_else(|| item.get("value").and_then(|x| x.as_str()))
-            })
+            .filter_map(&extract_hover_item)
             .collect::<Vec<_>>()
-            .join("\n\n")
+            .join("\n\n---\n\n")
     } else {
-        String::new()
+        extract_hover_item(contents).unwrap_or_default()
     };
 
     let trimmed = text.trim().to_string();
