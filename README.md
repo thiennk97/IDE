@@ -27,3 +27,4 @@ npm run tauri:build
 - `Cmd+B`: Toggle left sidebar (Files / Search / Git)
 - `Cmd+L`: Toggle right Antigravity Agent sidebar
 # IDE
+# IDE
