@@ -2618,8 +2618,11 @@ export default function App() {
       <SettingsModal
         open={settingsModalOpen}
         settings={ideSettings}
+        workspaceDir={workspaceDir}
         onChange={handleIdeSettingsChange}
         onReset={handleResetSettings}
+        onRestartAgent={() => setAcpReconnectSeq((n) => n + 1)}
+        onNotify={showToast}
         onClose={() => setSettingsModalOpen(false)}
       />
 

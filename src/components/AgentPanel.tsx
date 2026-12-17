@@ -214,15 +214,79 @@ interface ChatMessageRowProps {
 const LogoLoading: React.FC<{ size?: number; className?: string }> = ({
   size = 14,
   className = "",
-}) => (
-  <img
-    src="/mb-logo-app.png"
-    alt=""
-    aria-hidden="true"
-    className={`mb-logo-loading ${className}`.trim()}
-    style={{ width: size, height: size }}
-  />
-);
+}) => {
+  const ringSize = size + 4;
+  return (
+    <span
+      className={`mb-loader ${className}`.trim()}
+      style={{ width: ringSize, height: ringSize }}
+      aria-hidden="true"
+    >
+      <span className="mb-loader-ring" />
+      <img
+        src="/mb-logo-app.png"
+        alt=""
+        className="mb-loader-img"
+        style={{ width: size, height: size }}
+      />
+    </span>
+  );
+};
+
+function formatElapsedSec(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+const StreamingActivityBar: React.FC<{
+  tools?: ToolCallItem[];
+  hasText?: boolean;
+  hasThoughts?: boolean;
+  persistent?: boolean;
+}> = ({ tools, hasText = false, hasThoughts = false, persistent = false }) => {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    const start = Date.now();
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const activeTools = (tools || []).filter(
+    (t) => t.status !== "completed" && t.status !== "failed"
+  );
+
+  let statusLabel = "Đang suy nghĩ...";
+  if (activeTools.length === 1) {
+    statusLabel = `Đang chạy: ${activeTools[0].title}`;
+  } else if (activeTools.length > 1) {
+    statusLabel = `Đang chạy ${activeTools.length} tiến trình · ${activeTools[activeTools.length - 1].title}`;
+  } else if (hasText) {
+    statusLabel = "Đang viết phản hồi...";
+  } else if (hasThoughts) {
+    statusLabel = "Đang phân tích & suy luận...";
+  }
+
+  return (
+    <div className={`streaming-indicator ${persistent ? "persistent" : "initial"}`}>
+      <LogoLoading size={15} />
+      <span className="streaming-shimmer-text" title={statusLabel}>
+        {statusLabel}
+      </span>
+      <span className="streaming-wave" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+      </span>
+      <span className="streaming-elapsed">{formatElapsedSec(elapsedSec)}</span>
+    </div>
+  );
+};
 
 const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
   ({
@@ -329,16 +393,12 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               />
             )}
             {isCurrentStreamingBubble && (
-              <div className={`streaming-indicator ${msg.text ? "persistent" : ""}`}>
-                <LogoLoading size={16} />
-                <span>
-                  {msg.tools?.some((t) => t.status !== "completed" && t.status !== "failed")
-                    ? "Đang chạy tiến trình..."
-                    : msg.text
-                      ? "Đang xử lý..."
-                      : "Thinking..."}
-                </span>
-              </div>
+              <StreamingActivityBar
+                tools={msg.tools}
+                hasText={Boolean(msg.text)}
+                hasThoughts={Boolean(msg.thoughts)}
+                persistent={Boolean(msg.text)}
+              />
             )}
           </div>
         )}
@@ -2068,10 +2128,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             ) && (
             <div className="chat-msg assistant">
               <div className="chat-bubble assistant">
-                <div className="streaming-indicator">
-                  <LogoLoading size={16} />
-                  <span>Đang xử lý...</span>
-                </div>
+                <StreamingActivityBar />
               </div>
             </div>
           )}

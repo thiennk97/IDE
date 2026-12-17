@@ -508,3 +508,60 @@ export const onTermOutput = (cb: (payload: TermOutputPayload) => void): Promise<
 
 export const onTermExit = (cb: (payload: TermExitPayload) => void): Promise<UnlistenFn> =>
   listen<TermExitPayload>("term-exit", (e) => cb(e.payload));
+
+// Unified MCP & Plugins Management
+export interface McpTargets {
+  antigravity: boolean;
+  claude: boolean;
+  codex: boolean;
+}
+
+export interface UnifiedMcpServer {
+  id: string;
+  transport: "stdio" | "http";
+  command?: string | null;
+  args: string[];
+  env: Record<string, string>;
+  url?: string | null;
+  headers: Record<string, string>;
+  enabled: boolean;
+  targets: McpTargets;
+  description?: string | null;
+}
+
+export interface McpSyncResult {
+  servers: UnifiedMcpServer[];
+  syncedProviders: string[];
+  warnings: string[];
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  scope: "global" | "workspace";
+  path: string;
+  enabled: boolean;
+  hasMcp: boolean;
+  hasHooks: boolean;
+  hasRules: boolean;
+  skillsCount: number;
+}
+
+export const mcpListServers = () => invoke<UnifiedMcpServer[]>("mcp_list_servers");
+
+export const mcpSaveAndSync = (servers: UnifiedMcpServer[]) =>
+  invoke<McpSyncResult>("mcp_save_and_sync", { servers });
+
+export const pluginsList = (workspaceDir?: string) =>
+  invoke<PluginInfo[]>("plugins_list", { workspaceDir: workspaceDir || null });
+
+export const pluginSetEnabled = (pluginId: string, enabled: boolean, workspaceDir?: string) =>
+  invoke<PluginInfo[]>("plugin_set_enabled", {
+    pluginId,
+    enabled,
+    workspaceDir: workspaceDir || null,
+  });
+
+export const pluginInstall = (source: string, workspaceDir?: string) =>
+  invoke<string>("plugin_install", { source, workspaceDir: workspaceDir || null });

@@ -1,6 +1,30 @@
-import React from "react";
-import { RotateCcw, Settings, X } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Check,
+  Download,
+  Edit3,
+  Eye,
+  EyeOff,
+  Plug,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Settings,
+  Trash2,
+  X,
+} from "lucide-react";
 import { EDITOR_THEMES, type EditorThemeName } from "../lib/languages";
+import {
+  mcpListServers,
+  mcpSaveAndSync,
+  pluginInstall,
+  pluginSetEnabled,
+  pluginsList,
+  type PluginInfo,
+  type UnifiedMcpServer,
+} from "../lib/tauri";
 
 export interface IdeSettings {
   themeName: EditorThemeName;
@@ -24,186 +48,1210 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   autoApproveAgent: true,
 };
 
+type SettingsTab = "general" | "mcp" | "plugins";
+
+interface McpPreset {
+  key: string;
+  label: string;
+  badge: string;
+  description: string;
+  server: UnifiedMcpServer;
+  envHints?: Record<string, string>;
+}
+
+const MCP_PRESETS: McpPreset[] = [
+  {
+    key: "backlog",
+    label: "Backlog",
+    badge: "Nulab",
+    description: "Quản lý Issue, Wiki, Project trên Nulab Backlog",
+    server: {
+      id: "backlog",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "backlog-mcp-server"],
+      env: {
+        BACKLOG_DOMAIN: "your-space.backlog.com",
+        BACKLOG_API_KEY: "",
+      },
+      url: null,
+      headers: {},
+      enabled: true,
+      targets: { antigravity: true, claude: true, codex: true },
+      description: "Nulab Backlog MCP Server",
+    },
+    envHints: {
+      BACKLOG_DOMAIN: "your-space.backlog.com hoặc your-space.backlog.jp (không có https://)",
+      BACKLOG_API_KEY: "API Key lấy từ Personal Settings > API trên Backlog",
+    },
+  },
+  {
+    key: "gitlab",
+    label: "GitLab",
+    badge: "MR / Issue",
+    description: "Đọc/tạo Merge Request, Issue, Pipeline, Repo GitLab",
+    server: {
+      id: "gitlab",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "@zereight/mcp-gitlab"],
+      env: {
+        GITLAB_PERSONAL_ACCESS_TOKEN: "",
+        GITLAB_API_URL: "https://gitlab.com/api/v4",
+      },
+      url: null,
+      headers: {},
+      enabled: true,
+      targets: { antigravity: true, claude: true, codex: true },
+      description: "GitLab MCP Server (Cloud & Self-hosted)",
+    },
+    envHints: {
+      GITLAB_PERSONAL_ACCESS_TOKEN: "glpat-... (cấp quyền api hoặc read_api)",
+      GITLAB_API_URL: "https://gitlab.com/api/v4 hoặc URL GitLab công ty",
+    },
+  },
+  {
+    key: "context7",
+    label: "Context7",
+    badge: "Docs",
+    description: "Tra cứu tài liệu mới nhất cho mọi thư viện/framework",
+    server: {
+      id: "context7",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "@upstash/context7-mcp"],
+      env: {},
+      url: null,
+      headers: {},
+      enabled: true,
+      targets: { antigravity: true, claude: true, codex: true },
+      description: "Upstash Context7 Live Docs",
+    },
+  },
+  {
+    key: "chrome-devtools",
+    label: "Chrome DevTools",
+    badge: "Browser",
+    description: "Debug DOM, Console, Network & tự động hóa Chrome",
+    server: {
+      id: "chrome-devtools",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "chrome-devtools-mcp@latest"],
+      env: {},
+      url: null,
+      headers: {},
+      enabled: true,
+      targets: { antigravity: true, claude: true, codex: true },
+      description: "Chrome DevTools MCP",
+    },
+  },
+  {
+    key: "playwright",
+    label: "Playwright",
+    badge: "E2E",
+    description: "Điều khiển trình duyệt & test E2E tự động",
+    server: {
+      id: "playwright",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "@playwright/mcp@latest"],
+      env: {},
+      url: null,
+      headers: {},
+      enabled: true,
+      targets: { antigravity: true, claude: true, codex: true },
+      description: "Playwright Browser MCP",
+    },
+  },
+  {
+    key: "github",
+    label: "GitHub",
+    badge: "Repo / PR",
+    description: "Thao tác PR, Issue, Code search trên GitHub",
+    server: {
+      id: "github",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-github"],
+      env: {
+        GITHUB_PERSONAL_ACCESS_TOKEN: "",
+      },
+      url: null,
+      headers: {},
+      enabled: true,
+      targets: { antigravity: true, claude: true, codex: true },
+      description: "GitHub MCP Server",
+    },
+    envHints: {
+      GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_... Personal Access Token",
+    },
+  },
+];
+
+interface KeyValuePair {
+  key: string;
+  value: string;
+}
+
+interface EditorDraft {
+  originalId: string | null;
+  id: string;
+  transport: "stdio" | "http";
+  command: string;
+  argsText: string;
+  url: string;
+  envPairs: KeyValuePair[];
+  headerPairs: KeyValuePair[];
+  enabled: boolean;
+  targets: {
+    antigravity: boolean;
+    claude: boolean;
+    codex: boolean;
+  };
+  description: string;
+  envHints?: Record<string, string>;
+}
+
+function isSecretKey(key: string): boolean {
+  return /token|key|secret|pass|auth/i.test(key);
+}
+
+function draftFromServer(s: UnifiedMcpServer, originalId: string | null, envHints?: Record<string, string>): EditorDraft {
+  return {
+    originalId,
+    id: s.id,
+    transport: s.transport === "http" ? "http" : "stdio",
+    command: s.command || "npx",
+    argsText: (s.args || []).join(" "),
+    url: s.url || "",
+    envPairs: Object.entries(s.env || {}).map(([key, value]) => ({ key, value })),
+    headerPairs: Object.entries(s.headers || {}).map(([key, value]) => ({ key, value })),
+    enabled: s.enabled,
+    targets: { ...s.targets },
+    description: s.description || "",
+    envHints,
+  };
+}
+
+function createBlankDraft(): EditorDraft {
+  return {
+    originalId: null,
+    id: "",
+    transport: "stdio",
+    command: "npx",
+    argsText: "-y ",
+    url: "",
+    envPairs: [],
+    headerPairs: [],
+    enabled: true,
+    targets: { antigravity: true, claude: true, codex: true },
+    description: "",
+  };
+}
+
+function parseArgsString(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 interface SettingsModalProps {
   open: boolean;
   settings: IdeSettings;
+  workspaceDir?: string;
   onChange: (next: IdeSettings) => void;
   onReset: () => void;
+  onRestartAgent?: () => void;
+  onNotify?: (msg: string) => void;
   onClose: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
+  workspaceDir,
   onChange,
   onReset,
+  onRestartAgent,
+  onNotify,
   onClose,
 }) => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+
+  // MCP state
+  const [mcpServers, setMcpServers] = useState<UnifiedMcpServer[]>([]);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpSaving, setMcpSaving] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [mcpBanner, setMcpBanner] = useState<string | null>(null);
+  const [needsRestart, setNeedsRestart] = useState(false);
+  const [draft, setDraft] = useState<EditorDraft | null>(null);
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+
+  // Plugins state
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [pluginsLoading, setPluginsLoading] = useState(false);
+  const [pluginsError, setPluginsError] = useState<string | null>(null);
+  const [installInput, setInstallInput] = useState("");
+  const [installingPlugin, setInstallingPlugin] = useState(false);
+  const [pluginStatusMsg, setPluginStatusMsg] = useState<string | null>(null);
+
+  const loadMcp = useCallback(async () => {
+    setMcpLoading(true);
+    setMcpError(null);
+    try {
+      const list = await mcpListServers();
+      setMcpServers(list);
+    } catch (err) {
+      setMcpError(String(err));
+    } finally {
+      setMcpLoading(false);
+    }
+  }, []);
+
+  const loadPlugins = useCallback(async () => {
+    setPluginsLoading(true);
+    setPluginsError(null);
+    try {
+      const list = await pluginsList(workspaceDir);
+      setPlugins(list);
+    } catch (err) {
+      setPluginsError(String(err));
+    } finally {
+      setPluginsLoading(false);
+    }
+  }, [workspaceDir]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (activeTab === "mcp") {
+      void loadMcp();
+    } else if (activeTab === "plugins") {
+      void loadPlugins();
+    }
+  }, [open, activeTab, loadMcp, loadPlugins]);
+
   if (!open) return null;
 
   const patch = <K extends keyof IdeSettings>(key: K, value: IdeSettings[K]) => {
     onChange({ ...settings, [key]: value });
   };
 
+  const persistServers = async (nextList: UnifiedMcpServer[], label?: string) => {
+    setMcpSaving(true);
+    setMcpError(null);
+    setMcpBanner(null);
+    try {
+      const res = await mcpSaveAndSync(nextList);
+      setMcpServers(res.servers);
+      setNeedsRestart(true);
+      const syncedLabel = res.syncedProviders.join(", ");
+      const msg = label
+        ? `${label} — Đã đồng bộ sang: ${syncedLabel}`
+        : `Đã đồng bộ sang: ${syncedLabel}`;
+      setMcpBanner(
+        res.warnings.length > 0 ? `${msg} (${res.warnings.join("; ")})` : msg
+      );
+      onNotify?.(msg);
+    } catch (err) {
+      setMcpError(String(err));
+    } finally {
+      setMcpSaving(false);
+    }
+  };
+
+  const handleToggleServer = (id: string) => {
+    const next = mcpServers.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s));
+    void persistServers(next, `Cập nhật ${id}`);
+  };
+
+  const handleToggleTarget = (id: string, target: "antigravity" | "claude" | "codex") => {
+    const next = mcpServers.map((s) =>
+      s.id === id ? { ...s, targets: { ...s.targets, [target]: !s.targets[target] } } : s
+    );
+    void persistServers(next, `Cập nhật đồng bộ ${id}`);
+  };
+
+  const handleDeleteServer = (id: string) => {
+    const next = mcpServers.filter((s) => s.id !== id);
+    void persistServers(next, `Đã xóa ${id}`);
+  };
+
+  const handleOpenPreset = (preset: McpPreset) => {
+    const existing = mcpServers.find((s) => s.id === preset.server.id);
+    if (existing) {
+      setDraft(draftFromServer(existing, existing.id, preset.envHints));
+    } else {
+      setDraft(draftFromServer(preset.server, null, preset.envHints));
+    }
+    setRevealedSecrets({});
+  };
+
+  const handleSaveDraft = () => {
+    if (!draft) return;
+    const cleanId = draft.id.trim().replace(/\s+/g, "-");
+    if (!cleanId) {
+      setMcpError("Vui lòng nhập tên định danh (ID) cho MCP server.");
+      return;
+    }
+    if (draft.transport === "stdio" && !draft.command.trim()) {
+      setMcpError("Vui lòng nhập lệnh thực thi (VD: npx, uvx, node).");
+      return;
+    }
+    if (draft.transport === "http" && !draft.url.trim()) {
+      setMcpError("Vui lòng nhập URL của MCP server.");
+      return;
+    }
+
+    const env: Record<string, string> = {};
+    for (const pair of draft.envPairs) {
+      const k = pair.key.trim();
+      if (k) env[k] = pair.value.trim();
+    }
+    const headers: Record<string, string> = {};
+    for (const pair of draft.headerPairs) {
+      const k = pair.key.trim();
+      if (k) headers[k] = pair.value.trim();
+    }
+
+    const nextServer: UnifiedMcpServer = {
+      id: cleanId,
+      transport: draft.transport,
+      command: draft.transport === "stdio" ? draft.command.trim() : null,
+      args: draft.transport === "stdio" ? parseArgsString(draft.argsText) : [],
+      env: draft.transport === "stdio" ? env : {},
+      url: draft.transport === "http" ? draft.url.trim() : null,
+      headers: draft.transport === "http" ? headers : {},
+      enabled: draft.enabled,
+      targets: { ...draft.targets },
+      description: draft.description.trim() || null,
+    };
+
+    const filtered = mcpServers.filter(
+      (s) => s.id !== cleanId && (draft.originalId ? s.id !== draft.originalId : true)
+    );
+    const nextList = [...filtered, nextServer];
+    setDraft(null);
+    void persistServers(nextList, `Đã lưu MCP "${cleanId}"`);
+  };
+
+  const handleTogglePlugin = async (plugin: PluginInfo) => {
+    setPluginsError(null);
+    setPluginStatusMsg(null);
+    try {
+      const updated = await pluginSetEnabled(plugin.id, !plugin.enabled, workspaceDir);
+      setPlugins(updated);
+      setNeedsRestart(true);
+      const label = `${!plugin.enabled ? "Đã bật" : "Đã tắt"} plugin "${plugin.name}"`;
+      setPluginStatusMsg(label);
+      onNotify?.(label);
+    } catch (err) {
+      setPluginsError(String(err));
+    }
+  };
+
+  const handleInstallPlugin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const src = installInput.trim();
+    if (!src) return;
+    setInstallingPlugin(true);
+    setPluginsError(null);
+    setPluginStatusMsg(null);
+    try {
+      const out = await pluginInstall(src, workspaceDir);
+      setInstallInput("");
+      setPluginStatusMsg(out);
+      setNeedsRestart(true);
+      await loadPlugins();
+      onNotify?.(`Đã cài plugin: ${src}`);
+    } catch (err) {
+      setPluginsError(String(err));
+    } finally {
+      setInstallingPlugin(false);
+    }
+  };
+
+  const handleApplyRestart = () => {
+    setNeedsRestart(false);
+    onRestartAgent?.();
+    onNotify?.("Đang khởi động lại Agent để nạp cấu hình MCP/Plugin mới...");
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="settings-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="settings-modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="setup-modal-header">
           <div className="setup-modal-title">
             <Settings size={15} className="accent-icon" />
             <span>Cài đặt MatchBoxIDE</span>
           </div>
           <div className="setup-modal-header-actions">
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={onReset}
-              title="Khôi phục mặc định"
-            >
-              <RotateCcw size={13} />
-            </button>
+            {activeTab === "general" && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onReset}
+                title="Khôi phục mặc định"
+              >
+                <RotateCcw size={13} />
+              </button>
+            )}
             <button type="button" className="icon-btn" onClick={onClose} title="Đóng">
               <X size={14} />
             </button>
           </div>
         </div>
 
+        <div className="settings-tabs-bar">
+          <button
+            type="button"
+            className={`settings-tab-btn ${activeTab === "general" ? "active" : ""}`}
+            onClick={() => setActiveTab("general")}
+          >
+            <Settings size={13} />
+            <span>Chung & Editor</span>
+          </button>
+          <button
+            type="button"
+            className={`settings-tab-btn ${activeTab === "mcp" ? "active" : ""}`}
+            onClick={() => setActiveTab("mcp")}
+          >
+            <Plug size={13} />
+            <span>MCP Servers</span>
+            {mcpServers.length > 0 && (
+              <span className="settings-tab-badge">
+                {mcpServers.filter((s) => s.enabled).length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`settings-tab-btn ${activeTab === "plugins" ? "active" : ""}`}
+            onClick={() => setActiveTab("plugins")}
+          >
+            <Puzzle size={13} />
+            <span>Plugins</span>
+            {plugins.length > 0 && (
+              <span className="settings-tab-badge">
+                {plugins.filter((p) => p.enabled).length}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {needsRestart && onRestartAgent && (
+          <div className="mcp-restart-bar">
+            <span>Đã đồng bộ cấu hình mới. Khởi động lại Agent để áp dụng ngay (không cần build lại app).</span>
+            <button
+              type="button"
+              className="mcp-restart-btn"
+              onClick={handleApplyRestart}
+            >
+              <RefreshCw size={12} />
+              <span>Áp dụng ngay</span>
+            </button>
+          </div>
+        )}
+
         <div className="settings-modal-body">
-          <section className="settings-section">
-            <div className="settings-section-title">Giao diện & Editor</div>
+          {activeTab === "general" && (
+            <>
+              <section className="settings-section">
+                <div className="settings-section-title">Giao diện & Editor</div>
 
-            <div className="settings-row">
-              <div className="settings-info">
-                <div className="settings-label">Giao diện màu (Theme)</div>
-                <div className="settings-desc">Đổi bảng màu toàn bộ IDE và trình soạn code</div>
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">Giao diện màu (Theme)</div>
+                    <div className="settings-desc">Đổi bảng màu toàn bộ IDE và trình soạn code</div>
+                  </div>
+                  <select
+                    className="settings-select"
+                    value={settings.themeName}
+                    onChange={(e) => patch("themeName", e.target.value as EditorThemeName)}
+                  >
+                    {EDITOR_THEMES.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">Cỡ chữ Editor ({settings.editorFontSize}px)</div>
+                    <div className="settings-desc">Kích thước chữ trong khung soạn thảo code</div>
+                  </div>
+                  <input
+                    type="range"
+                    min={10}
+                    max={22}
+                    step={1}
+                    value={settings.editorFontSize}
+                    onChange={(e) => patch("editorFontSize", Number(e.target.value))}
+                    className="settings-range"
+                  />
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">Kích thước Tab (Spaces)</div>
+                    <div className="settings-desc">Số khoảng trắng cho mỗi mức thụt lề</div>
+                  </div>
+                  <div className="settings-segmented">
+                    <button
+                      type="button"
+                      className={settings.tabSize === 2 ? "active" : ""}
+                      onClick={() => patch("tabSize", 2)}
+                    >
+                      2 spaces
+                    </button>
+                    <button
+                      type="button"
+                      className={settings.tabSize === 4 ? "active" : ""}
+                      onClick={() => patch("tabSize", 4)}
+                    >
+                      4 spaces
+                    </button>
+                  </div>
+                </div>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Tự xuống dòng (Word Wrap)</div>
+                    <div className="settings-desc">Tự ngắt dòng dài cho vừa khung editor</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.wordWrap}
+                    onChange={(e) => patch("wordWrap", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Tự động lưu khi chuyển tab / rời editor</div>
+                    <div className="settings-desc">
+                      Tự lưu file chưa lưu để Agent luôn đọc đúng bản mới nhất
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoSaveOnBlur}
+                    onChange={(e) => patch("autoSaveOnBlur", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-title">Khung chat Agent & Terminal</div>
+
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">Cỡ chữ trò chuyện ({settings.chatFontSize}px)</div>
+                    <div className="settings-desc">
+                      Kích thước chữ tin nhắn User, Assistant và Markdown
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={12.5}
+                    max={17.5}
+                    step={0.5}
+                    value={settings.chatFontSize}
+                    onChange={(e) => patch("chatFontSize", Number(e.target.value))}
+                    className="settings-range"
+                  />
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">
+                      Cỡ chữ Terminal ({settings.terminalFontSize}px)
+                    </div>
+                    <div className="settings-desc">Kích thước chữ trong khung Terminal tích hợp</div>
+                  </div>
+                  <input
+                    type="range"
+                    min={11}
+                    max={18}
+                    step={1}
+                    value={settings.terminalFontSize}
+                    onChange={(e) => patch("terminalFontSize", Number(e.target.value))}
+                    className="settings-range"
+                  />
+                </div>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Tự động duyệt quyền Agent (Auto-Approve)</div>
+                    <div className="settings-desc">
+                      Cho phép Agent tự chạy lệnh & sửa file không cần hỏi từng bước
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoApproveAgent}
+                    onChange={(e) => patch("autoApproveAgent", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+              </section>
+            </>
+          )}
+
+          {activeTab === "mcp" && (
+            <div className="mcp-tab-content">
+              <div className="mcp-intro-box">
+                <div>
+                  <div className="mcp-intro-title">Đồng bộ MCP 1 chỗ cho cả 3 Agent</div>
+                  <div className="mcp-intro-desc">
+                    Tự động đồng bộ sang <code>~/.gemini/config/mcp_config.json</code> (Antigravity),{" "}
+                    <code>~/.claude.json</code> (Claude) và <code>~/.codex/config.toml</code> (Codex).
+                  </div>
+                </div>
+                <div className="mcp-intro-actions">
+                  <button
+                    type="button"
+                    className="mcp-btn secondary"
+                    onClick={() => void loadMcp()}
+                    disabled={mcpLoading}
+                    title="Tải lại từ máy"
+                  >
+                    <RefreshCw size={12} className={mcpLoading ? "spin" : ""} />
+                    <span>Tải lại</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mcp-btn primary"
+                    onClick={() => {
+                      setDraft(createBlankDraft());
+                      setRevealedSecrets({});
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>Thêm MCP</span>
+                  </button>
+                </div>
               </div>
-              <select
-                className="settings-select"
-                value={settings.themeName}
-                onChange={(e) => patch("themeName", e.target.value as EditorThemeName)}
-              >
-                {EDITOR_THEMES.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
+
+              <section className="settings-section">
+                <div className="settings-section-title">Mẫu kết nối nhanh (1 click)</div>
+                <div className="mcp-presets-grid">
+                  {MCP_PRESETS.map((preset) => {
+                    const installed = mcpServers.some((s) => s.id === preset.server.id);
+                    return (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        className={`mcp-preset-card ${installed ? "installed" : ""}`}
+                        onClick={() => handleOpenPreset(preset)}
+                        title={preset.description}
+                      >
+                        <div className="mcp-preset-top">
+                          <span className="mcp-preset-name">{preset.label}</span>
+                          <span className="mcp-preset-badge">
+                            {installed ? (
+                              <>
+                                <Check size={10} /> Đã có
+                              </>
+                            ) : (
+                              preset.badge
+                            )}
+                          </span>
+                        </div>
+                        <div className="mcp-preset-desc">{preset.description}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {mcpError && <div className="mcp-alert error">{mcpError}</div>}
+              {mcpBanner && <div className="mcp-alert success">{mcpBanner}</div>}
+
+              {draft && (
+                <div className="mcp-editor-card">
+                  <div className="mcp-editor-header">
+                    <span>
+                      {draft.originalId ? `Chỉnh sửa MCP: ${draft.originalId}` : "Cấu hình MCP Server mới"}
+                    </span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setDraft(null)}
+                      title="Đóng form"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+
+                  <div className="mcp-form-grid">
+                    <label className="mcp-field">
+                      <span>Tên định danh (ID)</span>
+                      <input
+                        type="text"
+                        value={draft.id}
+                        onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                        placeholder="vd: backlog, gitlab, context7"
+                      />
+                    </label>
+                    <label className="mcp-field">
+                      <span>Giao thức (Transport)</span>
+                      <div className="settings-segmented">
+                        <button
+                          type="button"
+                          className={draft.transport === "stdio" ? "active" : ""}
+                          onClick={() => setDraft({ ...draft, transport: "stdio" })}
+                        >
+                          Stdio (Local/npx)
+                        </button>
+                        <button
+                          type="button"
+                          className={draft.transport === "http" ? "active" : ""}
+                          onClick={() => setDraft({ ...draft, transport: "http" })}
+                        >
+                          Streamable HTTP
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+
+                  {draft.transport === "stdio" ? (
+                    <>
+                      <div className="mcp-form-grid">
+                        <label className="mcp-field">
+                          <span>Command</span>
+                          <input
+                            type="text"
+                            value={draft.command}
+                            onChange={(e) => setDraft({ ...draft, command: e.target.value })}
+                            placeholder="npx / uvx / node"
+                          />
+                        </label>
+                        <label className="mcp-field">
+                          <span>Arguments</span>
+                          <input
+                            type="text"
+                            value={draft.argsText}
+                            onChange={(e) => setDraft({ ...draft, argsText: e.target.value })}
+                            placeholder="-y backlog-mcp-server"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="mcp-kv-section">
+                        <div className="mcp-kv-header">
+                          <span>Biến môi trường (ENV — Domain, Token, API Key)</span>
+                          <button
+                            type="button"
+                            className="mcp-link-btn"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                envPairs: [...draft.envPairs, { key: "", value: "" }],
+                              })
+                            }
+                          >
+                            <Plus size={11} /> Thêm biến
+                          </button>
+                        </div>
+                        {draft.envPairs.map((pair, idx) => {
+                          const secret = isSecretKey(pair.key);
+                          const revealKey = `env-${idx}`;
+                          const revealed = !!revealedSecrets[revealKey];
+                          const hint = draft.envHints?.[pair.key];
+                          return (
+                            <div key={idx} className="mcp-kv-row-wrap">
+                              <div className="mcp-kv-row">
+                                <input
+                                  type="text"
+                                  value={pair.key}
+                                  placeholder="KEY (vd: BACKLOG_API_KEY)"
+                                  onChange={(e) => {
+                                    const next = [...draft.envPairs];
+                                    next[idx] = { ...next[idx], key: e.target.value };
+                                    setDraft({ ...draft, envPairs: next });
+                                  }}
+                                />
+                                <div className="mcp-secret-input">
+                                  <input
+                                    type={secret && !revealed ? "password" : "text"}
+                                    value={pair.value}
+                                    placeholder={hint || "Giá trị..."}
+                                    onChange={(e) => {
+                                      const next = [...draft.envPairs];
+                                      next[idx] = { ...next[idx], value: e.target.value };
+                                      setDraft({ ...draft, envPairs: next });
+                                    }}
+                                  />
+                                  {secret && (
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      onClick={() =>
+                                        setRevealedSecrets((prev) => ({
+                                          ...prev,
+                                          [revealKey]: !prev[revealKey],
+                                        }))
+                                      }
+                                      title={revealed ? "Ẩn" : "Hiện"}
+                                    >
+                                      {revealed ? <EyeOff size={12} /> : <Eye size={12} />}
+                                    </button>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  onClick={() =>
+                                    setDraft({
+                                      ...draft,
+                                      envPairs: draft.envPairs.filter((_, i) => i !== idx),
+                                    })
+                                  }
+                                  title="Xóa"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                              {hint && <div className="mcp-kv-hint">{hint}</div>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <label className="mcp-field">
+                        <span>Server URL</span>
+                        <input
+                          type="text"
+                          value={draft.url}
+                          onChange={(e) => setDraft({ ...draft, url: e.target.value })}
+                          placeholder="https://mcp.example.com/mcp"
+                        />
+                      </label>
+                      <div className="mcp-kv-section">
+                        <div className="mcp-kv-header">
+                          <span>HTTP Headers (tùy chọn)</span>
+                          <button
+                            type="button"
+                            className="mcp-link-btn"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                headerPairs: [...draft.headerPairs, { key: "", value: "" }],
+                              })
+                            }
+                          >
+                            <Plus size={11} /> Thêm header
+                          </button>
+                        </div>
+                        {draft.headerPairs.map((pair, idx) => (
+                          <div key={idx} className="mcp-kv-row">
+                            <input
+                              type="text"
+                              value={pair.key}
+                              placeholder="Authorization"
+                              onChange={(e) => {
+                                const next = [...draft.headerPairs];
+                                next[idx] = { ...next[idx], key: e.target.value };
+                                setDraft({ ...draft, headerPairs: next });
+                              }}
+                            />
+                            <input
+                              type={isSecretKey(pair.key) ? "password" : "text"}
+                              value={pair.value}
+                              placeholder="Bearer ..."
+                              onChange={(e) => {
+                                const next = [...draft.headerPairs];
+                                next[idx] = { ...next[idx], value: e.target.value };
+                                setDraft({ ...draft, headerPairs: next });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              onClick={() =>
+                                setDraft({
+                                  ...draft,
+                                  headerPairs: draft.headerPairs.filter((_, i) => i !== idx),
+                                })
+                              }
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+
+                  <div className="mcp-targets-edit">
+                    <span>Đồng bộ tới Agent:</span>
+                    {(["antigravity", "claude", "codex"] as const).map((t) => (
+                      <label key={t} className="mcp-target-check">
+                        <input
+                          type="checkbox"
+                          checked={draft.targets[t]}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              targets: { ...draft.targets, [t]: e.target.checked },
+                            })
+                          }
+                        />
+                        <span>
+                          {t === "antigravity" ? "Antigravity" : t === "claude" ? "Claude" : "Codex"}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+
+                  <div className="mcp-editor-actions">
+                    <button
+                      type="button"
+                      className="mcp-btn secondary"
+                      onClick={() => setDraft(null)}
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="button"
+                      className="mcp-btn primary"
+                      onClick={handleSaveDraft}
+                      disabled={mcpSaving}
+                    >
+                      <Save size={12} />
+                      <span>{mcpSaving ? "Đang đồng bộ..." : "Lưu & Đồng bộ"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <section className="settings-section">
+                <div className="settings-section-title">
+                  Danh sách MCP đã cấu hình ({mcpServers.length})
+                </div>
+
+                {mcpLoading ? (
+                  <div className="mcp-empty">Đang đọc cấu hình MCP trên máy...</div>
+                ) : mcpServers.length === 0 ? (
+                  <div className="mcp-empty">
+                    Chưa có MCP server nào. Chọn nhanh <strong>Backlog</strong>,{" "}
+                    <strong>GitLab</strong> ở trên hoặc bấm <strong>Thêm MCP</strong>.
+                  </div>
+                ) : (
+                  <div className="mcp-server-list">
+                    {mcpServers.map((s) => {
+                      const summary =
+                        s.transport === "http"
+                          ? s.url || ""
+                          : `${s.command || ""} ${(s.args || []).join(" ")}`.trim();
+                      const envKeys = Object.keys(s.env || {});
+                      const missingEnv = envKeys.filter((k) => !(s.env[k] || "").trim());
+                      return (
+                        <div key={s.id} className={`mcp-server-card ${s.enabled ? "" : "disabled"}`}>
+                          <div className="mcp-server-head">
+                            <label className="mcp-server-title-row">
+                              <input
+                                type="checkbox"
+                                checked={s.enabled}
+                                onChange={() => handleToggleServer(s.id)}
+                                className="settings-toggle"
+                                disabled={mcpSaving}
+                              />
+                              <span className="mcp-server-id">{s.id}</span>
+                              <span className="mcp-transport-pill">
+                                {s.transport === "http" ? "HTTP" : "STDIO"}
+                              </span>
+                              {missingEnv.length > 0 && (
+                                <span
+                                  className="mcp-warn-pill"
+                                  title={`Chưa điền: ${missingEnv.join(", ")}`}
+                                >
+                                  Thiếu {missingEnv[0]}
+                                </span>
+                              )}
+                            </label>
+                            <div className="mcp-server-actions">
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                onClick={() => {
+                                  const preset = MCP_PRESETS.find((p) => p.server.id === s.id);
+                                  setDraft(draftFromServer(s, s.id, preset?.envHints));
+                                  setRevealedSecrets({});
+                                }}
+                                title="Chỉnh sửa"
+                              >
+                                <Edit3 size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                onClick={() => handleDeleteServer(s.id)}
+                                title="Xóa"
+                                disabled={mcpSaving}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="mcp-server-cmd" title={summary}>
+                            {summary}
+                          </div>
+
+                          <div className="mcp-server-foot">
+                            <div className="mcp-target-pills">
+                              {(["antigravity", "claude", "codex"] as const).map((t) => (
+                                <button
+                                  key={t}
+                                  type="button"
+                                  className={`mcp-target-pill ${s.targets[t] ? "active" : ""}`}
+                                  onClick={() => handleToggleTarget(s.id, t)}
+                                  disabled={mcpSaving}
+                                  title={`Bật/tắt đồng bộ cho ${t}`}
+                                >
+                                  {t === "antigravity"
+                                    ? "Antigravity"
+                                    : t === "claude"
+                                      ? "Claude"
+                                      : "Codex"}
+                                </button>
+                              ))}
+                            </div>
+                            {envKeys.length > 0 && (
+                              <div className="mcp-env-tags">
+                                {envKeys.map((k) => (
+                                  <span key={k} className="mcp-env-tag">
+                                    {k}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             </div>
+          )}
 
-            <div className="settings-row">
-              <div className="settings-info">
-                <div className="settings-label">Cỡ chữ Editor ({settings.editorFontSize}px)</div>
-                <div className="settings-desc">Kích thước chữ trong khung soạn thảo code</div>
-              </div>
-              <input
-                type="range"
-                min={10}
-                max={22}
-                step={1}
-                value={settings.editorFontSize}
-                onChange={(e) => patch("editorFontSize", Number(e.target.value))}
-                className="settings-range"
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-info">
-                <div className="settings-label">Kích thước Tab (Spaces)</div>
-                <div className="settings-desc">Số khoảng trắng cho mỗi mức thụt lề</div>
-              </div>
-              <div className="settings-segmented">
+          {activeTab === "plugins" && (
+            <div className="mcp-tab-content">
+              <form className="plugin-install-bar" onSubmit={(e) => void handleInstallPlugin(e)}>
+                <input
+                  type="text"
+                  value={installInput}
+                  onChange={(e) => setInstallInput(e.target.value)}
+                  placeholder="Cài plugin qua agy: nhập tên, GitHub URL hoặc đường dẫn local..."
+                  disabled={installingPlugin}
+                />
                 <button
-                  type="button"
-                  className={settings.tabSize === 2 ? "active" : ""}
-                  onClick={() => patch("tabSize", 2)}
+                  type="submit"
+                  className="mcp-btn primary"
+                  disabled={installingPlugin || !installInput.trim()}
                 >
-                  2 spaces
+                  <Download size={12} />
+                  <span>{installingPlugin ? "Đang cài..." : "Cài Plugin"}</span>
                 </button>
                 <button
                   type="button"
-                  className={settings.tabSize === 4 ? "active" : ""}
-                  onClick={() => patch("tabSize", 4)}
+                  className="mcp-btn secondary"
+                  onClick={() => void loadPlugins()}
+                  disabled={pluginsLoading}
+                  title="Quét lại danh sách plugin"
                 >
-                  4 spaces
+                  <RefreshCw size={12} className={pluginsLoading ? "spin" : ""} />
                 </button>
-              </div>
+              </form>
+
+              {pluginsError && <div className="mcp-alert error">{pluginsError}</div>}
+              {pluginStatusMsg && <div className="mcp-alert success">{pluginStatusMsg}</div>}
+
+              <section className="settings-section">
+                <div className="settings-section-title">
+                  Plugins đã cài trên máy & Workspace ({plugins.length})
+                </div>
+
+                {pluginsLoading ? (
+                  <div className="mcp-empty">Đang quét plugins...</div>
+                ) : plugins.length === 0 ? (
+                  <div className="mcp-empty">
+                    Chưa tìm thấy plugin nào trong <code>~/.gemini/config/plugins</code> hoặc{" "}
+                    <code>.agents/plugins</code>.
+                  </div>
+                ) : (
+                  <div className="mcp-server-list">
+                    {plugins.map((p) => (
+                      <div
+                        key={`${p.scope}-${p.id}`}
+                        className={`mcp-server-card ${p.enabled ? "" : "disabled"}`}
+                      >
+                        <div className="mcp-server-head">
+                          <label className="mcp-server-title-row">
+                            <input
+                              type="checkbox"
+                              checked={p.enabled}
+                              onChange={() => void handleTogglePlugin(p)}
+                              className="settings-toggle"
+                            />
+                            <span className="mcp-server-id">{p.name}</span>
+                            <span className="mcp-transport-pill">
+                              {p.scope === "workspace" ? "Workspace" : "Global"}
+                            </span>
+                          </label>
+                          <div className="mcp-env-tags">
+                            {p.hasMcp && <span className="mcp-cap-pill mcp">MCP</span>}
+                            {p.skillsCount > 0 && (
+                              <span className="mcp-cap-pill skill">
+                                {p.skillsCount} skill{p.skillsCount > 1 ? "s" : ""}
+                              </span>
+                            )}
+                            {p.hasHooks && <span className="mcp-cap-pill">Hooks</span>}
+                            {p.hasRules && <span className="mcp-cap-pill">Rules</span>}
+                          </div>
+                        </div>
+                        {p.description && <div className="settings-desc">{p.description}</div>}
+                        <div className="mcp-server-cmd" title={p.path}>
+                          {p.path}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
             </div>
-
-            <label className="settings-row clickable">
-              <div className="settings-info">
-                <div className="settings-label">Tự xuống dòng (Word Wrap)</div>
-                <div className="settings-desc">Tự ngắt dòng dài cho vừa khung editor</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.wordWrap}
-                onChange={(e) => patch("wordWrap", e.target.checked)}
-                className="settings-toggle"
-              />
-            </label>
-
-            <label className="settings-row clickable">
-              <div className="settings-info">
-                <div className="settings-label">Tự động lưu khi chuyển tab / rời editor</div>
-                <div className="settings-desc">Tự lưu file chưa lưu để Agent luôn đọc đúng bản mới nhất</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.autoSaveOnBlur}
-                onChange={(e) => patch("autoSaveOnBlur", e.target.checked)}
-                className="settings-toggle"
-              />
-            </label>
-          </section>
-
-          <section className="settings-section">
-            <div className="settings-section-title">Khung chat Agent & Terminal</div>
-
-            <div className="settings-row">
-              <div className="settings-info">
-                <div className="settings-label">Cỡ chữ trò chuyện ({settings.chatFontSize}px)</div>
-                <div className="settings-desc">Kích thước chữ tin nhắn User, Assistant và Markdown</div>
-              </div>
-              <input
-                type="range"
-                min={12.5}
-                max={17.5}
-                step={0.5}
-                value={settings.chatFontSize}
-                onChange={(e) => patch("chatFontSize", Number(e.target.value))}
-                className="settings-range"
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-info">
-                <div className="settings-label">Cỡ chữ Terminal ({settings.terminalFontSize}px)</div>
-                <div className="settings-desc">Kích thước chữ trong khung Terminal tích hợp</div>
-              </div>
-              <input
-                type="range"
-                min={11}
-                max={18}
-                step={1}
-                value={settings.terminalFontSize}
-                onChange={(e) => patch("terminalFontSize", Number(e.target.value))}
-                className="settings-range"
-              />
-            </div>
-
-            <label className="settings-row clickable">
-              <div className="settings-info">
-                <div className="settings-label">Tự động duyệt quyền Agent (Auto-Approve)</div>
-                <div className="settings-desc">Cho phép Agent tự chạy lệnh & sửa file không cần hỏi từng bước</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.autoApproveAgent}
-                onChange={(e) => patch("autoApproveAgent", e.target.checked)}
-                className="settings-toggle"
-              />
-            </label>
-          </section>
+          )}
         </div>
       </div>
     </div>

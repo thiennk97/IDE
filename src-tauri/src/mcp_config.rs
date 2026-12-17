@@ -1,0 +1,1018 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::Command;
+
+const CODEX_BLOCK_START: &str = "# >>> MatchBoxIDE MCP >>>";
+const CODEX_BLOCK_END: &str = "# <<< MatchBoxIDE MCP <<<";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTargets {
+    pub antigravity: bool,
+    pub claude: bool,
+    pub codex: bool,
+}
+
+impl Default for McpTargets {
+    fn default() -> Self {
+        Self {
+            antigravity: true,
+            claude: true,
+            codex: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedMcpServer {
+    pub id: String,
+    pub transport: String, // "stdio" | "http"
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub targets: McpTargets,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UnifiedStoreFile {
+    #[serde(default)]
+    servers: Vec<UnifiedMcpServer>,
+    #[serde(default)]
+    managed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSyncResult {
+    pub servers: Vec<UnifiedMcpServer>,
+    pub synced_providers: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub scope: String, // "global" | "workspace"
+    pub path: String,
+    pub enabled: bool,
+    pub has_mcp: bool,
+    pub has_hooks: bool,
+    pub has_rules: bool,
+    pub skills_count: usize,
+}
+
+fn home_path() -> PathBuf {
+    PathBuf::from(crate::deps::home_dir())
+}
+
+fn unified_store_path() -> PathBuf {
+    home_path().join(".matchbox-ide").join("mcp_servers.json")
+}
+
+fn antigravity_mcp_path() -> PathBuf {
+    home_path()
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
+}
+
+fn antigravity_config_path() -> PathBuf {
+    home_path()
+        .join(".gemini")
+        .join("config")
+        .join("config.json")
+}
+
+fn antigravity_plugins_dir() -> PathBuf {
+    home_path().join(".gemini").join("config").join("plugins")
+}
+
+fn claude_config_path() -> PathBuf {
+    home_path().join(".claude.json")
+}
+
+fn codex_config_path() -> PathBuf {
+    home_path().join(".codex").join("config.toml")
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Không thể tạo thư mục '{}': {}", parent.display(), e))?;
+    }
+    Ok(())
+}
+
+fn read_json_object(path: &Path) -> Map<String, Value> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Map::new();
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+fn write_json_pretty(path: &Path, val: &Value) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let text = serde_json::to_string_pretty(val)
+        .map_err(|e| format!("Serialize JSON lỗi: {}", e))?;
+    fs::write(path, format!("{}\n", text))
+        .map_err(|e| format!("Không thể ghi '{}': {}", path.display(), e))
+}
+
+fn sanitize_server_id(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn parse_mcp_entry(id: &str, val: &Value, provider: &str) -> Option<UnifiedMcpServer> {
+    let obj = val.as_object()?;
+    let url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let command = obj
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let transport = if url.is_some() && command.is_none() {
+        "http".to_string()
+    } else if obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("streamable-http"))
+        .unwrap_or(false)
+    {
+        "http".to_string()
+    } else if command.is_some() {
+        "stdio".to_string()
+    } else {
+        return None;
+    };
+
+    let args = obj
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut env = BTreeMap::new();
+    if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env_obj {
+            if let Some(s) = v.as_str() {
+                env.insert(k.clone(), s.to_string());
+            } else if !v.is_null() {
+                env.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+
+    let mut headers = BTreeMap::new();
+    if let Some(h_obj) = obj.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in h_obj {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    let targets = McpTargets {
+        antigravity: provider == "antigravity",
+        claude: provider == "claude",
+        codex: provider == "codex",
+    };
+
+    Some(UnifiedMcpServer {
+        id: id.to_string(),
+        transport,
+        command,
+        args,
+        env,
+        url,
+        headers,
+        enabled: true,
+        targets,
+        description: None,
+    })
+}
+
+fn read_mcp_from_json_file(path: &Path, provider: &str) -> Vec<UnifiedMcpServer> {
+    let root = read_json_object(path);
+    let Some(servers_obj) = root.get("mcpServers").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for (id, val) in servers_obj {
+        if let Some(entry) = parse_mcp_entry(id, val, provider) {
+            list.push(entry);
+        }
+    }
+    list
+}
+
+fn unquote_toml_str(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let s = raw.trim();
+    if !(s.starts_with('[') && s.ends_with(']')) {
+        return Vec::new();
+    }
+    let inner = &s[1..s.len() - 1];
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if q == '"' && ch == '\\' {
+                cur.push(ch);
+                escaped = true;
+            } else if ch == q {
+                cur.push(ch);
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            cur.push(ch);
+            in_quote = Some(ch);
+        } else if ch == ',' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(unquote_toml_str(trimmed));
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(unquote_toml_str(trimmed));
+    }
+    out
+}
+
+fn parse_codex_header(line: &str) -> Option<(String, Option<String>)> {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) || trimmed.starts_with("[[") {
+        return None;
+    }
+    let body = trimmed[1..trimmed.len() - 1].trim();
+    let rest = body.strip_prefix("mcp_servers.")?;
+
+    // Handle optional quoted name like "my-server" or "my-server".env
+    let (name, sub) = if let Some(after_open) = rest.strip_prefix('"') {
+        let end_quote = after_open.find('"')?;
+        let name = after_open[..end_quote].to_string();
+        let tail = after_open[end_quote + 1..].trim();
+        let sub = tail
+            .strip_prefix('.')
+            .map(|s| s.trim().trim_matches('"').to_string());
+        (name, sub)
+    } else if let Some((n, s)) = rest.split_once('.') {
+        (n.trim().to_string(), Some(s.trim().trim_matches('"').to_string()))
+    } else {
+        (rest.trim().to_string(), None)
+    };
+
+    if name.is_empty() {
+        None
+    } else {
+        Some((name, sub))
+    }
+}
+
+fn read_mcp_from_codex_toml(path: &Path) -> Vec<UnifiedMcpServer> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut map: BTreeMap<String, UnifiedMcpServer> = BTreeMap::new();
+    let mut current: Option<(String, Option<String>)> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            current = parse_codex_header(trimmed);
+            if let Some((ref id, _)) = current {
+                map.entry(id.clone()).or_insert_with(|| UnifiedMcpServer {
+                    id: id.clone(),
+                    transport: "stdio".to_string(),
+                    command: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    url: None,
+                    headers: BTreeMap::new(),
+                    enabled: true,
+                    targets: McpTargets {
+                        antigravity: false,
+                        claude: false,
+                        codex: true,
+                    },
+                    description: None,
+                });
+            }
+            continue;
+        }
+        let Some((ref id, ref sub)) = current else {
+            continue;
+        };
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().trim_matches('"').trim_matches('\'');
+        let val = v_raw.trim();
+        let Some(entry) = map.get_mut(id) else {
+            continue;
+        };
+
+        match sub.as_deref() {
+            None => match key {
+                "command" => {
+                    let c = unquote_toml_str(val);
+                    if !c.is_empty() {
+                        entry.command = Some(c);
+                        entry.transport = "stdio".to_string();
+                    }
+                }
+                "args" => {
+                    entry.args = parse_toml_string_array(val);
+                }
+                "url" => {
+                    let u = unquote_toml_str(val);
+                    if !u.is_empty() {
+                        entry.url = Some(u);
+                        entry.transport = "http".to_string();
+                    }
+                }
+                _ => {}
+            },
+            Some("env") => {
+                entry.env.insert(key.to_string(), unquote_toml_str(val));
+            }
+            Some("http_headers") | Some("headers") => {
+                entry.headers.insert(key.to_string(), unquote_toml_str(val));
+            }
+            _ => {}
+        }
+    }
+
+    map.into_values()
+        .filter(|s| s.command.is_some() || s.url.is_some())
+        .collect()
+}
+
+fn load_unified_store() -> UnifiedStoreFile {
+    let path = unified_store_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UnifiedStoreFile::default();
+    };
+    serde_json::from_str::<UnifiedStoreFile>(&raw).unwrap_or_default()
+}
+
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        key.to_string()
+    } else {
+        escape_toml_str(key)
+    }
+}
+
+fn server_to_json_value(s: &UnifiedMcpServer, include_type: bool) -> Value {
+    let mut obj = Map::new();
+    if s.transport == "http" {
+        if include_type {
+            obj.insert("type".to_string(), json!("http"));
+        }
+        if let Some(ref url) = s.url {
+            obj.insert("url".to_string(), json!(url));
+        }
+        if !s.headers.is_empty() {
+            let mut h = Map::new();
+            for (k, v) in &s.headers {
+                if !k.trim().is_empty() {
+                    h.insert(k.trim().to_string(), json!(v));
+                }
+            }
+            if !h.is_empty() {
+                obj.insert("headers".to_string(), Value::Object(h));
+            }
+        }
+    } else {
+        if include_type {
+            obj.insert("type".to_string(), json!("stdio"));
+        }
+        if let Some(ref cmd) = s.command {
+            obj.insert("command".to_string(), json!(cmd));
+        }
+        if !s.args.is_empty() {
+            obj.insert("args".to_string(), json!(s.args));
+        }
+        if !s.env.is_empty() {
+            let mut e = Map::new();
+            for (k, v) in &s.env {
+                if !k.trim().is_empty() {
+                    e.insert(k.trim().to_string(), json!(v));
+                }
+            }
+            if !e.is_empty() {
+                obj.insert("env".to_string(), Value::Object(e));
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+fn sync_json_mcp_file(
+    path: &Path,
+    servers: &[UnifiedMcpServer],
+    managed_ids: &HashSet<String>,
+    include_type: bool,
+    predicate: impl Fn(&UnifiedMcpServer) -> bool,
+) -> Result<(), String> {
+    let mut root = read_json_object(path);
+    let mut mcp_map = root
+        .get("mcpServers")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    // Remove previously or currently managed IDs so toggles/deletions propagate cleanly
+    for id in managed_ids {
+        mcp_map.remove(id);
+    }
+    for s in servers {
+        mcp_map.remove(&s.id);
+    }
+
+    // Re-insert enabled servers targeting this provider
+    for s in servers {
+        if s.enabled && predicate(s) {
+            mcp_map.insert(s.id.clone(), server_to_json_value(s, include_type));
+        }
+    }
+
+    root.insert("mcpServers".to_string(), Value::Object(mcp_map));
+    write_json_pretty(path, &Value::Object(root))
+}
+
+fn strip_codex_managed_block(raw: &str) -> String {
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == CODEX_BLOCK_START {
+            inside = true;
+            continue;
+        }
+        if trimmed == CODEX_BLOCK_END {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            out_lines.push(line);
+        }
+    }
+    let mut joined = out_lines.join("\n");
+    while joined.ends_with('\n') {
+        joined.pop();
+    }
+    joined
+}
+
+fn collect_codex_existing_server_ids(raw_without_block: &str) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for line in raw_without_block.lines() {
+        if let Some((id, _)) = parse_codex_header(line) {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+fn sync_codex_toml_file(
+    path: &Path,
+    servers: &[UnifiedMcpServer],
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let base = strip_codex_managed_block(&existing);
+    let external_ids = collect_codex_existing_server_ids(&base);
+
+    let mut block_lines: Vec<String> = Vec::new();
+    for s in servers {
+        if !(s.enabled && s.targets.codex) {
+            continue;
+        }
+        if external_ids.contains(&s.id) {
+            warnings.push(format!(
+                "Codex config.toml đã có sẵn [mcp_servers.{}] ngoài vùng quản lý, bỏ qua để tránh trùng.",
+                s.id
+            ));
+            continue;
+        }
+        let table_key = toml_key(&s.id);
+        block_lines.push(format!("[mcp_servers.{}]", table_key));
+        if s.transport == "http" {
+            if let Some(ref url) = s.url {
+                block_lines.push(format!("url = {}", escape_toml_str(url)));
+            }
+            if !s.headers.is_empty() {
+                block_lines.push(format!("[mcp_servers.{}.http_headers]", table_key));
+                for (k, v) in &s.headers {
+                    if !k.trim().is_empty() {
+                        block_lines.push(format!(
+                            "{} = {}",
+                            toml_key(k.trim()),
+                            escape_toml_str(v)
+                        ));
+                    }
+                }
+            }
+        } else {
+            if let Some(ref cmd) = s.command {
+                block_lines.push(format!("command = {}", escape_toml_str(cmd)));
+            }
+            if !s.args.is_empty() {
+                let args_str = s
+                    .args
+                    .iter()
+                    .map(|a| escape_toml_str(a))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                block_lines.push(format!("args = [{}]", args_str));
+            }
+            if !s.env.is_empty() {
+                block_lines.push(format!("[mcp_servers.{}.env]", table_key));
+                for (k, v) in &s.env {
+                    if !k.trim().is_empty() {
+                        block_lines.push(format!(
+                            "{} = {}",
+                            toml_key(k.trim()),
+                            escape_toml_str(v)
+                        ));
+                    }
+                }
+            }
+        }
+        block_lines.push(String::new());
+    }
+
+    let mut final_content = base;
+    if !block_lines.is_empty() {
+        if !final_content.is_empty() {
+            final_content.push_str("\n\n");
+        }
+        final_content.push_str(CODEX_BLOCK_START);
+        final_content.push('\n');
+        final_content.push_str(block_lines.join("\n").trim_end());
+        final_content.push('\n');
+        final_content.push_str(CODEX_BLOCK_END);
+    }
+    if !final_content.is_empty() {
+        final_content.push('\n');
+    }
+
+    ensure_parent_dir(path)?;
+    fs::write(path, final_content)
+        .map_err(|e| format!("Không thể ghi '{}': {}", path.display(), e))
+}
+
+#[tauri::command]
+pub async fn mcp_list_servers() -> Result<Vec<UnifiedMcpServer>, String> {
+    let store = load_unified_store();
+    let mut by_id: BTreeMap<String, UnifiedMcpServer> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+
+    for s in store.servers {
+        if !by_id.contains_key(&s.id) {
+            order.push(s.id.clone());
+            by_id.insert(s.id.clone(), s);
+        }
+    }
+
+    // Merge servers discovered from native CLI configs that aren't in unified store yet
+    let discovered: Vec<(&str, Vec<UnifiedMcpServer>)> = vec![
+        (
+            "antigravity",
+            read_mcp_from_json_file(&antigravity_mcp_path(), "antigravity"),
+        ),
+        (
+            "claude",
+            read_mcp_from_json_file(&claude_config_path(), "claude"),
+        ),
+        ("codex", read_mcp_from_codex_toml(&codex_config_path())),
+    ];
+
+    for (provider, entries) in discovered {
+        for entry in entries {
+            if let Some(existing) = by_id.get_mut(&entry.id) {
+                // Only auto-check target if it wasn't already explicitly disabled in unified store
+                if !store.managed_ids.contains(&entry.id) {
+                    match provider {
+                        "antigravity" => existing.targets.antigravity = true,
+                        "claude" => existing.targets.claude = true,
+                        "codex" => existing.targets.codex = true,
+                        _ => {}
+                    }
+                }
+            } else {
+                order.push(entry.id.clone());
+                by_id.insert(entry.id.clone(), entry);
+            }
+        }
+    }
+
+    Ok(order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn mcp_save_and_sync(servers: Vec<UnifiedMcpServer>) -> Result<McpSyncResult, String> {
+    let prev_store = load_unified_store();
+    let mut prev_managed: HashSet<String> = prev_store.managed_ids.into_iter().collect();
+
+    let mut cleaned: Vec<UnifiedMcpServer> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for mut s in servers {
+        let id = sanitize_server_id(&s.id);
+        if id.is_empty() || seen_ids.contains(&id) {
+            continue;
+        }
+        seen_ids.insert(id.clone());
+        s.id = id;
+        s.transport = if s.transport.eq_ignore_ascii_case("http") {
+            "http".to_string()
+        } else {
+            "stdio".to_string()
+        };
+        if s.transport == "http" {
+            s.url = s
+                .url
+                .as_deref()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
+            if s.url.is_none() {
+                continue;
+            }
+            s.command = None;
+            s.args.clear();
+        } else {
+            s.command = s
+                .command
+                .as_deref()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            if s.command.is_none() {
+                continue;
+            }
+            s.url = None;
+        }
+        prev_managed.insert(s.id.clone());
+        cleaned.push(s);
+    }
+
+    let next_managed: Vec<String> = cleaned.iter().map(|s| s.id.clone()).collect();
+    let store_payload = UnifiedStoreFile {
+        servers: cleaned.clone(),
+        managed_ids: next_managed,
+    };
+
+    let store_val =
+        serde_json::to_value(&store_payload).map_err(|e| format!("Serialize store lỗi: {}", e))?;
+    write_json_pretty(&unified_store_path(), &store_val)?;
+
+    let mut synced_providers: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Sync Antigravity (~/.gemini/config/mcp_config.json)
+    match sync_json_mcp_file(
+        &antigravity_mcp_path(),
+        &cleaned,
+        &prev_managed,
+        false,
+        |s| s.targets.antigravity,
+    ) {
+        Ok(()) => synced_providers.push("Antigravity".to_string()),
+        Err(e) => warnings.push(format!("Antigravity: {}", e)),
+    }
+
+    // 2. Sync Claude Code (~/.claude.json)
+    match sync_json_mcp_file(
+        &claude_config_path(),
+        &cleaned,
+        &prev_managed,
+        true,
+        |s| s.targets.claude,
+    ) {
+        Ok(()) => synced_providers.push("Claude".to_string()),
+        Err(e) => warnings.push(format!("Claude: {}", e)),
+    }
+
+    // 3. Sync Codex (~/.codex/config.toml)
+    match sync_codex_toml_file(&codex_config_path(), &cleaned, &mut warnings) {
+        Ok(()) => synced_providers.push("Codex".to_string()),
+        Err(e) => warnings.push(format!("Codex: {}", e)),
+    }
+
+    Ok(McpSyncResult {
+        servers: cleaned,
+        synced_providers,
+        warnings,
+    })
+}
+
+fn read_plugin_overrides() -> BTreeMap<String, bool> {
+    let root = read_json_object(&antigravity_config_path());
+    let mut map = BTreeMap::new();
+    if let Some(plugins_obj) = root.get("plugins").and_then(|v| v.as_object()) {
+        for (id, val) in plugins_obj {
+            if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
+                map.insert(id.clone(), en);
+            }
+        }
+    }
+    map
+}
+
+fn scan_plugins_dir(
+    dir: &Path,
+    scope: &str,
+    overrides: &BTreeMap<String, bool>,
+    out: &mut Vec<PluginInfo>,
+    seen: &mut HashSet<String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    for pdir in dirs {
+        let Some(folder_name) = pdir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let id = folder_name.to_string();
+        let dedupe_key = format!("{}::{}", scope, id);
+        if seen.contains(&dedupe_key) {
+            continue;
+        }
+
+        // Support native plugin.json, .antigravity-plugin/plugin.json, .gemini-plugin/plugin.json, or gemini-extension.json
+        let manifest_candidates = [
+            pdir.join("plugin.json"),
+            pdir.join(".antigravity-plugin").join("plugin.json"),
+            pdir.join(".gemini-plugin").join("plugin.json"),
+            pdir.join(".claude-plugin").join("plugin.json"),
+            pdir.join("gemini-extension.json"),
+        ];
+        let manifest_path = manifest_candidates.iter().find(|p| p.is_file());
+        let manifest_obj = manifest_path
+            .map(|p| read_json_object(p))
+            .unwrap_or_default();
+
+        let has_mcp = pdir.join("mcp_config.json").is_file()
+            || manifest_obj.get("mcpServers").is_some();
+        let has_hooks = pdir.join("hooks.json").is_file()
+            || pdir.join("hooks").join("hooks.json").is_file();
+        let has_rules = pdir.join("rules").is_dir();
+        let skills_count = fs::read_dir(pdir.join("skills"))
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().join("SKILL.md").is_file())
+                    .count()
+            })
+            .unwrap_or(0);
+
+        if manifest_path.is_none() && !has_mcp && !has_hooks && !has_rules && skills_count == 0 {
+            continue;
+        }
+
+        let name = manifest_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.clone());
+        let description = manifest_obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let manifest_disabled = manifest_obj
+            .get("disabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let enabled = overrides.get(&id).copied().unwrap_or(!manifest_disabled);
+
+        seen.insert(dedupe_key);
+        out.push(PluginInfo {
+            id,
+            name,
+            description,
+            scope: scope.to_string(),
+            path: pdir.to_string_lossy().to_string(),
+            enabled,
+            has_mcp,
+            has_hooks,
+            has_rules,
+            skills_count,
+        });
+    }
+}
+
+fn collect_plugins(workspace_dir: Option<&str>) -> Vec<PluginInfo> {
+    let overrides = read_plugin_overrides();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(ws) = workspace_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_path = Path::new(ws);
+        for rel in [".agents/plugins", ".agent/plugins"] {
+            scan_plugins_dir(&ws_path.join(rel), "workspace", &overrides, &mut out, &mut seen);
+        }
+    }
+
+    scan_plugins_dir(
+        &antigravity_plugins_dir(),
+        "global",
+        &overrides,
+        &mut out,
+        &mut seen,
+    );
+
+    out
+}
+
+#[tauri::command]
+pub async fn plugins_list(workspace_dir: Option<String>) -> Result<Vec<PluginInfo>, String> {
+    Ok(collect_plugins(workspace_dir.as_deref()))
+}
+
+#[tauri::command]
+pub async fn plugin_set_enabled(
+    plugin_id: String,
+    enabled: bool,
+    workspace_dir: Option<String>,
+) -> Result<Vec<PluginInfo>, String> {
+    let id = plugin_id.trim();
+    if id.is_empty() {
+        return Err("Plugin ID không hợp lệ".to_string());
+    }
+
+    let cfg_path = antigravity_config_path();
+    let mut root = read_json_object(&cfg_path);
+    let mut plugins_map = root
+        .get("plugins")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut entry = plugins_map
+        .get(id)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("enabled".to_string(), Value::Bool(enabled));
+    plugins_map.insert(id.to_string(), Value::Object(entry));
+    root.insert("plugins".to_string(), Value::Object(plugins_map));
+
+    write_json_pretty(&cfg_path, &Value::Object(root))?;
+    Ok(collect_plugins(workspace_dir.as_deref()))
+}
+
+#[tauri::command]
+pub async fn plugin_install(
+    source: String,
+    workspace_dir: Option<String>,
+) -> Result<String, String> {
+    let src = source.trim();
+    if src.is_empty() {
+        return Err("Vui lòng nhập tên, đường dẫn hoặc URL plugin".to_string());
+    }
+    let agy_bin = crate::deps::resolve_agy_bin();
+    let mut cmd = Command::new(&agy_bin);
+    crate::deps::configure_tokio_command(&mut cmd);
+    cmd.arg("plugin").arg("install").arg(src);
+    if let Some(ws) = workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.current_dir(ws);
+    }
+    cmd.env("PATH", crate::deps::build_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Không thể chạy '{} plugin install': {}", agy_bin, e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!("Cài plugin thất bại (exit {:?})", output.status.code())
+        } else {
+            detail
+        });
+    }
+
+    Ok(if !stdout.is_empty() {
+        stdout
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        format!("Đã cài plugin '{}'", src)
+    })
+}
