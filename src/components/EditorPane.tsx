@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { EditorState, RangeSet, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
+import {
+  Compartment,
+  EditorState,
+  RangeSet,
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+} from "@codemirror/state";
 import {
   EditorView,
   GutterMarker,
@@ -114,6 +121,14 @@ const gitGutterExtension = [
   }),
 ];
 
+const themeCompartment = new Compartment();
+const tabSizeCompartment = new Compartment();
+const wordWrapCompartment = new Compartment();
+
+const LARGE_FILE_THRESHOLD = 50 * 1024;
+const LARGE_FILE_DEBOUNCE_MS = 120;
+const IMPLICIT_COMPLETION_DEBOUNCE_MS = 120;
+
 interface EditorPaneProps {
   workspaceDir: string;
   filePath: string;
@@ -170,6 +185,16 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const onNotifyRef = useRef(onNotify);
   const workspaceDirRef = useRef(workspaceDir);
   const lspReadyRef = useRef(lspReady);
+  const themeNameRef = useRef(themeName);
+  const fontSizeRef = useRef(fontSize);
+  const tabSizeRef = useRef(tabSize);
+  const wordWrapRef = useRef(wordWrap);
+  const latestFilePathRef = useRef(filePath);
+  const latestVersionRef = useRef(version);
+  const onChangeForFileRef = useRef<{ filePath: string; fn: (value: string) => void }>({
+    filePath,
+    fn: onChange,
+  });
 
   const [inlineOpen, setInlineOpen] = useState(false);
   const [inlineInput, setInlineInput] = useState("");
@@ -191,6 +216,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onNotifyRef.current = onNotify;
   workspaceDirRef.current = workspaceDir;
   lspReadyRef.current = lspReady;
+  themeNameRef.current = themeName;
+  fontSizeRef.current = fontSize;
+  tabSizeRef.current = tabSize;
+  wordWrapRef.current = wordWrap;
+  latestFilePathRef.current = filePath;
+  latestVersionRef.current = version;
+  if (onChangeForFileRef.current.filePath === filePath) {
+    onChangeForFileRef.current.fn = onChange;
+  }
 
   const getWordRangeAtPos = (view: EditorView, pos: number) => {
     const lineObj = view.state.doc.lineAt(pos);
@@ -213,7 +247,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
   const triggerDefinitionAtPos = async (view: EditorView, pos: number) => {
     const lspLang = detectLspLanguage(filePath);
-    const lineObj = view.state.doc.lineAt(pos);
+    const safePos = Math.max(0, Math.min(pos, view.state.doc.length));
+    const lineObj = view.state.doc.lineAt(safePos);
+    const symbol = extractWordAtPos(view, safePos);
 
     // 1. Try LSP Go to Definition first when server is ready
     if (lspLang && lspReadyRef.current) {
@@ -222,24 +258,27 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           lspLang.serverKey,
           filePath,
           lineObj.number - 1,
-          pos - lineObj.from
+          safePos - lineObj.from
         );
+        if (viewRef.current !== view) return;
         if (loc) {
           onNavigateRef.current(loc.path, loc.line);
           return;
         }
       } catch {
+        if (viewRef.current !== view) return;
         // fallback to ripgrep below
       }
     }
 
     // 2. Instant Sublime-style Ripgrep symbol definition fallback
-    const symbol = extractWordAtPos(view, pos);
+    if (viewRef.current !== view) return;
     const root = workspaceDirRef.current;
     if (!symbol || symbol.length < 2 || !root) return;
 
     try {
       const defs = await findSymbolDefinitions(root, symbol);
+      if (viewRef.current !== view) return;
       const filtered = defs.filter((d) => !(d.path === filePath && d.line === lineObj.number));
       const candidates = filtered.length > 0 ? filtered : defs;
 
@@ -251,6 +290,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         onNotifyRef.current(`No definition found for "${symbol}"`);
       }
     } catch {
+      if (viewRef.current !== view) return;
       onNotifyRef.current(`Definition search failed for "${symbol}"`);
     }
   };
@@ -259,14 +299,48 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const parent = containerRef.current;
     if (!parent) return;
 
+    onChangeForFileRef.current = { filePath, fn: onChangeRef.current };
+
     const lspLang = detectLspLanguage(filePath);
+    let view: EditorView | null = null;
+    let changeTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingChange = false;
+
+    const flushPendingChange = (emitFn?: (value: string) => void): boolean => {
+      if (changeTimer !== null) {
+        clearTimeout(changeTimer);
+        changeTimer = null;
+      }
+      if (pendingChange && view && viewRef.current === view) {
+        pendingChange = false;
+        const fn = emitFn ?? onChangeForFileRef.current.fn;
+        fn(view.state.doc.toString());
+        return true;
+      }
+      return false;
+    };
 
     const lspCompletionSource = async (
       context: CompletionContext
     ): Promise<CompletionResult | null> => {
-      if (!lspLang || !lspReadyRef.current) return null;
+      if (!lspLang || !lspReadyRef.current || context.aborted) return null;
       const word = context.matchBefore(/[\w!?@$:]+/);
       if (!word && !context.explicit) return null;
+
+      if (!context.explicit) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, IMPLICIT_COMPLETION_DEBOUNCE_MS);
+          context.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { onDocChange: true }
+          );
+        });
+        if (context.aborted || !lspReadyRef.current) return null;
+      }
 
       const lineObj = context.state.doc.lineAt(context.pos);
       try {
@@ -276,7 +350,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           lineObj.number - 1,
           context.pos - lineObj.from
         );
-        if (!items.length) return null;
+        if (context.aborted || !items.length) return null;
         return {
           from: word ? word.from : context.pos,
           options: items.map((item) => ({
@@ -292,25 +366,29 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     };
 
     const lspHoverExtension = hoverTooltip(
-      async (view, pos) => {
+      async (hoverView, pos) => {
         if (!lspLang || !lspReadyRef.current) return null;
-        const lineObj = view.state.doc.lineAt(pos);
-        const wordRange = getWordRangeAtPos(view, pos);
+        const safePos = Math.max(0, Math.min(pos, hoverView.state.doc.length));
+        const lineObj = hoverView.state.doc.lineAt(safePos);
+        const wordRange = getWordRangeAtPos(hoverView, safePos);
         try {
           const text = await lspHover(
             lspLang.serverKey,
             filePath,
             lineObj.number - 1,
-            pos - lineObj.from
+            safePos - lineObj.from
           );
-          if (!text) return null;
+          if (viewRef.current !== hoverView || !text) return null;
           const dom = renderLspHoverDom(text, (targetPath, targetLine) => {
             onNavigateRef.current(targetPath, targetLine);
           });
           if (dom.childNodes.length === 0) return null;
+          const docLen = hoverView.state.doc.length;
+          const tooltipPos = Math.min(wordRange.word ? wordRange.from : safePos, docLen);
+          const tooltipEnd = wordRange.word ? Math.min(wordRange.to, docLen) : undefined;
           return {
-            pos: wordRange.word ? wordRange.from : pos,
-            end: wordRange.word ? wordRange.to : undefined,
+            pos: tooltipPos,
+            end: tooltipEnd !== undefined && tooltipEnd >= tooltipPos ? tooltipEnd : undefined,
             above: true,
             create() {
               return { dom };
@@ -324,20 +402,27 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     );
 
     const cmdClickDefHandler = EditorView.domEventHandlers({
-      mousedown(event, view) {
+      mousedown(event, targetView) {
         const modClick = isMac ? event.metaKey : event.ctrlKey;
         if (modClick && event.button === 0) {
-          const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+          const pos = targetView.posAtCoords({ x: event.clientX, y: event.clientY });
           if (pos !== null) {
             event.preventDefault();
-            void triggerDefinitionAtPos(view, pos);
+            void triggerDefinitionAtPos(targetView, pos);
             return true;
           }
         }
         return false;
       },
       blur() {
-        onBlurSaveRef.current();
+        const flushed = flushPendingChange();
+        if (flushed) {
+          setTimeout(() => {
+            if (view && viewRef.current === view) onBlurSaveRef.current();
+          }, 0);
+        } else {
+          onBlurSaveRef.current();
+        }
         return false;
       },
     });
@@ -347,7 +432,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         key: "Mod-s",
         preventDefault: true,
         run: () => {
-          onSaveRef.current();
+          const flushed = flushPendingChange();
+          if (flushed) {
+            setTimeout(() => {
+              if (view && viewRef.current === view) onSaveRef.current();
+            }, 0);
+          } else {
+            onSaveRef.current();
+          }
           return true;
         },
       },
@@ -364,8 +456,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       {
         key: "F12",
         preventDefault: true,
-        run: (view) => {
-          void triggerDefinitionAtPos(view, view.state.selection.main.head);
+        run: (targetView) => {
+          void triggerDefinitionAtPos(targetView, targetView.state.selection.main.head);
           return true;
         },
       },
@@ -382,7 +474,22 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged) {
-        onChangeRef.current(update.state.doc.toString());
+        if (update.state.doc.length > LARGE_FILE_THRESHOLD) {
+          pendingChange = true;
+          if (changeTimer !== null) {
+            clearTimeout(changeTimer);
+          }
+          changeTimer = setTimeout(() => {
+            flushPendingChange();
+          }, LARGE_FILE_DEBOUNCE_MS);
+        } else {
+          if (changeTimer !== null) {
+            clearTimeout(changeTimer);
+            changeTimer = null;
+          }
+          pendingChange = false;
+          onChangeForFileRef.current.fn(update.state.doc.toString());
+        }
       }
       if (update.selectionSet || update.docChanged) {
         const sel = update.state.selection.main;
@@ -404,6 +511,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
     });
 
+    const initialTabSize = tabSizeRef.current;
     const state = EditorState.create({
       doc: content,
       extensions: [
@@ -416,9 +524,11 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         drawSelection(),
         dropCursor(),
         EditorState.allowMultipleSelections.of(true),
-        EditorState.tabSize.of(tabSize),
-        indentUnit.of(" ".repeat(tabSize)),
-        ...(wordWrap ? [EditorView.lineWrapping] : []),
+        tabSizeCompartment.of([
+          EditorState.tabSize.of(initialTabSize),
+          indentUnit.of(" ".repeat(initialTabSize)),
+        ]),
+        wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
@@ -427,7 +537,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         highlightActiveLine(),
         highlightSelectionMatches(),
         createIndentGuidesExtension(filePath),
-        ...getSublimeThemeExtensions(themeName, fontSize),
+        themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
         ...detectLanguageExtension(filePath),
         autocompletion({
           override: lspLang ? [lspCompletionSource] : undefined,
@@ -447,7 +557,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       ],
     });
 
-    const view = new EditorView({ state, parent });
+    view = new EditorView({ state, parent });
     viewRef.current = view;
 
     const initialInfo: CursorSelectionInfo = {
@@ -461,17 +571,58 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     onCursorChangeRef.current(initialInfo);
 
     return () => {
-      view.destroy();
+      const isExternalReload =
+        latestFilePathRef.current === filePath && latestVersionRef.current !== version;
+      if (isExternalReload) {
+        if (changeTimer !== null) {
+          clearTimeout(changeTimer);
+          changeTimer = null;
+        }
+        pendingChange = false;
+      } else {
+        flushPendingChange(onChangeForFileRef.current.fn);
+      }
+      view?.destroy();
       viewRef.current = null;
     };
-  }, [filePath, version, themeName, fontSize, tabSize, wordWrap]);
+  }, [filePath, version]);
+
+  // Reconfigure theme & font size without recreating EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: themeCompartment.reconfigure(getSublimeThemeExtensions(themeName, fontSize)),
+    });
+  }, [themeName, fontSize]);
+
+  // Reconfigure tab size & indent unit without recreating EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: tabSizeCompartment.reconfigure([
+        EditorState.tabSize.of(tabSize),
+        indentUnit.of(" ".repeat(tabSize)),
+      ]),
+    });
+  }, [tabSize]);
+
+  // Reconfigure word wrap without recreating EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: wordWrapCompartment.reconfigure(wordWrap ? EditorView.lineWrapping : []),
+    });
+  }, [wordWrap]);
 
   // Apply Git gutter hunks
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({ effects: setGitHunksEffect.of(gitHunks) });
-  }, [gitHunks, filePath, version, themeName, fontSize, tabSize, wordWrap]);
+  }, [gitHunks, filePath, version]);
 
   // Apply LSP diagnostics
   useEffect(() => {
@@ -481,12 +632,26 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const mapped: Diagnostic[] = [];
 
     for (const d of diagnostics) {
-      const startLineNo = Math.max(1, Math.min(d.fromLine + 1, doc.lines));
-      const endLineNo = Math.max(startLineNo, Math.min(d.toLine + 1, doc.lines));
+      const rawFromLine = Number.isFinite(d.fromLine) ? Math.floor(d.fromLine) : 0;
+      const rawToLine = Number.isFinite(d.toLine) ? Math.floor(d.toLine) : rawFromLine;
+      const rawFromCol = Number.isFinite(d.fromCol) ? Math.floor(d.fromCol) : 0;
+      const rawToCol = Number.isFinite(d.toCol) ? Math.floor(d.toCol) : rawFromCol;
+
+      const startLineNo = Math.max(1, Math.min(rawFromLine + 1, doc.lines));
+      const endLineNo = Math.max(startLineNo, Math.min(rawToLine + 1, doc.lines));
       const startLine = doc.line(startLineNo);
       const endLine = doc.line(endLineNo);
-      const from = Math.min(startLine.from + d.fromCol, startLine.to);
-      const to = Math.max(from, Math.min(endLine.from + d.toCol, endLine.to));
+
+      const from = Math.max(
+        startLine.from,
+        Math.min(startLine.from + Math.max(0, rawFromCol), startLine.to)
+      );
+      const rawTo = Math.max(
+        endLine.from,
+        Math.min(endLine.from + Math.max(0, rawToCol), endLine.to)
+      );
+      const to = Math.max(from, rawTo);
+
       mapped.push({
         from,
         to: to === from && from < doc.length ? from + 1 : to,
@@ -502,7 +667,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpTarget) return;
-    const clamped = Math.max(1, Math.min(jumpTarget.line, view.state.doc.lines));
+    const rawLine = Number.isFinite(jumpTarget.line) ? Math.floor(jumpTarget.line) : 1;
+    const clamped = Math.max(1, Math.min(rawLine, view.state.doc.lines));
     const lineObj = view.state.doc.line(clamped);
     view.dispatch({
       selection: { anchor: lineObj.from },

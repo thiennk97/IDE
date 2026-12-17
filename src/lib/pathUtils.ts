@@ -70,7 +70,7 @@ export function isSubpathOf(child: string, parent: string): boolean {
   const c = normalizeForCompare(child);
   const p = normalizeForCompare(parent);
   if (!p) return false;
-  if (p === "/") return c.startsWith("/") && c.length > 1;
+  if (p.endsWith("/")) return c.startsWith(p) && c.length > p.length;
   return c.startsWith(`${p}/`);
 }
 

@@ -6,9 +6,12 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
+
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_LSP_MSG_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +58,8 @@ pub struct LspDiagnosticsPayload {
 }
 
 struct LspServerProcess {
+    instance_id: u64,
+    pid: Option<u32>,
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -63,9 +68,33 @@ struct LspServerProcess {
     workspace_dir: String,
 }
 
+impl LspServerProcess {
+    async fn kill_and_reap(&mut self) {
+        {
+            let mut map = self.pending.lock().await;
+            map.clear();
+        }
+        if let Some(pid) = self.pid.take() {
+            crate::deps::kill_pid_async(pid, true).await;
+        }
+        let _ = self.child.kill().await;
+    }
+
+    fn kill_sync(&mut self) {
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.clear();
+        }
+        if let Some(pid) = self.pid.take() {
+            crate::deps::kill_pid(pid, true);
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
 #[derive(Default)]
 pub struct LspState {
-    servers: Mutex<HashMap<String, LspServerProcess>>,
+    servers: Arc<Mutex<HashMap<String, LspServerProcess>>>,
+    next_instance_id: AtomicU64,
 }
 
 fn build_enriched_path() -> String {
@@ -144,6 +173,30 @@ async fn write_lsp_frame(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) -> Res
     Ok(())
 }
 
+struct LspPendingGuard {
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    id: u64,
+    active: bool,
+}
+
+impl Drop for LspPendingGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let id = self.id;
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.remove(&id);
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
+        tokio::spawn(async move {
+            let mut map = pending.lock().await;
+            map.remove(&id);
+        });
+    }
+}
+
 async fn send_lsp_request(
     stdin: &Arc<Mutex<ChildStdin>>,
     pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -156,6 +209,11 @@ async fn send_lsp_request(
         let mut map = pending.lock().await;
         map.insert(id, tx);
     }
+    let mut guard = LspPendingGuard {
+        pending: Arc::clone(pending),
+        id,
+        active: true,
+    };
 
     let req = json!({
         "jsonrpc": "2.0",
@@ -167,13 +225,26 @@ async fn send_lsp_request(
     if let Err(e) = write_lsp_frame(stdin, &req).await {
         let mut map = pending.lock().await;
         map.remove(&id);
+        guard.active = false;
         return Err(e);
     }
 
-    let resp = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
-        .await
-        .map_err(|_| format!("LSP '{}' timed out", method))?
-        .map_err(|_| "LSP server closed".to_string())?;
+    let resp = match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(val)) => {
+            guard.active = false;
+            val
+        }
+        Ok(Err(_)) => {
+            guard.active = false;
+            return Err("LSP server closed".to_string());
+        }
+        Err(_) => {
+            let mut map = pending.lock().await;
+            map.remove(&id);
+            guard.active = false;
+            return Err(format!("LSP '{}' timed out", method));
+        }
+    };
 
     if let Some(err) = resp.get("error") {
         let msg = err
@@ -225,33 +296,41 @@ pub async fn lsp_start(
     workspace_dir: String,
     language: String,
 ) -> Result<LspStatus, String> {
+    let mut old_to_kill: Option<LspServerProcess> = None;
     {
-        let servers = state.servers.lock().await;
-        if let Some(existing) = servers.get(&language) {
-            if existing.workspace_dir == workspace_dir {
+        let mut servers = state.servers.lock().await;
+        if let Some(existing) = servers.get_mut(&language) {
+            let alive = matches!(existing.child.try_wait(), Ok(None));
+            if alive && existing.workspace_dir == workspace_dir {
                 return Ok(LspStatus {
                     language,
                     server_name: existing.server_name.clone(),
                     running: true,
                 });
             }
+            old_to_kill = servers.remove(&language);
         }
     }
 
-    // Stop previous instance for this language if switching workspaces
-    {
-        let mut servers = state.servers.lock().await;
-        if let Some(mut old) = servers.remove(&language) {
-            let _ = old.child.kill().await;
-        }
+    if let Some(mut old) = old_to_kill {
+        old.kill_and_reap().await;
     }
 
-    let (bin, args, server_name) = resolve_server_command(&language, &workspace_dir)?;
+    let lang_for_resolve = language.clone();
+    let ws_for_resolve = workspace_dir.clone();
+    let ((bin, args, server_name), enriched_path) = tokio::task::spawn_blocking(move || {
+        let resolved = resolve_server_command(&lang_for_resolve, &ws_for_resolve)?;
+        let path = build_enriched_path();
+        Ok::<_, String>((resolved, path))
+    })
+    .await
+    .map_err(|e| format!("Failed resolving LSP: {}", e))??;
+
     let mut cmd = Command::new(&bin);
     crate::deps::configure_tokio_command(&mut cmd);
     cmd.args(&args)
         .current_dir(&workspace_dir)
-        .env("PATH", build_enriched_path())
+        .env("PATH", enriched_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -261,32 +340,44 @@ pub async fn lsp_start(
         .spawn()
         .map_err(|e| format!("Failed starting {} ({}): {}", server_name, bin, e))?;
 
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        crate::deps::register_managed_pid(pid);
+    }
+
     let stdin = Arc::new(Mutex::new(
         child.stdin.take().ok_or("Failed to open LSP stdin")?,
     ));
     let stdout = child.stdout.take().ok_or("Failed to open LSP stdout")?;
     let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let instance_id = state.next_instance_id.fetch_add(1, Ordering::SeqCst) + 1;
 
     // Spawn Content-Length framed reader
     let reader_pending = Arc::clone(&pending);
     let reader_stdin = Arc::clone(&stdin);
+    let reader_servers = Arc::clone(&state.servers);
     let reader_app = app.clone();
     let lang_for_task = language.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut header_line = String::new();
+        let mut header_buf = Vec::with_capacity(256);
         loop {
             let mut content_length: usize = 0;
             let mut eof = false;
             loop {
-                header_line.clear();
-                match reader.read_line(&mut header_line).await {
-                    Ok(0) => {
+                match crate::deps::read_bounded_line(
+                    &mut reader,
+                    &mut header_buf,
+                    MAX_LSP_HEADER_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(None) => {
                         eof = true;
                         break;
                     }
-                    Ok(_) => {
+                    Ok(Some(header_line)) => {
                         let trimmed = header_line.trim();
                         if trimmed.is_empty() {
                             break;
@@ -306,6 +397,9 @@ pub async fn lsp_start(
             }
             if content_length == 0 {
                 continue;
+            }
+            if content_length > MAX_LSP_MSG_BYTES {
+                break;
             }
 
             let mut buf = vec![0u8; content_length];
@@ -341,7 +435,7 @@ pub async fn lsp_start(
                     let result = if server_req == "workspace/configuration" {
                         let count = msg["params"]["items"]
                             .as_array()
-                            .map(|a| a.len())
+                            .map(|a| a.len().min(64))
                             .unwrap_or(1);
                         Value::Array(vec![json!({}); count])
                     } else {
@@ -352,16 +446,43 @@ pub async fn lsp_start(
                         "id": req_id,
                         "result": result,
                     });
-                    let _ = write_lsp_frame(&reader_stdin, &resp).await;
+                    // Spawn reply asynchronously so stdout reader never deadlocks waiting on stdin lock
+                    let stdin_reply = Arc::clone(&reader_stdin);
+                    tokio::spawn(async move {
+                        let _ = write_lsp_frame(&stdin_reply, &resp).await;
+                    });
                 }
                 _ => {}
             }
+        }
+        // Fail all pending callers immediately on EOF/crash
+        {
+            let mut map = reader_pending.lock().await;
+            map.clear();
+        }
+        // Remove stale dead entry from LspState if it's still this instance
+        let dead_proc = {
+            let mut servers = reader_servers.lock().await;
+            if servers
+                .get(&lang_for_task)
+                .map(|p| p.instance_id == instance_id)
+                .unwrap_or(false)
+            {
+                servers.remove(&lang_for_task)
+            } else {
+                None
+            }
+        };
+        if let Some(mut proc) = dead_proc {
+            proc.kill_and_reap().await;
+        } else if let Some(pid) = child_pid {
+            crate::deps::unregister_managed_pid(pid);
         }
         let _ = reader_app.emit("lsp-stopped", json!({ "language": lang_for_task }));
     });
 
     let root_uri = path_to_uri(&workspace_dir);
-    let _ = send_lsp_request(
+    let init_res = send_lsp_request(
         &stdin,
         &pending,
         1,
@@ -383,16 +504,32 @@ pub async fn lsp_start(
             }
         }),
     )
-    .await?;
+    .await;
+
+    if let Err(err) = init_res {
+        if let Some(pid) = child_pid {
+            crate::deps::kill_pid_async(pid, true).await;
+        }
+        let _ = child.kill().await;
+        return Err(err);
+    }
 
     let initialized = json!({
         "jsonrpc": "2.0",
         "method": "initialized",
         "params": {}
     });
-    write_lsp_frame(&stdin, &initialized).await?;
+    if let Err(err) = write_lsp_frame(&stdin, &initialized).await {
+        if let Some(pid) = child_pid {
+            crate::deps::kill_pid_async(pid, true).await;
+        }
+        let _ = child.kill().await;
+        return Err(err);
+    }
 
     let proc = LspServerProcess {
+        instance_id,
+        pid: child_pid,
         child,
         stdin,
         pending,
@@ -401,8 +538,13 @@ pub async fn lsp_start(
         workspace_dir,
     };
 
-    let mut servers = state.servers.lock().await;
-    servers.insert(language.clone(), proc);
+    let displaced = {
+        let mut servers = state.servers.lock().await;
+        servers.insert(language.clone(), proc)
+    };
+    if let Some(mut old) = displaced {
+        old.kill_and_reap().await;
+    }
 
     Ok(LspStatus {
         language,
@@ -622,8 +764,8 @@ pub async fn lsp_definition(
         return Ok(None);
     };
 
-    let target_line = range["start"]["line"].as_u64().unwrap_or(0) as usize + 1;
-    let target_col = range["start"]["character"].as_u64().unwrap_or(0) as usize + 1;
+    let target_line = (range["start"]["line"].as_u64().unwrap_or(0) as usize).saturating_add(1);
+    let target_col = (range["start"]["character"].as_u64().unwrap_or(0) as usize).saturating_add(1);
 
     Ok(Some(LspLocation {
         path: uri_to_path(uri),
@@ -718,7 +860,7 @@ impl LspState {
     pub fn kill_all_sync(&self) {
         if let Ok(mut servers) = self.servers.try_lock() {
             for (_, mut proc) in servers.drain() {
-                let _ = proc.child.start_kill();
+                proc.kill_sync();
             }
         }
     }
@@ -726,9 +868,12 @@ impl LspState {
 
 #[tauri::command]
 pub async fn lsp_stop_all(state: State<'_, LspState>) -> Result<(), String> {
-    let mut servers = state.servers.lock().await;
-    for (_, mut proc) in servers.drain() {
-        let _ = proc.child.kill().await;
+    let drained: Vec<LspServerProcess> = {
+        let mut servers = state.servers.lock().await;
+        servers.drain().map(|(_, p)| p).collect()
+    };
+    for mut proc in drained {
+        proc.kill_and_reap().await;
     }
     Ok(())
 }

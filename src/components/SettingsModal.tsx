@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Download,
@@ -189,7 +189,13 @@ const MCP_PRESETS: McpPreset[] = [
   },
 ];
 
+let nextKvPairId = 1;
+function createKvPairId(): string {
+  return `kv-${nextKvPairId++}`;
+}
+
 interface KeyValuePair {
+  id: string;
   key: string;
   value: string;
 }
@@ -225,8 +231,16 @@ function draftFromServer(s: UnifiedMcpServer, originalId: string | null, envHint
     command: s.command || "npx",
     argsText: (s.args || []).join(" "),
     url: s.url || "",
-    envPairs: Object.entries(s.env || {}).map(([key, value]) => ({ key, value })),
-    headerPairs: Object.entries(s.headers || {}).map(([key, value]) => ({ key, value })),
+    envPairs: Object.entries(s.env || {}).map(([key, value]) => ({
+      id: createKvPairId(),
+      key,
+      value,
+    })),
+    headerPairs: Object.entries(s.headers || {}).map(([key, value]) => ({
+      id: createKvPairId(),
+      key,
+      value,
+    })),
     enabled: s.enabled,
     targets: { ...s.targets },
     description: s.description || "",
@@ -317,30 +331,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [installInput, setInstallInput] = useState("");
   const [installingPlugin, setInstallingPlugin] = useState(false);
   const [pluginStatusMsg, setPluginStatusMsg] = useState<string | null>(null);
+  const [togglingPluginIds, setTogglingPluginIds] = useState<Record<string, boolean>>({});
+
+  const mountedRef = useRef(true);
+  const mcpLoadReqIdRef = useRef(0);
+  const pluginsLoadReqIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      mcpLoadReqIdRef.current += 1;
+      pluginsLoadReqIdRef.current += 1;
+    };
+  }, []);
 
   const loadMcp = useCallback(async () => {
+    const reqId = ++mcpLoadReqIdRef.current;
     setMcpLoading(true);
     setMcpError(null);
     try {
       const list = await mcpListServers();
+      if (!mountedRef.current || reqId !== mcpLoadReqIdRef.current) return;
       setMcpServers(list);
     } catch (err) {
+      if (!mountedRef.current || reqId !== mcpLoadReqIdRef.current) return;
       setMcpError(String(err));
     } finally {
-      setMcpLoading(false);
+      if (mountedRef.current && reqId === mcpLoadReqIdRef.current) {
+        setMcpLoading(false);
+      }
     }
   }, []);
 
   const loadPlugins = useCallback(async () => {
+    const reqId = ++pluginsLoadReqIdRef.current;
     setPluginsLoading(true);
     setPluginsError(null);
     try {
       const list = await pluginsList(workspaceDir);
+      if (!mountedRef.current || reqId !== pluginsLoadReqIdRef.current) return;
       setPlugins(list);
     } catch (err) {
+      if (!mountedRef.current || reqId !== pluginsLoadReqIdRef.current) return;
       setPluginsError(String(err));
     } finally {
-      setPluginsLoading(false);
+      if (mountedRef.current && reqId === pluginsLoadReqIdRef.current) {
+        setPluginsLoading(false);
+      }
     }
   }, [workspaceDir]);
 
@@ -351,6 +389,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } else if (activeTab === "plugins") {
       void loadPlugins();
     }
+    return () => {
+      mcpLoadReqIdRef.current += 1;
+      pluginsLoadReqIdRef.current += 1;
+    };
   }, [open, activeTab, loadMcp, loadPlugins]);
 
   if (!open) return null;
@@ -359,12 +401,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onChange({ ...settings, [key]: value });
   };
 
-  const persistServers = async (nextList: UnifiedMcpServer[], label?: string) => {
+  const persistServers = async (nextList: UnifiedMcpServer[], label?: string): Promise<boolean> => {
     setMcpSaving(true);
     setMcpError(null);
     setMcpBanner(null);
     try {
       const res = await mcpSaveAndSync(nextList);
+      if (!mountedRef.current) return true;
       setMcpServers(res.servers);
       setNeedsRestart(true);
       const syncedLabel = res.syncedProviders.join(", ");
@@ -375,10 +418,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         res.warnings.length > 0 ? `${msg} (${res.warnings.join("; ")})` : msg
       );
       onNotify?.(msg);
+      return true;
     } catch (err) {
-      setMcpError(String(err));
+      if (mountedRef.current) {
+        setMcpError(String(err));
+      }
+      return false;
     } finally {
-      setMcpSaving(false);
+      if (mountedRef.current) {
+        setMcpSaving(false);
+      }
     }
   };
 
@@ -409,8 +458,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setRevealedSecrets({});
   };
 
-  const handleSaveDraft = () => {
-    if (!draft) return;
+  const handleSaveDraft = async () => {
+    if (!draft || mcpSaving) return;
     const cleanId = draft.id.trim().replace(/\s+/g, "-");
     if (!cleanId) {
       setMcpError("Vui lòng nhập tên định danh (ID) cho MCP server.");
@@ -453,22 +502,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       (s) => s.id !== cleanId && (draft.originalId ? s.id !== draft.originalId : true)
     );
     const nextList = [...filtered, nextServer];
-    setDraft(null);
-    void persistServers(nextList, `Đã lưu MCP "${cleanId}"`);
+    const ok = await persistServers(nextList, `Đã lưu MCP "${cleanId}"`);
+    if (ok && mountedRef.current) {
+      setDraft(null);
+    }
   };
 
   const handleTogglePlugin = async (plugin: PluginInfo) => {
+    const toggleKey = `${plugin.scope}-${plugin.id}`;
+    if (togglingPluginIds[toggleKey]) return;
+    setTogglingPluginIds((prev) => ({ ...prev, [toggleKey]: true }));
     setPluginsError(null);
     setPluginStatusMsg(null);
     try {
       const updated = await pluginSetEnabled(plugin.id, !plugin.enabled, workspaceDir);
+      if (!mountedRef.current) return;
       setPlugins(updated);
       setNeedsRestart(true);
       const label = `${!plugin.enabled ? "Đã bật" : "Đã tắt"} plugin "${plugin.name}"`;
       setPluginStatusMsg(label);
       onNotify?.(label);
     } catch (err) {
-      setPluginsError(String(err));
+      if (mountedRef.current) {
+        setPluginsError(String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTogglingPluginIds((prev) => {
+          const next = { ...prev };
+          delete next[toggleKey];
+          return next;
+        });
+      }
     }
   };
 
@@ -873,7 +938,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() =>
                               setDraft({
                                 ...draft,
-                                envPairs: [...draft.envPairs, { key: "", value: "" }],
+                                envPairs: [
+                                  ...draft.envPairs,
+                                  { id: createKvPairId(), key: "", value: "" },
+                                ],
                               })
                             }
                           >
@@ -882,11 +950,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         {draft.envPairs.map((pair, idx) => {
                           const secret = isSecretKey(pair.key);
-                          const revealKey = `env-${idx}`;
+                          const revealKey = pair.id;
                           const revealed = !!revealedSecrets[revealKey];
                           const hint = draft.envHints?.[pair.key];
                           return (
-                            <div key={idx} className="mcp-kv-row-wrap">
+                            <div key={pair.id} className="mcp-kv-row-wrap">
                               <div className="mcp-kv-row">
                                 <input
                                   type="text"
@@ -928,12 +996,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <button
                                   type="button"
                                   className="icon-btn"
-                                  onClick={() =>
+                                  onClick={() => {
                                     setDraft({
                                       ...draft,
-                                      envPairs: draft.envPairs.filter((_, i) => i !== idx),
-                                    })
-                                  }
+                                      envPairs: draft.envPairs.filter((p) => p.id !== pair.id),
+                                    });
+                                    setRevealedSecrets((prev) => {
+                                      if (!(pair.id in prev)) return prev;
+                                      const next = { ...prev };
+                                      delete next[pair.id];
+                                      return next;
+                                    });
+                                  }}
                                   title="Xóa"
                                 >
                                   <Trash2 size={12} />
@@ -965,7 +1039,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() =>
                               setDraft({
                                 ...draft,
-                                headerPairs: [...draft.headerPairs, { key: "", value: "" }],
+                                headerPairs: [
+                                  ...draft.headerPairs,
+                                  { id: createKvPairId(), key: "", value: "" },
+                                ],
                               })
                             }
                           >
@@ -973,7 +1050,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </button>
                         </div>
                         {draft.headerPairs.map((pair, idx) => (
-                          <div key={idx} className="mcp-kv-row">
+                          <div key={pair.id} className="mcp-kv-row">
                             <input
                               type="text"
                               value={pair.key}
@@ -1000,7 +1077,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               onClick={() =>
                                 setDraft({
                                   ...draft,
-                                  headerPairs: draft.headerPairs.filter((_, i) => i !== idx),
+                                  headerPairs: draft.headerPairs.filter((p) => p.id !== pair.id),
                                 })
                               }
                             >
@@ -1044,7 +1121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       className="mcp-btn primary"
-                      onClick={handleSaveDraft}
+                      onClick={() => void handleSaveDraft()}
                       disabled={mcpSaving}
                     >
                       <Save size={12} />
@@ -1224,6 +1301,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               checked={p.enabled}
                               onChange={() => void handleTogglePlugin(p)}
                               className="settings-toggle"
+                              disabled={!!togglingPluginIds[`${p.scope}-${p.id}`]}
                             />
                             <span className="mcp-server-id">{p.name}</span>
                             <span className="mcp-transport-pill">

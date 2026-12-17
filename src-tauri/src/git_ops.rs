@@ -1,7 +1,24 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GUTTER_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GUTTER_HUNKS: usize = 10_000;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard(Vec<PathBuf>);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for p in self.0.drain(..) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,143 +74,228 @@ fn run_git(root: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-#[tauri::command]
-pub fn git_changed_files(root: String) -> Result<Vec<GitChangedFile>, String> {
-    let output = new_git_command(&root)
-        .args(["status", "--porcelain=v1", "-uall"])
-        .output()
-        .map_err(|e| format!("git status failed: {}", e))?;
+/// Runs `git` capturing at most `max_bytes` of stdout so huge diffs/blobs cannot OOM RAM.
+/// Returns `(stdout_string, was_truncated, success)`.
+fn run_git_capped_stdout(
+    root: &str,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<(String, bool, bool), String> {
+    let mut child = new_git_command(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to run git: {}", e))?;
 
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let root_path = Path::new(&root);
-    let mut files = Vec::new();
-
-    for line in stdout.lines() {
-        if line.len() < 4 {
-            continue;
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    if let Some(stdout) = child.stdout.take() {
+        let mut limited = stdout.take((max_bytes + 1) as u64);
+        let _ = limited.read_to_end(&mut buf);
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+            truncated = true;
+            let _ = child.kill();
         }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let raw_path = line[3..].trim();
-        let path_part = raw_path
-            .split(" -> ")
-            .last()
-            .unwrap_or(raw_path)
-            .trim_matches('"')
-            .to_string();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for git: {}", e))?;
+    Ok((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+        status.success(),
+    ))
+}
 
-        let untracked = x == '?' && y == '?';
-        let staged = !untracked && x != ' ';
-        let unstaged = !untracked && y != ' ';
-        let abs_path = {
-            #[cfg(windows)]
-            {
-                root_path
-                    .join(path_part.replace('/', "\\"))
-                    .to_string_lossy()
-                    .to_string()
+#[tauri::command]
+pub async fn git_changed_files(root: String) -> Result<Vec<GitChangedFile>, String> {
+    tokio::task::spawn_blocking(move || {
+        let output = new_git_command(&root)
+            .args(["status", "--porcelain=v1", "-uall"])
+            .output()
+            .map_err(|e| format!("git status failed: {}", e))?;
+
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let root_path = Path::new(&root);
+        let mut files = Vec::new();
+
+        for line in stdout.lines() {
+            if line.len() < 4 {
+                continue;
             }
-            #[cfg(not(windows))]
-            {
-                root_path.join(&path_part).to_string_lossy().to_string()
-            }
+            let Some(raw_slice) = line.get(3..) else {
+                continue;
+            };
+            let bytes = line.as_bytes();
+            let x = bytes[0] as char;
+            let y = bytes[1] as char;
+            let raw_path = raw_slice.trim();
+            let path_part = raw_path
+                .split(" -> ")
+                .last()
+                .unwrap_or(raw_path)
+                .trim_matches('"')
+                .to_string();
+
+            let untracked = x == '?' && y == '?';
+            let staged = !untracked && x != ' ';
+            let unstaged = !untracked && y != ' ';
+            let abs_path = {
+                #[cfg(windows)]
+                {
+                    root_path
+                        .join(path_part.replace('/', "\\"))
+                        .to_string_lossy()
+                        .to_string()
+                }
+                #[cfg(not(windows))]
+                {
+                    root_path.join(&path_part).to_string_lossy().to_string()
+                }
+            };
+
+            files.push(GitChangedFile {
+                path: path_part,
+                abs_path,
+                index_status: x.to_string(),
+                worktree_status: y.to_string(),
+                staged,
+                unstaged,
+                untracked,
+            });
+        }
+
+        Ok(files)
+    })
+    .await
+    .map_err(|e| format!("git_changed_files task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_file_diff(
+    root: String,
+    rel_path: String,
+    staged: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = if staged {
+            vec!["diff", "--cached", "--", &rel_path]
+        } else {
+            vec!["diff", "--", &rel_path]
         };
 
-        files.push(GitChangedFile {
-            path: path_part,
-            abs_path,
-            index_status: x.to_string(),
-            worktree_status: y.to_string(),
-            staged,
-            unstaged,
-            untracked,
-        });
-    }
+        let (mut diff, truncated, _ok) = run_git_capped_stdout(&root, &args, MAX_DIFF_BYTES)?;
+        if !diff.trim().is_empty() {
+            if truncated {
+                diff.push_str("\n... [Diff truncated at 2.0 MB for performance] ...\n");
+            }
+            return Ok(diff);
+        }
 
-    Ok(files)
-}
-
-#[tauri::command]
-pub fn git_file_diff(root: String, rel_path: String, staged: bool) -> Result<String, String> {
-    let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--", &rel_path]
-    } else {
-        vec!["diff", "--", &rel_path]
-    };
-
-    let diff = run_git(&root, &args)?;
-    if !diff.trim().is_empty() {
-        return Ok(diff);
-    }
-
-    // Fallback for untracked file: show full file as added lines (capped at 2MB to avoid RAM spikes)
-    if !staged {
-        let abs = Path::new(&root).join(&rel_path);
-        if abs.is_file() {
-            if let Ok(meta) = fs::metadata(&abs) {
-                if meta.len() > 2 * 1024 * 1024 {
-                    return Ok(format!(
-                        "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,1 @@\n+[File too large to preview diff ({:.1} MB)]\n",
-                        rel_path,
-                        meta.len() as f64 / (1024.0 * 1024.0)
-                    ));
+        // Fallback for untracked file: show full file as added lines (capped at 2MB)
+        if !staged {
+            let abs = Path::new(&root).join(&rel_path);
+            if abs.is_file() {
+                if let Ok(meta) = fs::metadata(&abs) {
+                    if meta.len() > MAX_DIFF_BYTES as u64 {
+                        return Ok(format!(
+                            "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,1 @@\n+[File too large to preview diff ({:.1} MB)]\n",
+                            rel_path,
+                            meta.len() as f64 / (1024.0 * 1024.0)
+                        ));
+                    }
+                }
+                if let Ok(file) = fs::File::open(&abs) {
+                    let mut bytes = Vec::new();
+                    let _ = file.take((MAX_DIFF_BYTES + 1) as u64).read_to_end(&mut bytes);
+                    if bytes.len() <= MAX_DIFF_BYTES {
+                        if let Ok(content) = String::from_utf8(bytes) {
+                            let mut out = format!(
+                                "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n",
+                                rel_path,
+                                content.lines().count()
+                            );
+                            for line in content.lines() {
+                                out.push('+');
+                                out.push_str(line);
+                                out.push('\n');
+                            }
+                            return Ok(out);
+                        }
+                    }
                 }
             }
-            if let Ok(content) = fs::read_to_string(&abs) {
-                let mut out = format!("--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n", rel_path, content.lines().count());
-                for line in content.lines() {
-                    out.push('+');
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                return Ok(out);
+        }
+
+        Ok(String::new())
+    })
+    .await
+    .map_err(|e| format!("git_file_diff task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_stage_file(root: String, rel_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || run_git(&root, &["add", "--", &rel_path]).map(|_| ()))
+        .await
+        .map_err(|e| format!("git_stage_file task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_unstage_file(root: String, rel_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        run_git(&root, &["reset", "HEAD", "--", &rel_path]).map(|_| ())
+    })
+    .await
+    .map_err(|e| format!("git_unstage_file task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_stage_all(root: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || run_git(&root, &["add", "-A"]).map(|_| ()))
+        .await
+        .map_err(|e| format!("git_stage_all task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_discard_file(
+    root: String,
+    rel_path: String,
+    untracked: bool,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        if untracked {
+            let abs = Path::new(&root).join(&rel_path);
+            if abs.exists() {
+                fs::remove_file(&abs)
+                    .map_err(|e| format!("Failed removing untracked file: {}", e))?;
             }
+            Ok(())
+        } else {
+            run_git(&root, &["checkout", "--", &rel_path]).map(|_| ())
         }
-    }
-
-    Ok(String::new())
+    })
+    .await
+    .map_err(|e| format!("git_discard_file task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn git_stage_file(root: String, rel_path: String) -> Result<(), String> {
-    run_git(&root, &["add", "--", &rel_path]).map(|_| ())
-}
-
-#[tauri::command]
-pub fn git_unstage_file(root: String, rel_path: String) -> Result<(), String> {
-    run_git(&root, &["reset", "HEAD", "--", &rel_path]).map(|_| ())
-}
-
-#[tauri::command]
-pub fn git_stage_all(root: String) -> Result<(), String> {
-    run_git(&root, &["add", "-A"]).map(|_| ())
-}
-
-#[tauri::command]
-pub fn git_discard_file(root: String, rel_path: String, untracked: bool) -> Result<(), String> {
-    if untracked {
-        let abs = Path::new(&root).join(&rel_path);
-        if abs.exists() {
-            fs::remove_file(&abs).map_err(|e| format!("Failed removing untracked file: {}", e))?;
+pub async fn git_commit(root: String, message: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err("Commit message cannot be empty".to_string());
         }
-        Ok(())
-    } else {
-        run_git(&root, &["checkout", "--", &rel_path]).map(|_| ())
-    }
-}
-
-#[tauri::command]
-pub fn git_commit(root: String, message: String) -> Result<String, String> {
-    let trimmed = message.trim();
-    if trimmed.is_empty() {
-        return Err("Commit message cannot be empty".to_string());
-    }
-    run_git(&root, &["commit", "-m", trimmed])
+        run_git(&root, &["commit", "-m", trimmed])
+    })
+    .await
+    .map_err(|e| format!("git_commit task failed: {}", e))?
 }
 
 fn parse_hunk_range(token: &str) -> (usize, usize) {
@@ -211,6 +313,9 @@ fn parse_hunk_range(token: &str) -> (usize, usize) {
 fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
     let mut hunks = Vec::new();
     for line in stdout.lines() {
+        if hunks.len() >= MAX_GUTTER_HUNKS {
+            break;
+        }
         if !line.starts_with("@@ ") {
             continue;
         }
@@ -227,17 +332,23 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
                 kind: "deleted".to_string(),
             });
         } else if old_count == 0 {
-            for offset in 0..new_count {
+            let cap = new_count.min(MAX_GUTTER_HUNKS.saturating_sub(hunks.len()));
+            for offset in 0..cap {
                 hunks.push(GitLineHunk {
-                    line: new_start + offset,
+                    line: new_start.saturating_add(offset),
                     kind: "added".to_string(),
                 });
             }
         } else {
-            for offset in 0..new_count {
-                let kind = if offset < old_count { "modified" } else { "added" };
+            let cap = new_count.min(MAX_GUTTER_HUNKS.saturating_sub(hunks.len()));
+            for offset in 0..cap {
+                let kind = if offset < old_count {
+                    "modified"
+                } else {
+                    "added"
+                };
                 hunks.push(GitLineHunk {
-                    line: new_start + offset,
+                    line: new_start.saturating_add(offset),
                     kind: kind.to_string(),
                 });
             }
@@ -270,92 +381,97 @@ fn rel_path_for_git(root: &str, abs_path: &str) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn git_file_gutter(
+pub async fn git_file_gutter(
     root: String,
     abs_path: String,
     live_content: Option<String>,
 ) -> Result<Vec<GitLineHunk>, String> {
-    if let Some(live) = live_content {
-        if let Some(rel) = rel_path_for_git(&root, &abs_path) {
-            // Read baseline from git index (or HEAD) so live edits & rollbacks reflect immediately
-            let index_spec = format!(":{}", rel);
-            let head_spec = format!("HEAD:{}", rel);
-            let base_out = new_git_command(&root)
-                .args(["show", &index_spec])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .or_else(|| {
-                    new_git_command(&root)
-                        .args(["show", &head_spec])
-                        .output()
+    tokio::task::spawn_blocking(move || {
+        if let Some(live) = live_content {
+            if live.len() <= MAX_GUTTER_FILE_BYTES {
+                if let Some(rel) = rel_path_for_git(&root, &abs_path) {
+                    // Read baseline from git index (or HEAD) capped to MAX_GUTTER_FILE_BYTES
+                    let index_spec = format!(":{}", rel);
+                    let head_spec = format!("HEAD:{}", rel);
+                    let base_str = run_git_capped_stdout(
+                        &root,
+                        &["show", &index_spec],
+                        MAX_GUTTER_FILE_BYTES,
+                    )
+                    .ok()
+                    .filter(|(_, trunc, ok)| *ok && !*trunc)
+                    .map(|(s, _, _)| s)
+                    .or_else(|| {
+                        run_git_capped_stdout(
+                            &root,
+                            &["show", &head_spec],
+                            MAX_GUTTER_FILE_BYTES,
+                        )
                         .ok()
-                        .filter(|o| o.status.success())
-                });
+                        .filter(|(_, trunc, ok)| *ok && !*trunc)
+                        .map(|(s, _, _)| s)
+                    });
 
-            if let Some(out) = base_out {
-                let base_norm = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-                let live_norm = live.replace("\r\n", "\n");
-                if base_norm == live_norm {
-                    return Ok(Vec::new());
-                }
+                    if let Some(base_raw) = base_str {
+                        let base_norm = base_raw.replace("\r\n", "\n");
+                        let live_norm = live.replace("\r\n", "\n");
+                        if base_norm == live_norm {
+                            return Ok(Vec::new());
+                        }
 
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let pid = std::process::id();
-                let tmp_dir = std::env::temp_dir();
-                let base_tmp = tmp_dir.join(format!("mb-git-base-{}-{}.tmp", pid, stamp));
-                let live_tmp = tmp_dir.join(format!("mb-git-live-{}-{}.tmp", pid, stamp));
+                        let seq = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+                        let pid = std::process::id();
+                        let tmp_dir = std::env::temp_dir();
+                        let base_tmp = tmp_dir.join(format!("mb-git-base-{}-{}.tmp", pid, seq));
+                        let live_tmp = tmp_dir.join(format!("mb-git-live-{}-{}.tmp", pid, seq));
+                        let _guard = TempFileGuard(vec![base_tmp.clone(), live_tmp.clone()]);
 
-                let wrote = fs::write(&base_tmp, base_norm.as_bytes()).is_ok()
-                    && fs::write(&live_tmp, live_norm.as_bytes()).is_ok();
-                if wrote {
-                    let diff_out = new_git_command(&root)
-                        .args([
-                            "diff",
-                            "--no-index",
-                            "-U0",
-                            "--no-color",
-                            "--ignore-cr-at-eol",
-                            "--",
-                            &base_tmp.to_string_lossy(),
-                            &live_tmp.to_string_lossy(),
-                        ])
-                        .output();
-                    let _ = fs::remove_file(&base_tmp);
-                    let _ = fs::remove_file(&live_tmp);
-                    if let Ok(d) = diff_out {
-                        let stdout = String::from_utf8_lossy(&d.stdout);
-                        return Ok(parse_diff_hunks(&stdout));
+                        if fs::write(&base_tmp, base_norm.as_bytes()).is_ok()
+                            && fs::write(&live_tmp, live_norm.as_bytes()).is_ok()
+                        {
+                            if let Ok((stdout, _, _)) = run_git_capped_stdout(
+                                &root,
+                                &[
+                                    "diff",
+                                    "--no-index",
+                                    "-U0",
+                                    "--no-color",
+                                    "--ignore-cr-at-eol",
+                                    "--",
+                                    &base_tmp.to_string_lossy(),
+                                    &live_tmp.to_string_lossy(),
+                                ],
+                                MAX_DIFF_BYTES,
+                            ) {
+                                return Ok(parse_diff_hunks(&stdout));
+                            }
+                        }
                     }
-                } else {
-                    let _ = fs::remove_file(&base_tmp);
-                    let _ = fs::remove_file(&live_tmp);
                 }
             }
         }
-    }
 
-    let output = new_git_command(&root)
-        .args([
-            "diff",
-            "-U0",
-            "--no-color",
-            "--ignore-cr-at-eol",
-            "--",
-            &abs_path,
-        ])
-        .output()
-        .map_err(|e| format!("git diff failed: {}", e))?;
+        let (stdout, _, ok) = run_git_capped_stdout(
+            &root,
+            &[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--ignore-cr-at-eol",
+                "--",
+                &abs_path,
+            ],
+            MAX_DIFF_BYTES,
+        )?;
 
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
+        if !ok {
+            return Ok(Vec::new());
+        }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_diff_hunks(&stdout))
+        Ok(parse_diff_hunks(&stdout))
+    })
+    .await
+    .map_err(|e| format!("git_file_gutter task failed: {}", e))?
 }
 
 fn format_unix_date(ts: i64) -> String {
@@ -378,7 +494,7 @@ fn format_unix_date(ts: i64) -> String {
 }
 
 #[tauri::command]
-pub fn git_line_blame(
+pub async fn git_line_blame(
     root: String,
     abs_path: String,
     line: usize,
@@ -386,54 +502,58 @@ pub fn git_line_blame(
     if line == 0 {
         return Ok(None);
     }
-    let range = format!("{},{}", line, line);
-    let output = new_git_command(&root)
-        .args(["blame", "-L", &range, "--porcelain", "--", &abs_path])
-        .output()
-        .map_err(|e| format!("git blame failed: {}", e))?;
+    tokio::task::spawn_blocking(move || {
+        let range = format!("{},{}", line, line);
+        let output = new_git_command(&root)
+            .args(["blame", "-L", &range, "--porcelain", "--", &abs_path])
+            .output()
+            .map_err(|e| format!("git blame failed: {}", e))?;
 
-    if !output.status.success() {
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines_iter = stdout.lines();
-    let first = match lines_iter.next() {
-        Some(l) => l,
-        None => return Ok(None),
-    };
-    let hash_full = first.split_whitespace().next().unwrap_or("");
-    if hash_full.starts_with("00000000") {
-        return Ok(Some(GitBlameInfo {
-            hash: "uncommitted".to_string(),
-            author: "You".to_string(),
-            date: "Not committed yet".to_string(),
-            summary: String::new(),
-        }));
-    }
-
-    let mut author = String::new();
-    let mut author_time: i64 = 0;
-    let mut summary = String::new();
-
-    for l in lines_iter {
-        if let Some(v) = l.strip_prefix("author ") {
-            author = v.to_string();
-        } else if let Some(v) = l.strip_prefix("author-time ") {
-            author_time = v.parse().unwrap_or(0);
-        } else if let Some(v) = l.strip_prefix("summary ") {
-            summary = v.to_string();
+        if !output.status.success() {
+            return Ok(None);
         }
-    }
 
-    Ok(Some(GitBlameInfo {
-        hash: hash_full.chars().take(7).collect(),
-        author,
-        date: if author_time > 0 {
-            format_unix_date(author_time)
-        } else {
-            String::new()
-        },
-        summary,
-    }))
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines_iter = stdout.lines();
+        let first = match lines_iter.next() {
+            Some(l) => l,
+            None => return Ok(None),
+        };
+        let hash_full = first.split_whitespace().next().unwrap_or("");
+        if hash_full.starts_with("00000000") {
+            return Ok(Some(GitBlameInfo {
+                hash: "uncommitted".to_string(),
+                author: "You".to_string(),
+                date: "Not committed yet".to_string(),
+                summary: String::new(),
+            }));
+        }
+
+        let mut author = String::new();
+        let mut author_time: i64 = 0;
+        let mut summary = String::new();
+
+        for l in lines_iter {
+            if let Some(v) = l.strip_prefix("author ") {
+                author = v.to_string();
+            } else if let Some(v) = l.strip_prefix("author-time ") {
+                author_time = v.parse().unwrap_or(0);
+            } else if let Some(v) = l.strip_prefix("summary ") {
+                summary = v.to_string();
+            }
+        }
+
+        Ok(Some(GitBlameInfo {
+            hash: hash_full.chars().take(7).collect(),
+            author,
+            date: if author_time > 0 {
+                format_unix_date(author_time)
+            } else {
+                String::new()
+            },
+            summary,
+        }))
+    })
+    .await
+    .map_err(|e| format!("git_line_blame task failed: {}", e))?
 }

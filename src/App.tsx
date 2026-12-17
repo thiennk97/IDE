@@ -57,7 +57,6 @@ import {
   onDepsInstallLog,
   onLspDiagnostics,
   pickWorkspaceFolder,
-  readFileImage,
   readFileText,
   renamePath,
   revealInFinder,
@@ -126,8 +125,63 @@ import {
 } from "./components/SettingsModal";
 import { ChatMarkdown } from "./components/ChatMarkdown";
 import { CsvViewer } from "./components/CsvViewer";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
 const IDE_SETTINGS_KEY = "matchbox.ideSettings.v1";
+
+const EMPTY_GIT_MAP: Record<string, GitDecorStatus> = {};
+const EMPTY_DIR_SET = new Set<string>();
+const EMPTY_DIAGNOSTICS: LspDiagnostic[] = [];
+const EMPTY_HUNKS: GitLineHunk[] = [];
+const NOOP_CURSOR = () => {};
+const EMPTY_COMMANDS: PaletteCommand[] = [];
+
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
+
+function inferImageMimeType(path: string, fallbackMime?: string): string {
+  if (fallbackMime && fallbackMime !== "application/octet-stream") return fallbackMime;
+  const ext = path.split(".").pop()?.toLowerCase() || "";
+  switch (ext) {
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "bmp":
+      return "image/bmp";
+    case "ico":
+      return "image/x-icon";
+    case "avif":
+      return "image/avif";
+    case "svg":
+      return "image/svg+xml";
+    case "tif":
+    case "tiff":
+      return "image/tiff";
+    case "heic":
+      return "image/heic";
+    default:
+      return "image/png";
+  }
+}
 
 function isMarkdownPath(p: string): boolean {
   return /\.(md|mdx|markdown)$/i.test(p);
@@ -157,7 +211,6 @@ interface OpenTab {
   version: number;
   docVersion: number;
   isImageTab?: boolean;
-  imageDataUrl?: string;
   imageMimeType?: string;
   imageSizeBytes?: number;
   isMediaTab?: boolean;
@@ -220,7 +273,7 @@ function buildGitDecorations(
 export default function App() {
   const [projects, setProjects] = useState<string[]>(() => {
     try {
-      const raw = localStorage.getItem(PROJECTS_STORAGE_KEY);
+      const raw = safeGetStorage(PROJECTS_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === "string");
@@ -232,18 +285,18 @@ export default function App() {
   });
 
   const [workspaceDir, setWorkspaceDir] = useState<string>(() => {
-    return localStorage.getItem(ACTIVE_PROJECT_KEY) || "";
+    return safeGetStorage(ACTIVE_PROJECT_KEY) || "";
   });
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [themeName, setThemeName] = useState<EditorThemeName>(() => {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    const saved = safeGetStorage(THEME_STORAGE_KEY);
     return isEditorThemeName(saved) ? saved : "mariana";
   });
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
   const [fontSize, setFontSize] = useState<number>(() => {
-    const saved = Number(localStorage.getItem(FONT_SIZE_KEY));
+    const saved = Number(safeGetStorage(FONT_SIZE_KEY));
     return Number.isFinite(saved) && saved >= 10 && saved <= 22 ? saved : 14;
   });
 
@@ -258,13 +311,17 @@ export default function App() {
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
   const [leftWidth, setLeftWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem(LEFT_WIDTH_KEY));
+    const saved = Number(safeGetStorage(LEFT_WIDTH_KEY));
     return Number.isFinite(saved) && saved >= 180 && saved <= 520 ? saved : 275;
   });
   const [rightWidth, setRightWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem(RIGHT_WIDTH_KEY));
+    const saved = Number(safeGetStorage(RIGHT_WIDTH_KEY));
     return Number.isFinite(saved) && saved >= 280 && saved <= 900 ? saved : 430;
   });
+  const leftWidthRef = useRef(leftWidth);
+  leftWidthRef.current = leftWidth;
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
   const [resizingSide, setResizingSide] = useState<"left" | "right" | "terminal" | null>(null);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
@@ -284,7 +341,7 @@ export default function App() {
     autoApproveAgent: boolean;
   }>(() => {
     try {
-      const raw = localStorage.getItem(IDE_SETTINGS_KEY);
+      const raw = safeGetStorage(IDE_SETTINGS_KEY);
       if (raw) {
         const p = JSON.parse(raw);
         return {
@@ -318,11 +375,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    try {
-      localStorage.setItem(IDE_SETTINGS_KEY, JSON.stringify(extraSettings));
-    } catch {
-      // ignore
-    }
+    safeSetStorage(IDE_SETTINGS_KEY, JSON.stringify(extraSettings));
   }, [extraSettings]);
   const [searchFocusSeq, setSearchFocusSeq] = useState(0);
   const [searchPresetWhere, setSearchPresetWhere] = useState<{
@@ -330,6 +383,7 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [treeRefreshSeq, setTreeRefreshSeq] = useState(0);
+  const [filesRefreshSeq, setFilesRefreshSeq] = useState(0);
   const [gitRefreshSeq, setGitRefreshSeq] = useState(0);
 
   // Sidebar Context Menu & File Action Prompt Modal
@@ -373,12 +427,33 @@ export default function App() {
   const [diagnosticsMap, setDiagnosticsMap] = useState<Record<string, LspDiagnostic[]>>({});
   const lspOpenedRef = useRef<Set<string>>(new Set());
   const lspStartingRef = useRef<Set<string>>(new Set());
-  const lspChangeTimerRef = useRef<number | null>(null);
+  const docVersionsRef = useRef<Map<string, number>>(new Map());
+  const lspChangeTimersRef = useRef<Map<string, number>>(new Map());
   const autoSaveRef = useRef<() => void>(() => {});
+
+  // Latest-state refs to prevent stale closures and listener churn
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeTabPathRef = useRef(activeTabPath);
+  activeTabPathRef.current = activeTabPath;
+  const cursorInfoRef = useRef(cursorInfo);
+  cursorInfoRef.current = cursorInfo;
+  const lspServersRef = useRef(lspServers);
+  lspServersRef.current = lspServers;
+  const workspaceDirRef = useRef(workspaceDir);
+  workspaceDirRef.current = workspaceDir;
+  const splitTabPathRef = useRef(splitTabPath);
+  splitTabPathRef.current = splitTabPath;
+  const showingFindResultsRef = useRef(showingFindResults);
+  showingFindResultsRef.current = showingFindResults;
+  const diffViewRef = useRef(diffView);
+  diffViewRef.current = diffView;
+  const extraSettingsRef = useRef(extraSettings);
+  extraSettingsRef.current = extraSettings;
 
   // ACP / Codex / Claude state
   const [agentProvider, setAgentProvider] = useState<AgentProvider>(() => {
-    const saved = localStorage.getItem(AGENT_PROVIDER_KEY);
+    const saved = safeGetStorage(AGENT_PROVIDER_KEY);
     return saved === "codex" || saved === "claude" ? saved : "antigravity";
   });
   const [queuedInlinePrompt, setQueuedInlinePrompt] = useState<{
@@ -413,23 +488,40 @@ export default function App() {
   const navForwardRef = useRef<Array<{ path: string; line: number }>>([]);
   const [toast, setToast] = useState<string | null>(null);
 
+  const toastTimerRef = useRef<number | null>(null);
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToast((curr) => (curr === msg ? null : curr));
     }, 2400);
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      for (const timerId of lspChangeTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      lspChangeTimersRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    safeSetStorage(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
   }, [projects]);
 
   useEffect(() => {
-    localStorage.setItem(ACTIVE_PROJECT_KEY, workspaceDir);
+    safeSetStorage(ACTIVE_PROJECT_KEY, workspaceDir);
   }, [workspaceDir]);
 
   useEffect(() => {
-    localStorage.setItem(THEME_STORAGE_KEY, themeName);
+    safeSetStorage(THEME_STORAGE_KEY, themeName);
   }, [themeName]);
 
   useEffect(() => {
@@ -444,19 +536,15 @@ export default function App() {
   }, [themeMenuOpen]);
 
   useEffect(() => {
-    localStorage.setItem(FONT_SIZE_KEY, String(fontSize));
+    safeSetStorage(FONT_SIZE_KEY, String(fontSize));
   }, [fontSize]);
 
-  useEffect(() => {
-    localStorage.setItem(LEFT_WIDTH_KEY, String(leftWidth));
-  }, [leftWidth]);
+  const quotaReqSeqRef = useRef(0);
+  const lastQuotaFetchAtRef = useRef(0);
 
   useEffect(() => {
-    localStorage.setItem(RIGHT_WIDTH_KEY, String(rightWidth));
-  }, [rightWidth]);
-
-  useEffect(() => {
-    localStorage.setItem(AGENT_PROVIDER_KEY, agentProvider);
+    safeSetStorage(AGENT_PROVIDER_KEY, agentProvider);
+    quotaReqSeqRef.current += 1;
     setAccountQuota(null);
   }, [agentProvider]);
 
@@ -466,9 +554,11 @@ export default function App() {
     const onMouseMove = (e: MouseEvent) => {
       if (resizingSide === "left") {
         const next = Math.max(180, Math.min(520, e.clientX));
+        leftWidthRef.current = next;
         setLeftWidth(next);
       } else if (resizingSide === "right") {
         const next = Math.max(280, Math.min(window.innerWidth - 360, window.innerWidth - e.clientX));
+        rightWidthRef.current = next;
         setRightWidth(next);
       } else if (resizingSide === "terminal") {
         const next = Math.max(
@@ -478,7 +568,14 @@ export default function App() {
         setTerminalHeight(next);
       }
     };
-    const onMouseUp = () => setResizingSide(null);
+    const onMouseUp = () => {
+      if (resizingSide === "left") {
+        safeSetStorage(LEFT_WIDTH_KEY, String(leftWidthRef.current));
+      } else if (resizingSide === "right") {
+        safeSetStorage(RIGHT_WIDTH_KEY, String(rightWidthRef.current));
+      }
+      setResizingSide(null);
+    };
     document.body.style.cursor = resizingSide === "terminal" ? "row-resize" : "col-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMouseMove);
@@ -500,20 +597,37 @@ export default function App() {
     }
   }, [projects, workspaceDir]);
 
-  const refreshWorkspaceMeta = useCallback(async (dir: string) => {
+  const filesReqSeqRef = useRef(0);
+  const refreshWorkspaceFiles = useCallback(async (dir: string) => {
+    const seq = ++filesReqSeqRef.current;
     if (!dir) {
       setWorkspaceFiles([]);
+      return;
+    }
+    try {
+      const files = await listWorkspaceFiles(dir);
+      if (seq !== filesReqSeqRef.current) return;
+      setWorkspaceFiles(files);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWorkspaceFiles(workspaceDir);
+  }, [workspaceDir, filesRefreshSeq, refreshWorkspaceFiles]);
+
+  const gitMetaReqSeqRef = useRef(0);
+  const refreshGitMeta = useCallback(async (dir: string) => {
+    const seq = ++gitMetaReqSeqRef.current;
+    if (!dir) {
       setGitStatus({ branch: "", changedCount: 0 });
       setGitChangedList([]);
       return;
     }
     try {
-      const [files, git, changed] = await Promise.all([
-        listWorkspaceFiles(dir),
-        getGitStatus(dir),
-        gitChangedFiles(dir),
-      ]);
-      setWorkspaceFiles(files);
+      const [git, changed] = await Promise.all([getGitStatus(dir), gitChangedFiles(dir)]);
+      if (seq !== gitMetaReqSeqRef.current) return;
       setGitStatus(git);
       setGitChangedList(changed);
     } catch {
@@ -522,8 +636,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refreshWorkspaceMeta(workspaceDir);
-  }, [workspaceDir, gitRefreshSeq, refreshWorkspaceMeta]);
+    void refreshGitMeta(workspaceDir);
+  }, [workspaceDir, gitRefreshSeq, refreshGitMeta]);
 
   const { fileMap: gitFileMap, dirtyDirs: gitDirtyDirs } = useMemo(
     () => buildGitDecorations(workspaceDir, gitChangedList),
@@ -532,28 +646,77 @@ export default function App() {
 
   // Listen to LSP publishDiagnostics events
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     onLspDiagnostics((payload) => {
+      if (disposed) return;
       setDiagnosticsMap((prev) => ({
         ...prev,
         [payload.path]: payload.diagnostics,
       }));
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
 
+  const prunePaths = useCallback((predicate: (p: string) => boolean) => {
+    setDiagnosticsMap((prev) => {
+      let changed = false;
+      const next: Record<string, LspDiagnostic[]> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (predicate(k)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setPreviewModeByPath((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (predicate(k)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+    for (const p of Array.from(lspOpenedRef.current)) {
+      if (predicate(p)) lspOpenedRef.current.delete(p);
+    }
+    for (const p of Array.from(docVersionsRef.current.keys())) {
+      if (predicate(p)) docVersionsRef.current.delete(p);
+    }
+    for (const [p, timerId] of Array.from(lspChangeTimersRef.current.entries())) {
+      if (predicate(p)) {
+        window.clearTimeout(timerId);
+        lspChangeTimersRef.current.delete(p);
+      }
+    }
+  }, []);
+
   const ensureLspForFile = useCallback(
     async (filePath: string, content: string, docVersion: number) => {
-      if (!workspaceDir) return;
+      const dir = workspaceDirRef.current;
+      if (!dir) return;
       const lspLang = detectLspLanguage(filePath);
       if (!lspLang) return;
 
       const key = lspLang.serverKey;
-      const current = lspServers[key];
+      const current = lspServersRef.current[key];
 
       if (!current && !lspStartingRef.current.has(key)) {
         lspStartingRef.current.add(key);
@@ -562,7 +725,8 @@ export default function App() {
           [key]: { name: key === "ruby" ? "ruby-lsp" : "ts-lsp", status: "starting" },
         }));
         try {
-          const st = await lspStart(workspaceDir, key);
+          const st = await lspStart(dir, key);
+          if (workspaceDirRef.current !== dir) return;
           setLspServers((prev) => ({
             ...prev,
             [key]: { name: st.serverName, status: "ready" },
@@ -572,6 +736,7 @@ export default function App() {
             await lspDidOpen(key, filePath, lspLang.languageId, content, docVersion);
           }
         } catch (err) {
+          if (workspaceDirRef.current !== dir) return;
           setLspServers((prev) => ({
             ...prev,
             [key]: { name: key, status: "error", error: String(err) },
@@ -591,39 +756,47 @@ export default function App() {
         }
       }
     },
-    [workspaceDir, lspServers]
+    []
   );
 
-  const switchActiveProject = useCallback(
-    (dir: string) => {
-      if (dir === workspaceDir) return;
-      void lspStopAll();
-      lspOpenedRef.current.clear();
-      lspStartingRef.current.clear();
-      setLspServers({});
-      setDiagnosticsMap({});
-      setDiffView(null);
-      setWorkspaceDir(dir);
-      setGitRefreshSeq((n) => n + 1);
-    },
-    [workspaceDir]
-  );
+  const switchActiveProject = useCallback((dir: string) => {
+    if (dir === workspaceDirRef.current) return;
+    void lspStopAll().catch(() => {});
+    lspOpenedRef.current.clear();
+    lspStartingRef.current.clear();
+    docVersionsRef.current.clear();
+    for (const timerId of lspChangeTimersRef.current.values()) {
+      window.clearTimeout(timerId);
+    }
+    lspChangeTimersRef.current.clear();
+    setLspServers({});
+    setDiagnosticsMap({});
+    setDiffView(null);
+    setWorkspaceDir(dir);
+    setGitRefreshSeq((n) => n + 1);
+  }, []);
 
-  const addProjectFolder = async () => {
-    const startDir = workspaceDir || (await defaultWorkspaceDir());
-    const picked = await pickWorkspaceFolder(startDir);
-    if (!picked) return;
-    setProjects((prev) => (prev.includes(picked) ? prev : [...prev, picked]));
-    setCollapsedProjects((prev) => ({ ...prev, [picked]: false }));
-    switchActiveProject(picked);
-    setTreeRefreshSeq((n) => n + 1);
-  };
+  const addProjectFolder = useCallback(async () => {
+    try {
+      const startDir = workspaceDirRef.current || (await defaultWorkspaceDir());
+      const picked = await pickWorkspaceFolder(startDir);
+      if (!picked) return;
+      setProjects((prev) => (prev.includes(picked) ? prev : [...prev, picked]));
+      setCollapsedProjects((prev) => ({ ...prev, [picked]: false }));
+      switchActiveProject(picked);
+      setTreeRefreshSeq((n) => n + 1);
+      setFilesRefreshSeq((n) => n + 1);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [switchActiveProject, showToast]);
 
   const removeProjectFolder = (dir: string, e: React.MouseEvent) => {
     e.stopPropagation();
     const nextProjects = projects.filter((p) => p !== dir);
     setProjects(nextProjects);
     setTabs((prev) => prev.filter((t) => !isSubpathOf(t.path, dir)));
+    prunePaths((p) => isSubpathOf(p, dir));
     if (activeTabPath && isSubpathOf(activeTabPath, dir)) {
       setActiveTabPath(null);
     }
@@ -635,16 +808,16 @@ export default function App() {
 
   const openFile = useCallback(
     async (absPath: string, line?: number, ownerProject?: string, forceText = false) => {
-      if (activeTabPath && activeTabPath !== absPath) {
+      if (activeTabPathRef.current && activeTabPathRef.current !== absPath) {
         autoSaveRef.current();
       }
       setDiffView(null);
       setShowingFindResults(false);
-      if (ownerProject && ownerProject !== workspaceDir) {
+      if (ownerProject && ownerProject !== workspaceDirRef.current) {
         switchActiveProject(ownerProject);
       }
 
-      const existing = tabs.find((t) => t.path === absPath);
+      const existing = tabsRef.current.find((t) => t.path === absPath);
       if (existing && !(forceText && (existing.isImageTab || existing.isMediaTab))) {
         setActiveTabPath(absPath);
         if (!existing.isImageTab && !existing.isMediaTab) {
@@ -657,19 +830,18 @@ export default function App() {
       try {
         const name = pathBasename(absPath) || absPath;
         if (!forceText && isImageFilePath(absPath)) {
-          const img = await readFileImage(absPath);
+          const meta = await getFileMeta(absPath);
           const newTab: OpenTab = {
             path: absPath,
             name,
             content: "",
             savedContent: "",
-            mtime: img.mtime,
+            mtime: meta.mtime,
             version: 1,
             docVersion: 1,
             isImageTab: true,
-            imageDataUrl: img.dataUrl,
-            imageMimeType: img.mimeType,
-            imageSizeBytes: img.sizeBytes,
+            imageMimeType: inferImageMimeType(absPath, meta.mimeType),
+            imageSizeBytes: meta.sizeBytes,
           };
           setTabs((prev) => {
             const filtered = prev.filter((t) => t.path !== absPath);
@@ -705,6 +877,7 @@ export default function App() {
         try {
           const res = await readFileText(absPath);
           const normalizedText = res.content.replace(/\r\n/g, "\n");
+          docVersionsRef.current.set(absPath, 1);
           const newTab: OpenTab = {
             path: absPath,
             name,
@@ -720,7 +893,7 @@ export default function App() {
           });
           setActiveTabPath(absPath);
           if (line) setJumpTarget({ line, seq: Date.now() });
-          void ensureLspForFile(absPath, res.content, 1);
+          void ensureLspForFile(absPath, normalizedText, 1);
         } catch (textErr) {
           // Fallback gracefully to MediaViewer for any unknown binary file
           if (!forceText && String(textErr).toLowerCase().includes("binary")) {
@@ -751,33 +924,39 @@ export default function App() {
         showToast(String(err));
       }
     },
-    [tabs, workspaceDir, showToast, ensureLspForFile, switchActiveProject]
+    [showToast, ensureLspForFile, switchActiveProject]
   );
 
   const closeTab = useCallback(
     (path: string, e?: React.MouseEvent) => {
       e?.stopPropagation();
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.path === path);
-        const next = prev.filter((t) => t.path !== path);
-        if (activeTabPath === path) {
-          const fallback = next[Math.max(0, idx - 1)]?.path ?? null;
-          setActiveTabPath(fallback);
-        }
-        return next;
-      });
+      const prev = tabsRef.current;
+      const idx = prev.findIndex((t) => t.path === path);
+      const next = prev.filter((t) => t.path !== path);
+      const fallback =
+        activeTabPathRef.current === path
+          ? next[Math.max(0, idx - 1)]?.path ?? null
+          : undefined;
+      setTabs((curr) => curr.filter((t) => t.path !== path));
+      if (fallback !== undefined) {
+        setActiveTabPath(fallback);
+      }
+      prunePaths((p) => p === path);
     },
-    [activeTabPath]
+    [prunePaths]
   );
 
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
+  const activeIsBinary = !activeTab || !!activeTab.isImageTab || !!activeTab.isMediaTab;
 
   // Refresh Git gutter live (uses owning repo root + live buffer so undoing/rolling back clears markers immediately)
   const activeTabContent =
     activeTab && !activeTab.isImageTab && !activeTab.isMediaTab ? activeTab.content : undefined;
 
+  const gutterReqSeqRef = useRef(0);
   const refreshActiveGutter = useCallback(
     async (liveContent?: string) => {
+      const seq = ++gutterReqSeqRef.current;
       if (!activeTabPath) {
         setGitHunks([]);
         return;
@@ -789,8 +968,10 @@ export default function App() {
       }
       try {
         const hunks = await gitFileGutter(ownerRoot, activeTabPath, liveContent);
+        if (seq !== gutterReqSeqRef.current) return;
         setGitHunks(hunks);
       } catch {
+        if (seq !== gutterReqSeqRef.current) return;
         setGitHunks([]);
       }
     },
@@ -798,29 +979,46 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!activeTabPath) {
+    if (!activeTabPath || activeIsBinary) {
+      gutterReqSeqRef.current += 1;
       setGitHunks([]);
       return;
     }
     const timer = window.setTimeout(() => {
       void refreshActiveGutter(activeTabContent);
     }, 180);
-    return () => window.clearTimeout(timer);
-  }, [refreshActiveGutter, activeTabPath, activeTabContent, gitRefreshSeq]);
+    return () => {
+      gutterReqSeqRef.current += 1;
+      window.clearTimeout(timer);
+    };
+  }, [refreshActiveGutter, activeTabPath, activeIsBinary, activeTabContent, gitRefreshSeq]);
 
   // Debounced Git Blame for current cursor line
   useEffect(() => {
-    if (!workspaceDir || !activeTabPath || !cursorInfo.line) {
+    if (!activeTabPath || activeIsBinary || !cursorInfo.line) {
       setLineBlame(null);
       return;
     }
+    const ownerRoot = projects.find((p) => isSubpathOf(activeTabPath, p)) || workspaceDir;
+    if (!ownerRoot) {
+      setLineBlame(null);
+      return;
+    }
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      gitLineBlame(workspaceDir, activeTabPath, cursorInfo.line)
-        .then(setLineBlame)
-        .catch(() => setLineBlame(null));
+      gitLineBlame(ownerRoot, activeTabPath, cursorInfo.line)
+        .then((info) => {
+          if (!cancelled) setLineBlame(info);
+        })
+        .catch(() => {
+          if (!cancelled) setLineBlame(null);
+        });
     }, 280);
-    return () => window.clearTimeout(timer);
-  }, [workspaceDir, activeTabPath, cursorInfo.line, gitRefreshSeq]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [projects, workspaceDir, activeTabPath, activeIsBinary, cursorInfo.line, gitRefreshSeq]);
 
   const refreshDeps = useCallback(async () => {
     setDepsLoading(true);
@@ -881,17 +1079,20 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     onDepsInstallLog((payload) => {
+      if (disposed) return;
       if (payload.stage === "start") {
         setActiveInstallDepId(payload.id);
       }
       setDepsLogs((prev) => [...prev.slice(-140), `[${payload.id}] ${payload.line}`]);
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
@@ -908,11 +1109,11 @@ export default function App() {
       if (cancelled || list.length === 0) return;
       const missingRequired = list.filter((d) => d.required && !d.installed && d.canAutoInstall);
       const missingAllInstallable = list.filter((d) => !d.installed && d.canAutoInstall);
-      const hasRunFirstAuto = localStorage.getItem(FIRST_RUN_DEPS_AUTO_KEY) === "1";
+      const hasRunFirstAuto = safeGetStorage(FIRST_RUN_DEPS_AUTO_KEY) === "1";
 
       if (missingRequired.length > 0) {
         // Always auto-install missing required tools + any installable optional tools on first run
-        localStorage.setItem(FIRST_RUN_DEPS_AUTO_KEY, "1");
+        safeSetStorage(FIRST_RUN_DEPS_AUTO_KEY, "1");
         setSetupModalOpen(true);
         const toInstall = (hasRunFirstAuto ? missingRequired : missingAllInstallable).map(
           (d) => d.id
@@ -920,7 +1121,7 @@ export default function App() {
         await runDepsInstall(toInstall);
       } else if (!hasRunFirstAuto && missingAllInstallable.length > 0) {
         // First time launching on a fresh machine: auto-install remaining tools so everything works out-of-the-box
-        localStorage.setItem(FIRST_RUN_DEPS_AUTO_KEY, "1");
+        safeSetStorage(FIRST_RUN_DEPS_AUTO_KEY, "1");
         setSetupModalOpen(true);
         await runDepsInstall(missingAllInstallable.map((d) => d.id));
       }
@@ -936,16 +1137,24 @@ export default function App() {
   );
 
   const refreshAccountQuota = useCallback(async () => {
+    const seq = ++quotaReqSeqRef.current;
+    lastQuotaFetchAtRef.current = Date.now();
     setQuotaLoading(true);
     try {
       const q = await acpFetchQuota(agentProvider);
+      if (seq !== quotaReqSeqRef.current) return;
       setAccountQuota(q);
     } catch {
       // ignore offline or unauthenticated errors
     } finally {
-      setQuotaLoading(false);
+      if (seq === quotaReqSeqRef.current) {
+        setQuotaLoading(false);
+      }
     }
   }, [agentProvider]);
+
+  const refreshAccountQuotaRef = useRef(refreshAccountQuota);
+  refreshAccountQuotaRef.current = refreshAccountQuota;
 
   useEffect(() => {
     if ((agentProvider === "codex" || agentProvider === "claude") && !acpConnected) return;
@@ -1013,6 +1222,7 @@ export default function App() {
         const fullPath = joinPath(filePrompt.targetDir, name);
         await createFile(fullPath);
         setTreeRefreshSeq((n) => n + 1);
+        setFilesRefreshSeq((n) => n + 1);
         setGitRefreshSeq((n) => n + 1);
         setFilePrompt(null);
         await openFile(fullPath);
@@ -1021,6 +1231,7 @@ export default function App() {
         const fullPath = joinPath(filePrompt.targetDir, name);
         await createDir(fullPath);
         setTreeRefreshSeq((n) => n + 1);
+        setFilesRefreshSeq((n) => n + 1);
         setFilePrompt(null);
         showToast(`Created folder ${name}`);
       } else if (filePrompt.mode === "rename" && filePrompt.oldPath) {
@@ -1040,12 +1251,14 @@ export default function App() {
               return t;
             })
           );
+          prunePaths((p) => p === oldPath || isSubpathOf(p, oldPath));
           if (activeTabPath === oldPath) {
             setActiveTabPath(newPath);
           } else if (activeTabPath && isSubpathOf(activeTabPath, oldPath)) {
             setActiveTabPath(`${newPath}${activeTabPath.slice(oldPath.length)}`);
           }
           setTreeRefreshSeq((n) => n + 1);
+          setFilesRefreshSeq((n) => n + 1);
           setGitRefreshSeq((n) => n + 1);
           showToast(`Renamed to ${name}`);
         }
@@ -1062,10 +1275,12 @@ export default function App() {
     try {
       await deletePath(entry.path);
       setTabs((prev) => prev.filter((t) => !isSameOrSubpathOf(t.path, entry.path)));
+      prunePaths((p) => isSameOrSubpathOf(p, entry.path));
       if (activeTabPath && isSameOrSubpathOf(activeTabPath, entry.path)) {
         setActiveTabPath(null);
       }
       setTreeRefreshSeq((n) => n + 1);
+      setFilesRefreshSeq((n) => n + 1);
       setGitRefreshSeq((n) => n + 1);
       showToast(`Deleted ${entry.name}`);
     } catch (err) {
@@ -1089,7 +1304,7 @@ export default function App() {
 
   const saveTabByPath = useCallback(
     async (targetPath: string, silent = false) => {
-      const tab = tabs.find((t) => t.path === targetPath);
+      const tab = tabsRef.current.find((t) => t.path === targetPath);
       if (!tab || tab.isImageTab || tab.isMediaTab || tab.content === tab.savedContent) return;
       const contentSnapshot = tab.content;
       try {
@@ -1109,25 +1324,27 @@ export default function App() {
         setGitRefreshSeq((n) => n + 1);
 
         const lspLang = detectLspLanguage(tab.path);
-        if (lspLang && lspServers[lspLang.serverKey]?.status === "ready") {
+        if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
           void lspDidSave(lspLang.serverKey, tab.path);
         }
       } catch (err) {
         if (!silent) showToast(String(err));
       }
     },
-    [tabs, showToast, lspServers]
+    [showToast]
   );
 
   const saveActiveFile = useCallback(async () => {
-    if (!activeTabPath) return;
-    await saveTabByPath(activeTabPath, false);
-  }, [activeTabPath, saveTabByPath]);
+    const curPath = activeTabPathRef.current;
+    if (!curPath) return;
+    await saveTabByPath(curPath, false);
+  }, [saveTabByPath]);
 
   const autoSaveActiveFile = useCallback(() => {
-    if (!activeTabPath || !extraSettings.autoSaveOnBlur) return;
-    void saveTabByPath(activeTabPath, true);
-  }, [activeTabPath, extraSettings.autoSaveOnBlur, saveTabByPath]);
+    const curPath = activeTabPathRef.current;
+    if (!curPath || !extraSettingsRef.current.autoSaveOnBlur) return;
+    void saveTabByPath(curPath, true);
+  }, [saveTabByPath]);
   autoSaveRef.current = autoSaveActiveFile;
 
   // Auto-save active file whenever app window loses focus (Sublime save_on_focus_lost)
@@ -1137,54 +1354,80 @@ export default function App() {
     return () => window.removeEventListener("blur", onWindowBlur);
   }, [autoSaveActiveFile]);
 
-  const handleTabContentChange = useCallback(
-    (targetPath: string, nextContent: string) => {
-      let nextDocVersion = 1;
-      setTabs((prev) =>
-        prev.map((t) => {
-          if (t.path !== targetPath) return t;
-          nextDocVersion = t.docVersion + 1;
-          return { ...t, content: nextContent, docVersion: nextDocVersion };
-        })
-      );
+  const handleTabContentChange = useCallback((targetPath: string, nextContent: string) => {
+    const nextDocVersion = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
+    docVersionsRef.current.set(targetPath, nextDocVersion);
 
-      const lspLang = detectLspLanguage(targetPath);
-      if (lspLang && lspServers[lspLang.serverKey]?.status === "ready") {
-        if (lspChangeTimerRef.current) {
-          window.clearTimeout(lspChangeTimerRef.current);
-        }
-        const pathSnapshot = targetPath;
-        const verSnapshot = nextDocVersion;
-        lspChangeTimerRef.current = window.setTimeout(() => {
-          void lspDidChange(lspLang.serverKey, pathSnapshot, nextContent, verSnapshot);
-        }, 220);
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.path === targetPath
+          ? { ...t, content: nextContent, docVersion: nextDocVersion }
+          : t
+      )
+    );
+
+    const lspLang = detectLspLanguage(targetPath);
+    if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
+      const prevTimer = lspChangeTimersRef.current.get(targetPath);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
       }
-    },
-    [lspServers]
-  );
+      const pathSnapshot = targetPath;
+      const verSnapshot = nextDocVersion;
+      const serverKey = lspLang.serverKey;
+      const timerId = window.setTimeout(() => {
+        lspChangeTimersRef.current.delete(pathSnapshot);
+        void lspDidChange(serverKey, pathSnapshot, nextContent, verSnapshot);
+      }, 220);
+      lspChangeTimersRef.current.set(pathSnapshot, timerId);
+    }
+  }, []);
 
   const handleEditorChange = useCallback(
     (nextContent: string) => {
-      if (!activeTabPath) return;
-      handleTabContentChange(activeTabPath, nextContent);
+      const curPath = activeTabPathRef.current;
+      if (!curPath) return;
+      handleTabContentChange(curPath, nextContent);
     },
-    [activeTabPath, handleTabContentChange]
+    [handleTabContentChange]
   );
 
+  const handleSplitEditorChange = useCallback(
+    (nextVal: string) => {
+      const p = splitTabPathRef.current;
+      if (p) handleTabContentChange(p, nextVal);
+    },
+    [handleTabContentChange]
+  );
+
+  const handleSplitEditorSave = useCallback(() => {
+    const p = splitTabPathRef.current;
+    if (p) void saveTabByPath(p, false);
+  }, [saveTabByPath]);
+
+  const handleSplitEditorBlurSave = useCallback(() => {
+    const p = splitTabPathRef.current;
+    if (p && extraSettingsRef.current.autoSaveOnBlur) {
+      void saveTabByPath(p, true);
+    }
+  }, [saveTabByPath]);
+
   const toggleSplitEditor = useCallback(() => {
-    if (splitTabPath) {
+    if (splitTabPathRef.current) {
       setSplitTabPath(null);
       return;
     }
+    const curTabs = tabsRef.current;
+    const curActive = activeTabPathRef.current;
     const candidate =
-      tabs.find((t) => t.path !== activeTabPath && !t.isImageTab && !t.isMediaTab) ||
-      tabs.find((t) => t.path === activeTabPath && !t.isImageTab && !t.isMediaTab);
+      curTabs.find((t) => t.path !== curActive && !t.isImageTab && !t.isMediaTab) ||
+      curTabs.find((t) => t.path === curActive && !t.isImageTab && !t.isMediaTab);
     if (candidate) {
       setSplitTabPath(candidate.path);
     } else {
       showToast("Mở ít nhất 1 file code để chia đôi màn hình");
     }
-  }, [splitTabPath, tabs, activeTabPath, showToast]);
+  }, [showToast]);
 
   // Clear split pane if its tab was closed
   useEffect(() => {
@@ -1224,77 +1467,138 @@ export default function App() {
   );
 
   const syncOpenTabsFromDisk = useCallback(
-    async (forceReload = false) => {
-      void refreshAccountQuota();
-      if (workspaceDir) {
+    async (forceReload = false, opts?: { fromFocus?: boolean }) => {
+      const now = Date.now();
+      if (!opts?.fromFocus || now - lastQuotaFetchAtRef.current >= 15_000) {
+        void refreshAccountQuotaRef.current();
+      }
+      if (workspaceDirRef.current) {
         setTreeRefreshSeq((n) => n + 1);
         setGitRefreshSeq((n) => n + 1);
       }
 
-      const updatedTabs = await Promise.all(
-        tabs.map(async (tab) => {
+      const snapshotTabs = tabsRef.current;
+      if (snapshotTabs.length === 0) return;
+
+      const updates = new Map<string, Partial<OpenTab>>();
+      const lspNotifications: Array<{ serverKey: string; path: string; content: string }> = [];
+
+      await Promise.all(
+        snapshotTabs.map(async (tab) => {
           const isDirty = tab.content !== tab.savedContent;
-          if (isDirty && !forceReload) return tab;
+          if (isDirty && !forceReload) return;
           try {
             const mtime = await getFileMtime(tab.path);
             if (forceReload || mtime !== tab.mtime) {
               if (tab.isImageTab) {
-                const freshImg = await readFileImage(tab.path);
-                return {
-                  ...tab,
-                  imageDataUrl: freshImg.dataUrl,
-                  imageMimeType: freshImg.mimeType,
-                  imageSizeBytes: freshImg.sizeBytes,
-                  mtime: freshImg.mtime,
+                const freshMeta = await getFileMeta(tab.path);
+                updates.set(tab.path, {
+                  imageMimeType: inferImageMimeType(tab.path, freshMeta.mimeType),
+                  imageSizeBytes: freshMeta.sizeBytes,
+                  mtime: freshMeta.mtime,
                   version: tab.version + 1,
-                };
+                });
+                return;
               }
               if (tab.isMediaTab) {
                 const freshMeta = await getFileMeta(tab.path);
-                return {
-                  ...tab,
+                updates.set(tab.path, {
                   mediaKind: freshMeta.kind,
                   mediaMimeType: freshMeta.mimeType,
                   mediaSizeBytes: freshMeta.sizeBytes,
                   mtime: freshMeta.mtime,
                   version: tab.version + 1,
-                };
+                });
+                return;
               }
               const fresh = await readFileText(tab.path);
               const normalizedFresh = fresh.content.replace(/\r\n/g, "\n");
               if (normalizedFresh === tab.content && normalizedFresh === tab.savedContent) {
-                return mtime !== tab.mtime ? { ...tab, mtime: fresh.mtime } : tab;
+                if (mtime !== tab.mtime) {
+                  updates.set(tab.path, { mtime: fresh.mtime });
+                }
+                return;
               }
-              const nextDocVer = tab.docVersion + 1;
               const lspLang = detectLspLanguage(tab.path);
-              if (lspLang && lspServers[lspLang.serverKey]?.status === "ready") {
-                void lspDidChange(lspLang.serverKey, tab.path, normalizedFresh, nextDocVer);
+              if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
+                lspNotifications.push({
+                  serverKey: lspLang.serverKey,
+                  path: tab.path,
+                  content: normalizedFresh,
+                });
               }
-              return {
-                ...tab,
+              updates.set(tab.path, {
                 content: normalizedFresh,
                 savedContent: normalizedFresh,
                 mtime: fresh.mtime,
                 version: tab.version + 1,
-                docVersion: nextDocVer,
-              };
+              });
             }
           } catch {
             // ignore
           }
-          return tab;
         })
       );
 
-      setTabs(updatedTabs);
+      if (updates.size === 0) return;
+
+      const currentTabs = tabsRef.current;
+      const lspToSend: Array<{
+        serverKey: string;
+        path: string;
+        content: string;
+        docVersion: number;
+      }> = [];
+
+      for (const note of lspNotifications) {
+        const cur = currentTabs.find((t) => t.path === note.path);
+        if (!cur) continue;
+        if (!forceReload && cur.content !== cur.savedContent) continue;
+        const nextDocVer = (docVersionsRef.current.get(note.path) ?? cur.docVersion) + 1;
+        docVersionsRef.current.set(note.path, nextDocVer);
+        const existingPatch = updates.get(note.path);
+        if (existingPatch) {
+          existingPatch.docVersion = nextDocVer;
+        }
+        lspToSend.push({ ...note, docVersion: nextDocVer });
+      }
+
+      for (const [path, patch] of updates.entries()) {
+        if (patch.content !== undefined && patch.docVersion === undefined) {
+          const cur = currentTabs.find((t) => t.path === path);
+          if (cur && (forceReload || cur.content === cur.savedContent)) {
+            const nextDocVer = (docVersionsRef.current.get(path) ?? cur.docVersion) + 1;
+            docVersionsRef.current.set(path, nextDocVer);
+            patch.docVersion = nextDocVer;
+          }
+        }
+      }
+
+      setTabs((prev) =>
+        prev.map((t) => {
+          const patch = updates.get(t.path);
+          if (!patch) return t;
+          if (!forceReload && t.content !== t.savedContent) return t;
+          return { ...t, ...patch };
+        })
+      );
+
+      for (const note of lspToSend) {
+        void lspDidChange(note.serverKey, note.path, note.content, note.docVersion);
+      }
     },
-    [tabs, workspaceDir, lspServers]
+    []
   );
+
+  const handleAgentTurnComplete = useCallback(() => {
+    setFilesRefreshSeq((n) => n + 1);
+    void syncOpenTabsFromDisk(false);
+  }, [syncOpenTabsFromDisk]);
 
   // Refresh open tabs & git status when window regains focus (catches git checkout/restore from terminal)
   useEffect(() => {
     const onWindowFocus = () => {
-      void syncOpenTabsFromDisk(false);
+      void syncOpenTabsFromDisk(false, { fromFocus: true });
     };
     window.addEventListener("focus", onWindowFocus);
     return () => window.removeEventListener("focus", onWindowFocus);
@@ -1302,28 +1606,30 @@ export default function App() {
 
   const handleInlineAgentPrompt = useCallback(
     (instruction: string, selection: CursorSelectionInfo) => {
-      if (!activeTabPath) return;
+      const curPath = activeTabPathRef.current;
+      if (!curPath) return;
       setShowRight(true);
       const range =
         selection.startLine === selection.endLine
           ? `L${selection.startLine}`
           : `L${selection.startLine}-L${selection.endLine}`;
-      const prompt = `@[${activeTabPath}:${range}] ${instruction}`;
+      const prompt = `@[${curPath}:${range}] ${instruction}`;
       setQueuedInlinePrompt({ text: prompt, seq: Date.now() });
     },
-    [activeTabPath]
+    []
   );
 
   const navigateWithHistory = useCallback(
     (targetPath: string, targetLine?: number) => {
-      if (activeTabPath) {
-        navBackRef.current.push({ path: activeTabPath, line: cursorInfo.line });
+      const curPath = activeTabPathRef.current;
+      if (curPath) {
+        navBackRef.current.push({ path: curPath, line: cursorInfoRef.current.line });
         if (navBackRef.current.length > 50) navBackRef.current.shift();
         navForwardRef.current = [];
       }
       void openFile(targetPath, targetLine);
     },
-    [activeTabPath, cursorInfo.line, openFile]
+    [openFile]
   );
 
   const navigateWithHistoryRef = useRef(navigateWithHistory);
@@ -1336,24 +1642,45 @@ export default function App() {
     setAcpConnected(connected);
     setAcpStatusLabel(label);
   }, []);
+  const handleShowDefinitions = useCallback((symbol: string, defs: SymbolDefinition[]) => {
+    setDefPicker({ symbol, defs });
+  }, []);
+  const handleRevealInFinder = useCallback(
+    (p: string) => {
+      void revealInFinder(p).catch((err) => showToast(String(err)));
+    },
+    [showToast]
+  );
+  const handleAttachToAgent = useCallback((p: string) => {
+    setShowRight(true);
+    setQueuedAttachPath({ path: p, seq: Date.now() });
+  }, []);
+  const handleOpenImageAsText = useCallback(
+    (p: string) => {
+      void openFile(p, undefined, undefined, true);
+    },
+    [openFile]
+  );
 
   const navigateBack = useCallback(() => {
     const prev = navBackRef.current.pop();
     if (!prev) return;
-    if (activeTabPath) {
-      navForwardRef.current.push({ path: activeTabPath, line: cursorInfo.line });
+    const curPath = activeTabPathRef.current;
+    if (curPath) {
+      navForwardRef.current.push({ path: curPath, line: cursorInfoRef.current.line });
     }
     void openFile(prev.path, prev.line);
-  }, [activeTabPath, cursorInfo.line, openFile]);
+  }, [openFile]);
 
   const navigateForward = useCallback(() => {
     const next = navForwardRef.current.pop();
     if (!next) return;
-    if (activeTabPath) {
-      navBackRef.current.push({ path: activeTabPath, line: cursorInfo.line });
+    const curPath = activeTabPathRef.current;
+    if (curPath) {
+      navBackRef.current.push({ path: curPath, line: cursorInfoRef.current.line });
     }
     void openFile(next.path, next.line);
-  }, [activeTabPath, cursorInfo.line, openFile]);
+  }, [openFile]);
 
   // Global Sublime-inspired shortcuts
   useEffect(() => {
@@ -1387,7 +1714,7 @@ export default function App() {
         setCommandPaletteVisible((v) => !v);
       } else if (key === "p" && !e.shiftKey) {
         e.preventDefault();
-        if (workspaceDir) setQuickOpenVisible(true);
+        if (workspaceDirRef.current) setQuickOpenVisible(true);
       } else if (e.key === "`" || e.code === "Backquote") {
         e.preventDefault();
         setShowTerminal((v) => !v);
@@ -1413,14 +1740,16 @@ export default function App() {
       } else if (key === "l" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setShowRight(true);
-        if (activeTabPath) {
+        const curPath = activeTabPathRef.current;
+        if (curPath) {
+          const curCursor = cursorInfoRef.current;
           const lineRange =
-            cursorInfo.startLine === cursorInfo.endLine
-              ? `L${cursorInfo.startLine}`
-              : `L${cursorInfo.startLine}-L${cursorInfo.endLine}`;
+            curCursor.startLine === curCursor.endLine
+              ? `L${curCursor.startLine}`
+              : `L${curCursor.startLine}-L${curCursor.endLine}`;
           setQueuedContextRef({
             id: `ref-${Date.now()}`,
-            path: activeTabPath,
+            path: curPath,
             lineRange,
             seq: Date.now(),
           });
@@ -1429,16 +1758,16 @@ export default function App() {
         e.preventDefault();
         setShowRight((v) => !v);
       } else if (key === "w" && !e.shiftKey) {
-        if (showingFindResults) {
+        if (showingFindResultsRef.current) {
           e.preventDefault();
           setFindResultsTab(null);
           setShowingFindResults(false);
-        } else if (diffView) {
+        } else if (diffViewRef.current) {
           e.preventDefault();
           setDiffView(null);
-        } else if (activeTabPath) {
+        } else if (activeTabPathRef.current) {
           e.preventDefault();
-          closeTab(activeTabPath);
+          closeTab(activeTabPathRef.current);
         }
       } else if (key === "s" && !e.shiftKey) {
         e.preventDefault();
@@ -1457,19 +1786,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    workspaceDir,
-    activeTabPath,
-    cursorInfo.startLine,
-    cursorInfo.endLine,
-    showingFindResults,
-    diffView,
-    closeTab,
-    saveActiveFile,
-    navigateBack,
-    navigateForward,
-    toggleSplitEditor,
-  ]);
+  }, [closeTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
 
   const ideSettings: IdeSettings = useMemo(
     () => ({
@@ -1508,6 +1825,7 @@ export default function App() {
   const activePreviewOn = !!(activeTab && previewModeByPath[activeTab.path]);
 
   const paletteCommands: PaletteCommand[] = useMemo(() => {
+    if (!commandPaletteVisible) return EMPTY_COMMANDS;
     const base: PaletteCommand[] = [
       {
         id: "goto-file",
@@ -1656,10 +1974,14 @@ export default function App() {
         category: "Tools",
         label: "Restart LSP Language Servers",
         action: () => {
-          void lspStopAll().then(() => {
-            setLspServers({});
-            showToast("Đã khởi động lại LSP");
-          });
+          lspOpenedRef.current.clear();
+          lspStartingRef.current.clear();
+          void lspStopAll()
+            .then(() => {
+              setLspServers({});
+              showToast("Đã khởi động lại LSP");
+            })
+            .catch(() => {});
         },
       },
       {
@@ -1707,6 +2029,7 @@ export default function App() {
     }
     return base;
   }, [
+    commandPaletteVisible,
     workspaceDir,
     showTerminal,
     splitTabPath,
@@ -1717,13 +2040,15 @@ export default function App() {
     activeIsMarkdown,
     activeIsCsv,
     activePreviewOn,
+    addProjectFolder,
     saveActiveFile,
     toggleSplitEditor,
+    refreshDeps,
     showToast,
   ]);
 
   const workspaceName = pathBasename(workspaceDir) || "No Project";
-  const activeDiagnostics = activeTabPath ? diagnosticsMap[activeTabPath] || [] : [];
+  const activeDiagnostics = activeTabPath ? diagnosticsMap[activeTabPath] || EMPTY_DIAGNOSTICS : EMPTY_DIAGNOSTICS;
   const activeLspLang = activeTabPath ? detectLspLanguage(activeTabPath) : null;
   const activeLspState = activeLspLang ? lspServers[activeLspLang.serverKey] : null;
   const errorCount = activeDiagnostics.filter((d) => d.severity === "error").length;
@@ -1900,6 +2225,7 @@ export default function App() {
                 className="icon-btn"
                 onClick={() => {
                   setTreeRefreshSeq((n) => n + 1);
+                  setFilesRefreshSeq((n) => n + 1);
                   setGitRefreshSeq((n) => n + 1);
                 }}
                 title="Refresh Workspace"
@@ -1967,8 +2293,8 @@ export default function App() {
                             <FileTree
                               rootPath={projDir}
                               activeFilePath={activeTabPath}
-                              gitFileMap={isActiveProject ? gitFileMap : {}}
-                              gitDirtyDirs={isActiveProject ? gitDirtyDirs : new Set()}
+                              gitFileMap={isActiveProject ? gitFileMap : EMPTY_GIT_MAP}
+                              gitDirtyDirs={isActiveProject ? gitDirtyDirs : EMPTY_DIR_SET}
                               onSelectFile={(p) => openFile(p, undefined, projDir)}
                               onContextMenuEntry={(e, entry, root) =>
                                 openContextMenu(e, entry, root, false)
@@ -1999,6 +2325,7 @@ export default function App() {
                   onOpenFile={(p) => openFile(p)}
                   onGitMutated={(msg) => {
                     if (msg) showToast(msg);
+                    setFilesRefreshSeq((n) => n + 1);
                     void syncOpenTabsFromDisk(true);
                   }}
                 />
@@ -2008,7 +2335,11 @@ export default function App() {
             <div
               className={`pane-resizer ${resizingSide === "left" ? "dragging" : ""}`}
               onMouseDown={() => setResizingSide("left")}
-              onDoubleClick={() => setLeftWidth(252)}
+              onDoubleClick={() => {
+                leftWidthRef.current = 252;
+                setLeftWidth(252);
+                safeSetStorage(LEFT_WIDTH_KEY, "252");
+              }}
               title="Kéo để chỉnh độ rộng Sidebar (Double-click để reset)"
             />
           </>
@@ -2127,6 +2458,7 @@ export default function App() {
           </div>
 
           <div className="editor-container">
+            <ErrorBoundary name="Editor">
             {diffView ? (
               <DiffViewer
                 relPath={diffView.relPath}
@@ -2147,19 +2479,16 @@ export default function App() {
                 }}
               />
             ) : activeTab ? (
-              activeTab.isImageTab && activeTab.imageDataUrl ? (
+              activeTab.isImageTab ? (
                 <ImageViewer
                   path={activeTab.path}
                   name={activeTab.name}
-                  dataUrl={activeTab.imageDataUrl}
                   mimeType={activeTab.imageMimeType || "image/png"}
                   sizeBytes={activeTab.imageSizeBytes || 0}
-                  onRevealInFinder={(p) => void revealInFinder(p)}
-                  onAttachToAgent={(p) => {
-                    setShowRight(true);
-                    setQueuedAttachPath({ path: p, seq: Date.now() });
-                  }}
-                  onOpenAsText={(p) => void openFile(p, undefined, undefined, true)}
+                  version={activeTab.version}
+                  onRevealInFinder={handleRevealInFinder}
+                  onAttachToAgent={handleAttachToAgent}
+                  onOpenAsText={handleOpenImageAsText}
                 />
               ) : activeTab.isMediaTab ? (
                 <MediaViewer
@@ -2169,11 +2498,8 @@ export default function App() {
                   mimeType={activeTab.mediaMimeType || "application/octet-stream"}
                   sizeBytes={activeTab.mediaSizeBytes || 0}
                   version={activeTab.version}
-                  onRevealInFinder={(p) => void revealInFinder(p)}
-                  onAttachToAgent={(p) => {
-                    setShowRight(true);
-                    setQueuedAttachPath({ path: p, seq: Date.now() });
-                  }}
+                  onRevealInFinder={handleRevealInFinder}
+                  onAttachToAgent={handleAttachToAgent}
                 />
               ) : activePreviewOn && activeIsMarkdown ? (
                 <div className="doc-preview-pane">
@@ -2181,7 +2507,7 @@ export default function App() {
                     <ChatMarkdown
                       text={activeTab.content}
                       workspaceDir={workspaceDir}
-                      onOpenFile={(p, line) => navigateWithHistory(p, line)}
+                      onOpenFile={stableOpenFileFromAgent}
                     />
                   </div>
                 </div>
@@ -2208,8 +2534,8 @@ export default function App() {
                       onBlurSave={autoSaveActiveFile}
                       onCursorChange={setCursorInfo}
                       onInlineAgentPrompt={handleInlineAgentPrompt}
-                      onNavigateToLocation={(p, line) => navigateWithHistory(p, line)}
-                      onShowDefinitions={(symbol, defs) => setDefPicker({ symbol, defs })}
+                      onNavigateToLocation={stableOpenFileFromAgent}
+                      onShowDefinitions={handleShowDefinitions}
                       onNotify={showToast}
                     />
                   </div>
@@ -2250,20 +2576,16 @@ export default function App() {
                           tabSize={extraSettings.tabSize}
                           wordWrap={extraSettings.wordWrap}
                           jumpTarget={null}
-                          gitHunks={[]}
-                          diagnostics={diagnosticsMap[splitTab.path] || []}
+                          gitHunks={EMPTY_HUNKS}
+                          diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
                           lspReady={false}
-                          onChange={(nextVal) => handleTabContentChange(splitTab.path, nextVal)}
-                          onSave={() => void saveTabByPath(splitTab.path, false)}
-                          onBlurSave={() => {
-                            if (extraSettings.autoSaveOnBlur) {
-                              void saveTabByPath(splitTab.path, true);
-                            }
-                          }}
-                          onCursorChange={() => {}}
+                          onChange={handleSplitEditorChange}
+                          onSave={handleSplitEditorSave}
+                          onBlurSave={handleSplitEditorBlurSave}
+                          onCursorChange={NOOP_CURSOR}
                           onInlineAgentPrompt={handleInlineAgentPrompt}
-                          onNavigateToLocation={(p, line) => navigateWithHistory(p, line)}
-                          onShowDefinitions={(symbol, defs) => setDefPicker({ symbol, defs })}
+                          onNavigateToLocation={stableOpenFileFromAgent}
+                          onShowDefinitions={handleShowDefinitions}
                           onNotify={showToast}
                         />
                       </div>
@@ -2291,46 +2613,55 @@ export default function App() {
                 </button>
               </div>
             )}
+            </ErrorBoundary>
           </div>
 
-          <TerminalPanel
-            open={showTerminal}
-            workspaceDir={workspaceDir}
-            height={terminalHeight}
-            fontSize={extraSettings.terminalFontSize}
-            onClose={() => setShowTerminal(false)}
-            onStartResize={() => setResizingSide("terminal")}
-          />
+          <ErrorBoundary name="Terminal">
+            <TerminalPanel
+              open={showTerminal}
+              workspaceDir={workspaceDir}
+              height={terminalHeight}
+              fontSize={extraSettings.terminalFontSize}
+              onClose={() => setShowTerminal(false)}
+              onStartResize={() => setResizingSide("terminal")}
+            />
+          </ErrorBoundary>
         </section>
 
         <div
           className={`pane-resizer ${resizingSide === "right" ? "dragging" : ""}`}
           style={{ display: showRight ? undefined : "none" }}
           onMouseDown={() => setResizingSide("right")}
-          onDoubleClick={() => setRightWidth(430)}
+          onDoubleClick={() => {
+            rightWidthRef.current = 430;
+            setRightWidth(430);
+            safeSetStorage(RIGHT_WIDTH_KEY, "430");
+          }}
           title="Kéo để mở rộng khung chat Agent (Double-click để reset)"
         />
         <aside
           className="right-sidebar"
           style={{ width: `${rightWidth}px`, display: showRight ? undefined : "none" }}
         >
-          <AgentPanel
-            workspaceDir={workspaceDir}
-            provider={agentProvider}
-            isVisible={showRight}
-            autoApprove={extraSettings.autoApproveAgent}
-            newThreadTrigger={newThreadSeq}
-            onProviderChange={setAgentProvider}
-            queuedInlinePrompt={queuedInlinePrompt}
-            queuedContextRef={queuedContextRef}
-            queuedAttachPath={queuedAttachPath}
-            reconnectTrigger={acpReconnectSeq}
-            onOpenAccount={handleOpenAccountModal}
-            onOpenFile={stableOpenFileFromAgent}
-            onAgentTurnComplete={syncOpenTabsFromDisk}
-            onConnectionChange={handleAgentConnectionChange}
-            onModelQuotaChange={setModelQuota}
-          />
+          <ErrorBoundary name="Agent">
+            <AgentPanel
+              workspaceDir={workspaceDir}
+              provider={agentProvider}
+              isVisible={showRight}
+              autoApprove={extraSettings.autoApproveAgent}
+              newThreadTrigger={newThreadSeq}
+              onProviderChange={setAgentProvider}
+              queuedInlinePrompt={queuedInlinePrompt}
+              queuedContextRef={queuedContextRef}
+              queuedAttachPath={queuedAttachPath}
+              reconnectTrigger={acpReconnectSeq}
+              onOpenAccount={handleOpenAccountModal}
+              onOpenFile={stableOpenFileFromAgent}
+              onAgentTurnComplete={handleAgentTurnComplete}
+              onConnectionChange={handleAgentConnectionChange}
+              onModelQuotaChange={setModelQuota}
+            />
+          </ErrorBoundary>
         </aside>
       </main>
 
@@ -2600,42 +2931,50 @@ export default function App() {
         </div>
       </footer>
 
-      <QuickOpenModal
-        open={quickOpenVisible}
-        files={workspaceFiles}
-        rootPath={workspaceDir}
-        gitFileMap={gitFileMap}
-        onClose={() => setQuickOpenVisible(false)}
-        onOpenFile={(p, line) => navigateWithHistory(p, line)}
-      />
+      {quickOpenVisible && (
+        <QuickOpenModal
+          open={quickOpenVisible}
+          files={workspaceFiles}
+          rootPath={workspaceDir}
+          gitFileMap={gitFileMap}
+          onClose={() => setQuickOpenVisible(false)}
+          onOpenFile={stableOpenFileFromAgent}
+        />
+      )}
 
-      <CommandPaletteModal
-        open={commandPaletteVisible}
-        commands={paletteCommands}
-        onClose={() => setCommandPaletteVisible(false)}
-      />
+      {commandPaletteVisible && (
+        <CommandPaletteModal
+          open={commandPaletteVisible}
+          commands={paletteCommands}
+          onClose={() => setCommandPaletteVisible(false)}
+        />
+      )}
 
-      <SettingsModal
-        open={settingsModalOpen}
-        settings={ideSettings}
-        workspaceDir={workspaceDir}
-        onChange={handleIdeSettingsChange}
-        onReset={handleResetSettings}
-        onRestartAgent={() => setAcpReconnectSeq((n) => n + 1)}
-        onNotify={showToast}
-        onClose={() => setSettingsModalOpen(false)}
-      />
+      {settingsModalOpen && (
+        <SettingsModal
+          open={settingsModalOpen}
+          settings={ideSettings}
+          workspaceDir={workspaceDir}
+          onChange={handleIdeSettingsChange}
+          onReset={handleResetSettings}
+          onRestartAgent={() => setAcpReconnectSeq((n) => n + 1)}
+          onNotify={showToast}
+          onClose={() => setSettingsModalOpen(false)}
+        />
+      )}
 
-      <AccountModal
-        open={accountModalOpen}
-        provider={agentProvider}
-        onProviderChange={setAgentProvider}
-        connected={acpConnected}
-        acpStatusLabel={acpStatusLabel}
-        modelQuota={modelQuota}
-        onClose={() => setAccountModalOpen(false)}
-        onAccountChanged={() => setAcpReconnectSeq((n) => n + 1)}
-      />
+      {accountModalOpen && (
+        <AccountModal
+          open={accountModalOpen}
+          provider={agentProvider}
+          onProviderChange={setAgentProvider}
+          connected={acpConnected}
+          acpStatusLabel={acpStatusLabel}
+          modelQuota={modelQuota}
+          onClose={() => setAccountModalOpen(false)}
+          onAccountChanged={() => setAcpReconnectSeq((n) => n + 1)}
+        />
+      )}
 
       <SetupModal
         open={setupModalOpen}
@@ -2653,7 +2992,7 @@ export default function App() {
         symbol={defPicker?.symbol || null}
         definitions={defPicker?.defs || []}
         onClose={() => setDefPicker(null)}
-        onSelect={(p, line) => navigateWithHistory(p, line)}
+        onSelect={stableOpenFileFromAgent}
       />
 
       {contextMenu && (() => {

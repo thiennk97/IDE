@@ -44,7 +44,32 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const instancesRef = useRef<Record<string, TermInstance>>({});
   const activeIdRef = useRef<string>("");
   const fontSizeRef = useRef<number>(fontSize);
+  const openRef = useRef<boolean>(open);
+  const tabsRef = useRef<TermTab[]>(tabs);
   const pendingOutputRef = useRef<Record<string, string[]>>({});
+  const closedIdsRef = useRef<Set<string>>(new Set());
+  const isSpawningRef = useRef<boolean>(false);
+  const unmountedRef = useRef<boolean>(false);
+
+  openRef.current = open;
+  tabsRef.current = tabs;
+
+  const fitAndSync = (id: string) => {
+    if (!openRef.current) return;
+    const inst = instancesRef.current[id];
+    if (!inst) return;
+    if (inst.container.clientWidth < 20 || inst.container.clientHeight < 20) return;
+    try {
+      inst.fit.fit();
+      const cols = inst.xterm.cols;
+      const rows = inst.xterm.rows;
+      if (cols > 0 && rows > 0) {
+        void termResize(id, cols, rows);
+      }
+    } catch {
+      // ignore if hidden
+    }
+  };
 
   useEffect(() => {
     activeIdRef.current = activeId;
@@ -54,11 +79,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     fontSizeRef.current = fontSize;
     for (const inst of Object.values(instancesRef.current)) {
       inst.xterm.options.fontSize = fontSize;
-      try {
-        inst.fit.fit();
-      } catch {
-        // ignore hidden container fit errors
-      }
+    }
+    if (openRef.current && activeIdRef.current) {
+      fitAndSync(activeIdRef.current);
     }
   }, [fontSize]);
 
@@ -70,11 +93,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
     const setup = async () => {
       const fnOut = await onTermOutput(({ id, data }) => {
+        if (closedIdsRef.current.has(id)) return;
         const inst = instancesRef.current[id];
         if (inst) {
           inst.xterm.write(data);
         } else {
           const buf = pendingOutputRef.current[id] || (pendingOutputRef.current[id] = []);
+          if (buf.length >= 200) {
+            buf.shift();
+          }
           buf.push(data);
         }
       });
@@ -85,6 +112,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       unlistenOut = fnOut;
 
       const fnExit = await onTermExit(({ id }) => {
+        if (closedIdsRef.current.has(id)) return;
         const inst = instancesRef.current[id];
         if (inst) {
           inst.xterm.writeln("\r\n\x1b[90m[Process exited]\x1b[0m");
@@ -106,28 +134,35 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     };
   }, []);
 
-  const fitAndSync = (id: string) => {
-    const inst = instancesRef.current[id];
-    if (!inst) return;
-    try {
-      inst.fit.fit();
-      const cols = inst.xterm.cols;
-      const rows = inst.xterm.rows;
-      if (cols > 0 && rows > 0) {
-        void termResize(id, cols, rows);
+  // Dispose all terminal instances and kill backing PTYs on unmount
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      for (const [id, inst] of Object.entries(instancesRef.current)) {
+        closedIdsRef.current.add(id);
+        inst.xterm.dispose();
+        inst.container.remove();
+        void termKill(id).catch(() => {});
       }
-    } catch {
-      // ignore if hidden
-    }
-  };
+      instancesRef.current = {};
+      pendingOutputRef.current = {};
+    };
+  }, []);
 
   const createTerminalTab = async (cwd: string) => {
     setSpawnError(null);
     try {
       const id = await termSpawn(cwd || undefined, 100, 22);
+      if (unmountedRef.current) {
+        closedIdsRef.current.add(id);
+        delete pendingOutputRef.current[id];
+        void termKill(id).catch(() => {});
+        return;
+      }
+
       const container = document.createElement("div");
       container.className = "terminal-instance-host";
-      container.style.display = "none";
 
       const xterm = new XTerm({
         cursorBlink: true,
@@ -165,6 +200,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         void termWrite(id, data);
       });
 
+      for (const other of Object.values(instancesRef.current)) {
+        other.container.style.display = "none";
+      }
+      container.style.display = "block";
       instancesRef.current[id] = { xterm, fit, container };
       if (stageRef.current) {
         stageRef.current.appendChild(container);
@@ -178,17 +217,25 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       }
 
       const label = cwd ? pathBasename(cwd) || "shell" : "shell";
-      setTabs((prev) => [...prev, { id, title: label, cwd, exited: false }]);
+      const newTab: TermTab = { id, title: label, cwd, exited: false };
+      tabsRef.current = [...tabsRef.current, newTab];
+      setTabs((prev) => [...prev, newTab]);
+      activeIdRef.current = id;
       setActiveId(id);
     } catch (err) {
-      setSpawnError(String(err));
+      if (!unmountedRef.current) {
+        setSpawnError(String(err));
+      }
     }
   };
 
   // Auto-spawn first terminal when opened for the first time
   useEffect(() => {
-    if (open && tabs.length === 0) {
-      void createTerminalTab(workspaceDir);
+    if (open && tabsRef.current.length === 0 && !isSpawningRef.current) {
+      isSpawningRef.current = true;
+      void createTerminalTab(workspaceDir).finally(() => {
+        isSpawningRef.current = false;
+      });
     }
   }, [open]);
 
@@ -224,6 +271,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
   const closeTerminalTab = (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
+    closedIdsRef.current.add(id);
+    delete pendingOutputRef.current[id];
     const inst = instancesRef.current[id];
     if (inst) {
       inst.xterm.dispose();
@@ -231,16 +280,18 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       delete instancesRef.current[id];
     }
     void termKill(id).catch(() => {});
-    setTabs((prev) => {
-      const next = prev.filter((t) => t.id !== id);
-      if (activeIdRef.current === id) {
-        setActiveId(next[next.length - 1]?.id || "");
-      }
-      if (next.length === 0) {
-        onClose();
-      }
-      return next;
-    });
+
+    const next = tabsRef.current.filter((t) => t.id !== id);
+    tabsRef.current = next;
+    setTabs(next);
+    if (activeIdRef.current === id) {
+      const nextActive = next[next.length - 1]?.id || "";
+      activeIdRef.current = nextActive;
+      setActiveId(nextActive);
+    }
+    if (next.length === 0) {
+      onClose();
+    }
   };
 
   const clearActiveTerminal = () => {

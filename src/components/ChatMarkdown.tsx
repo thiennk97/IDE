@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, ExternalLink } from "lucide-react";
 import { FileIcon } from "./FileIcon";
 import { isAbsolutePath, joinPath, pathBasename } from "../lib/pathUtils";
@@ -14,6 +14,26 @@ interface ParsedFileHref {
   line?: number;
   lineLabel?: string;
 }
+
+// Hoisted RegExps (reset lastIndex before each scan; never recompiled per line!)
+const CODE_TOKEN_REGEX =
+  /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|:[a-zA-Z_]\w*|\b(?:def|end|class|module|return|if|elsif|else|unless|do|while|for|in|const|let|var|function|async|await|import|export|from|type|interface|pub|fn|struct|impl|match|use|true|false|nil|null|undefined|self|this)\b|\b\d+(?:_\d+)*(?:\.\d+)?\b|#.*$|\/\/.*$)/g;
+
+const INLINE_MD_SOURCE =
+  "(\\[[^\\]]+\\]\\([^)]+\\)|`[^`]+`|\\*\\*[^*]+\\*\\*|~~[^~]+~~|\\*[^*\\n]+\\*|@\\[[^\\]]+\\])";
+
+const HASH_COMMENT_LANGS = new Set([
+  "ruby",
+  "rb",
+  "bash",
+  "sh",
+  "zsh",
+  "python",
+  "py",
+  "yaml",
+  "yml",
+]);
+const SLASH_COMMENT_LANGS = new Set(["js", "ts", "tsx", "jsx", "rust", "rs", "css", "scss"]);
 
 function parseFileHref(href: string): ParsedFileHref | null {
   if (!href.startsWith("file://")) return null;
@@ -46,27 +66,23 @@ function parseFileHref(href: string): ParsedFileHref | null {
   return { absPath: rest, line, lineLabel };
 }
 
-function highlightCodeLine(line: string, lang: string): React.ReactNode {
-  const lower = lang.toLowerCase();
+function highlightCodeLine(line: string, langLower: string): React.ReactNode {
+  const trimmedStart = line.trimStart();
   const isCommentLine =
-    ((lower === "ruby" || lower === "rb" || lower === "bash" || lower === "sh" || lower === "zsh" || lower === "python" || lower === "py" || lower === "yaml" || lower === "yml") &&
-      line.trimStart().startsWith("#")) ||
-    ((lower === "js" || lower === "ts" || lower === "tsx" || lower === "jsx" || lower === "rust" || lower === "rs" || lower === "css" || lower === "scss") &&
-      line.trimStart().startsWith("//"));
+    (HASH_COMMENT_LANGS.has(langLower) && trimmedStart.startsWith("#")) ||
+    (SLASH_COMMENT_LANGS.has(langLower) && trimmedStart.startsWith("//"));
 
   if (isCommentLine) {
     return <span className="tok-comment">{line}</span>;
   }
 
-  const tokenRegex =
-    /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|:[a-zA-Z_]\w*|\b(?:def|end|class|module|return|if|elsif|else|unless|do|while|for|in|const|let|var|function|async|await|import|export|from|type|interface|pub|fn|struct|impl|match|use|true|false|nil|null|undefined|self|this)\b|\b\d+(?:_\d+)*(?:\.\d+)?\b|#.*$|\/\/.*$)/g;
-
+  CODE_TOKEN_REGEX.lastIndex = 0;
   const parts: React.ReactNode[] = [];
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let k = 0;
 
-  while ((match = tokenRegex.exec(line)) !== null) {
+  while ((match = CODE_TOKEN_REGEX.exec(line)) !== null) {
     if (match.index > lastIdx) {
       parts.push(line.slice(lastIdx, match.index));
     }
@@ -75,8 +91,14 @@ function highlightCodeLine(line: string, lang: string): React.ReactNode {
     if (tok.startsWith("#") || tok.startsWith("//")) cls = "tok-comment";
     else if (tok.startsWith('"') || tok.startsWith("'")) cls = "tok-string";
     else if (tok.startsWith(":")) cls = "tok-symbol";
-    else if (/^\d/.test(tok)) cls = "tok-number";
-    else if (tok === "true" || tok === "false" || tok === "nil" || tok === "null" || tok === "undefined") {
+    else if (tok.charCodeAt(0) >= 48 && tok.charCodeAt(0) <= 57) cls = "tok-number";
+    else if (
+      tok === "true" ||
+      tok === "false" ||
+      tok === "nil" ||
+      tok === "null" ||
+      tok === "undefined"
+    ) {
       cls = "tok-bool";
     } else {
       cls = "tok-keyword";
@@ -96,17 +118,42 @@ function highlightCodeLine(line: string, lang: string): React.ReactNode {
   return parts.length > 0 ? parts : " ";
 }
 
-const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => {
+const CodeBlock: React.FC<{ lang: string; code: string }> = React.memo(({ lang, code }) => {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const displayLang = lang.trim() || "text";
-  const trimmedCode = code.replace(/\n$/, "");
-  const lines = trimmedCode.split("\n");
+  const trimmedCode = useMemo(() => code.replace(/\n$/, ""), [code]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Memoize highlighted code lines so clicking "Copy" is O(1) and never re-tokenizes code
+  const renderedLines = useMemo(() => {
+    const lower = displayLang.toLowerCase();
+    const lines = trimmedCode.split("\n");
+    return lines.map((ln, idx) => (
+      <div key={idx} className="md-code-line">
+        {highlightCodeLine(ln, lower)}
+      </div>
+    ));
+  }, [trimmedCode, displayLang]);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(trimmedCode);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1600);
     } catch {
       // ignore clipboard errors
     }
@@ -122,26 +169,20 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => 
         </button>
       </div>
       <pre className="md-code-pre">
-        <code>
-          {lines.map((ln, idx) => (
-            <div key={idx} className="md-code-line">
-              {highlightCodeLine(ln, displayLang)}
-            </div>
-          ))}
-        </code>
+        <code>{renderedLines}</code>
       </pre>
     </div>
   );
-};
+});
 
 function renderInline(
   text: string,
   workspaceDir: string,
-  onOpenFile: (absPath: string, line?: number) => void
+  onOpenFile: (absPath: string, line?: number) => void,
+  depth = 0
 ): React.ReactNode[] {
-  // Matches: [label](url), `inline code`, **bold**, ~~strike~~, *italic*, @[path:L10]
-  const inlineRegex =
-    /(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|@\[[^\]]+\])/g;
+  // Note: recursive call inside **bold** needs its own RegExp instance (only for bold nesting)
+  const inlineRegex = new RegExp(INLINE_MD_SOURCE, "g");
 
   const nodes: React.ReactNode[] = [];
   let lastIdx = 0;
@@ -226,7 +267,9 @@ function renderInline(
     } else if (tok.startsWith("**")) {
       nodes.push(
         <strong key={key++} className="md-strong">
-          {renderInline(tok.slice(2, -2), workspaceDir, onOpenFile)}
+          {depth < 2
+            ? renderInline(tok.slice(2, -2), workspaceDir, onOpenFile, depth + 1)
+            : tok.slice(2, -2)}
         </strong>
       );
     } else if (tok.startsWith("~~")) {
@@ -252,12 +295,18 @@ function renderInline(
   return nodes;
 }
 
-export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
-  text,
-  workspaceDir,
-  onOpenFile,
-}) => {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+function isGfmTableSeparator(line: string): boolean {
+  if (!line.includes("|")) return false;
+  const trimmed = line.trim();
+  return /^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed);
+}
+
+const MarkdownBlock: React.FC<{
+  raw: string;
+  workspaceDir: string;
+  onOpenFile: (absPath: string, line?: number) => void;
+}> = React.memo(({ raw, workspaceDir, onOpenFile }) => {
+  const lines = raw.split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
   let blockKey = 0;
@@ -274,25 +323,22 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
         codeLines.push(lines[i]);
         i++;
       }
-      if (i < lines.length) i++; // consume closing ```
+      if (i < lines.length) i++;
       blocks.push(<CodeBlock key={blockKey++} lang={lang} code={codeLines.join("\n")} />);
       continue;
     }
 
-    // Blank line
     if (!line.trim()) {
       i++;
       continue;
     }
 
-    // Horizontal rule
     if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
       blocks.push(<hr key={blockKey++} className="md-hr" />);
       i++;
       continue;
     }
 
-    // Heading (# .. ######) — allow empty heading text (e.g. "## " while streaming)
     const headingMatch = line.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
       const level = Math.min(headingMatch[1].length, 4);
@@ -309,12 +355,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
       continue;
     }
 
-    // GFM Table (header | separator | rows)
-    if (
-      line.includes("|") &&
-      i + 1 < lines.length &&
-      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
-    ) {
+    if (line.includes("|") && i + 1 < lines.length && isGfmTableSeparator(lines[i + 1])) {
       const parseRow = (row: string) =>
         row
           .trim()
@@ -356,7 +397,6 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
       continue;
     }
 
-    // Blockquote
     if (line.trimStart().startsWith(">")) {
       const quoteLines: string[] = [];
       while (i < lines.length && lines[i].trimStart().startsWith(">")) {
@@ -373,7 +413,6 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
       continue;
     }
 
-    // Unordered list
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -390,7 +429,6 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
       continue;
     }
 
-    // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -407,7 +445,6 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
       continue;
     }
 
-    // Normal paragraph (group consecutive plain lines)
     const paraLines: string[] = [];
     while (
       i < lines.length &&
@@ -422,7 +459,6 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
       paraLines.push(lines[i]);
       i++;
     }
-    // Hard guard: guarantee forward progress so a malformed/partial line can never infinite-loop
     if (paraLines.length === 0) {
       paraLines.push(lines[i]);
       i++;
@@ -439,5 +475,64 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({
     );
   }
 
-  return <div className="md-root">{blocks}</div>;
+  return <>{blocks}</>;
 });
+
+/**
+ * Splits markdown into top-level fence-aware chunks separated by blank lines so completed
+ * paragraphs & code blocks remain memoized while only the trailing streaming chunk re-renders.
+ */
+function splitMarkdownChunks(text: string): string[] {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const chunks: string[] = [];
+  let cur: string[] = [];
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trimStart().startsWith("```")) {
+      if (!inFence && cur.length > 0) {
+        chunks.push(cur.join("\n"));
+        cur = [];
+      }
+      inFence = !inFence;
+      cur.push(line);
+      if (!inFence) {
+        chunks.push(cur.join("\n"));
+        cur = [];
+      }
+      continue;
+    }
+    if (!inFence && line.trim() === "") {
+      if (cur.length > 0) {
+        chunks.push(cur.join("\n"));
+        cur = [];
+      }
+      continue;
+    }
+    cur.push(line);
+  }
+  if (cur.length > 0) {
+    chunks.push(cur.join("\n"));
+  }
+  return chunks;
+}
+
+export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(
+  ({ text, workspaceDir, onOpenFile }) => {
+    const chunks = useMemo(() => splitMarkdownChunks(text), [text]);
+    return (
+      <div className="md-root">
+        {chunks.map((chunk, idx) => (
+          <MarkdownBlock
+            key={idx}
+            raw={chunk}
+            workspaceDir={workspaceDir}
+            onOpenFile={onOpenFile}
+          />
+        ))}
+      </div>
+    );
+  }
+);

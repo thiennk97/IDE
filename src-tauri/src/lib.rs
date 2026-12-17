@@ -92,6 +92,7 @@ pub fn run() {
                 app_handle.state::<AcpState>().kill_all_sync();
                 app_handle.state::<LspState>().kill_all_sync();
                 app_handle.state::<TerminalState>().kill_all_sync();
+                deps::kill_all_managed_pids_sync();
             }
         });
 }

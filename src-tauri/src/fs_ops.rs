@@ -2,14 +2,51 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::State;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::Mutex;
+
+const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_BINARY_FILE_BYTES: u64 = 60 * 1024 * 1024;
+const MAX_RG_LINE_BYTES: usize = 512 * 1024;
+
+fn read_file_capped(path: &Path, max_bytes: u64, err_too_large: &str) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(err_too_large.to_string());
+    }
+    Ok(buf)
+}
+
+fn spawn_and_reap(mut cmd: Command, err_prefix: &str) -> Result<(), String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{}: {}", err_prefix, e))?;
+    #[cfg(unix)]
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &mut child;
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub struct SearchState {
@@ -127,32 +164,35 @@ pub fn default_workspace_dir() -> String {
 }
 
 #[tauri::command]
-pub fn list_dir(path: String) -> Result<Vec<FileEntry>, String> {
-    let dir_path = Path::new(&path);
-    let read_dir = fs::read_dir(dir_path).map_err(|e| format!("Failed to read dir: {}", e))?;
+pub async fn list_dir(path: String) -> Result<Vec<FileEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        let dir_path = Path::new(&path);
+        let read_dir = fs::read_dir(dir_path).map_err(|e| format!("Failed to read dir: {}", e))?;
 
-    let mut entries: Vec<FileEntry> = Vec::new();
-    for entry in read_dir.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || name == ".DS_Store" {
-            continue;
+        let mut entries: Vec<FileEntry> = Vec::new();
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" || name == ".DS_Store" {
+                continue;
+            }
+            let full_path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => full_path.is_dir(),
+                Ok(ft) => ft.is_dir(),
+                Err(_) => full_path.is_dir(),
+            };
+            entries.push(FileEntry {
+                name,
+                path: full_path.to_string_lossy().to_string(),
+                is_dir,
+            });
         }
-        let full_path = entry.path();
-        let is_dir = full_path.is_dir();
-        entries.push(FileEntry {
-            name,
-            path: full_path.to_string_lossy().to_string(),
-            is_dir,
-        });
-    }
 
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
-
-    Ok(entries)
+        entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| format!("List dir failed: {}", e))?
 }
 
 #[tauri::command]
@@ -199,22 +239,26 @@ pub async fn list_workspace_files(
 }
 
 #[tauri::command]
-pub fn read_file_text(path: String) -> Result<FileContent, String> {
-    let p = Path::new(&path);
-    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
-    if metadata.len() > 10 * 1024 * 1024 {
-        return Err("File is larger than 10MB".to_string());
-    }
-    let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {}", path, e))?;
-    let content = String::from_utf8(bytes)
-        .map_err(|_| "Binary or non-UTF8 file cannot be opened as text".to_string())?;
-    let mtime = file_mtime_ms(p);
+pub async fn read_file_text(path: String) -> Result<FileContent, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+        if metadata.len() > MAX_TEXT_FILE_BYTES {
+            return Err("File is larger than 10MB".to_string());
+        }
+        let bytes = read_file_capped(p, MAX_TEXT_FILE_BYTES, "File is larger than 10MB")?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| "Binary or non-UTF8 file cannot be opened as text".to_string())?;
+        let mtime = file_mtime_ms(p);
 
-    Ok(FileContent {
-        path,
-        content,
-        mtime,
+        Ok(FileContent {
+            path,
+            content,
+            mtime,
+        })
     })
+    .await
+    .map_err(|e| format!("Read file failed: {}", e))?
 }
 
 fn encode_base64_bytes(bytes: &[u8]) -> String {
@@ -263,26 +307,36 @@ fn guess_image_mime(path: &Path) -> &'static str {
 }
 
 #[tauri::command]
-pub fn read_file_image(path: String) -> Result<ImageFileContent, String> {
-    let p = Path::new(&path);
-    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
-    let size_bytes = metadata.len();
-    if size_bytes > 25 * 1024 * 1024 {
-        return Err("Image file is larger than 25MB".to_string());
-    }
-    let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {}", path, e))?;
-    let mime_type = guess_image_mime(p).to_string();
-    let b64 = encode_base64_bytes(&bytes);
-    let data_url = format!("data:{};base64,{}", mime_type, b64);
-    let mtime = file_mtime_ms(p);
+pub async fn read_file_image(path: String) -> Result<ImageFileContent, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+        let size_bytes = metadata.len();
+        if size_bytes > MAX_IMAGE_FILE_BYTES {
+            return Err("Image file is larger than 25MB".to_string());
+        }
+        let bytes = read_file_capped(p, MAX_IMAGE_FILE_BYTES, "Image file is larger than 25MB")?;
+        let mime_type = guess_image_mime(p).to_string();
+        let b64 = encode_base64_bytes(&bytes);
+        drop(bytes);
+        let mut data_url = String::with_capacity(mime_type.len() + b64.len() + 16);
+        data_url.push_str("data:");
+        data_url.push_str(&mime_type);
+        data_url.push_str(";base64,");
+        data_url.push_str(&b64);
+        drop(b64);
+        let mtime = file_mtime_ms(p);
 
-    Ok(ImageFileContent {
-        path,
-        mime_type,
-        data_url,
-        size_bytes,
-        mtime,
+        Ok(ImageFileContent {
+            path,
+            mime_type,
+            data_url,
+            size_bytes,
+            mtime,
+        })
     })
+    .await
+    .map_err(|e| format!("Read image failed: {}", e))?
 }
 
 fn guess_media_mime_and_kind(path: &Path) -> (&'static str, &'static str) {
@@ -326,90 +380,104 @@ fn guess_media_mime_and_kind(path: &Path) -> (&'static str, &'static str) {
 }
 
 #[tauri::command]
-pub fn get_file_meta(path: String) -> Result<FileMetaInfo, String> {
-    let p = Path::new(&path);
-    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
-    let (mime, kind) = guess_media_mime_and_kind(p);
-    let mtime = file_mtime_ms(p);
-    Ok(FileMetaInfo {
-        path,
-        mime_type: mime.to_string(),
-        kind: kind.to_string(),
-        size_bytes: metadata.len(),
-        mtime,
+pub async fn get_file_meta(path: String) -> Result<FileMetaInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+        let (mime, kind) = guess_media_mime_and_kind(p);
+        let mtime = file_mtime_ms(p);
+        Ok(FileMetaInfo {
+            path,
+            mime_type: mime.to_string(),
+            kind: kind.to_string(),
+            size_bytes: metadata.len(),
+            mtime,
+        })
     })
+    .await
+    .map_err(|e| format!("Get file meta failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn read_file_binary_base64(path: String) -> Result<BinaryFileContent, String> {
-    let p = Path::new(&path);
-    let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
-    let size_bytes = metadata.len();
-    if size_bytes > 60 * 1024 * 1024 {
-        return Err("File is larger than 60MB for embedded preview".to_string());
-    }
-    let bytes = fs::read(p).map_err(|e| format!("Cannot read {}: {}", path, e))?;
-    let (mime, _) = guess_media_mime_and_kind(p);
-    let data_base64 = encode_base64_bytes(&bytes);
-    let mtime = file_mtime_ms(p);
-    Ok(BinaryFileContent {
-        path,
-        mime_type: mime.to_string(),
-        data_base64,
-        size_bytes,
-        mtime,
+pub async fn read_file_binary_base64(path: String) -> Result<BinaryFileContent, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let metadata = fs::metadata(p).map_err(|e| format!("Cannot stat {}: {}", path, e))?;
+        let size_bytes = metadata.len();
+        if size_bytes > MAX_BINARY_FILE_BYTES {
+            return Err("File is larger than 60MB for embedded preview".to_string());
+        }
+        let bytes = read_file_capped(
+            p,
+            MAX_BINARY_FILE_BYTES,
+            "File is larger than 60MB for embedded preview",
+        )?;
+        let (mime, _) = guess_media_mime_and_kind(p);
+        let data_base64 = encode_base64_bytes(&bytes);
+        drop(bytes);
+        let mtime = file_mtime_ms(p);
+        Ok(BinaryFileContent {
+            path,
+            mime_type: mime.to_string(),
+            data_base64,
+            size_bytes,
+            mtime,
+        })
     })
+    .await
+    .map_err(|e| format!("Read binary file failed: {}", e))?
 }
 
 #[tauri::command]
 pub fn open_with_default_app(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed opening file: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.arg(&path);
+        spawn_and_reap(cmd, "Failed opening file")
     }
     #[cfg(target_os = "windows")]
     {
         let win_path = path.replace('/', "\\");
-        Command::new("explorer.exe")
-            .arg(&win_path)
-            .spawn()
-            .map_err(|e| format!("Failed opening file: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("explorer.exe");
+        cmd.arg(&win_path);
+        spawn_and_reap(cmd, "Failed opening file")
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed opening file: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&path);
+        spawn_and_reap(cmd, "Failed opening file")
     }
 }
 
 #[tauri::command]
-pub fn write_file_text(path: String, content: String) -> Result<u64, String> {
-    let p = Path::new(&path);
-    // Preserve existing CRLF line endings on Windows/CRLF files so CodeMirror LF buffers
-    // don't cause phantom git diff changes when editing or rolling back lines.
-    let final_content = if !content.contains("\r\n") && p.is_file() {
-        let uses_crlf = fs::read(p)
-            .ok()
-            .map(|bytes| bytes.windows(2).any(|w| w == b"\r\n"))
-            .unwrap_or(false);
-        if uses_crlf {
-            content.replace('\n', "\r\n")
+pub async fn write_file_text(path: String, content: String) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        // Preserve existing CRLF line endings by sampling only the first 16KB (never read full file)
+        let final_content = if !content.contains("\r\n") && p.is_file() {
+            let uses_crlf = fs::File::open(p)
+                .ok()
+                .and_then(|mut f| {
+                    let mut sample = [0u8; 16 * 1024];
+                    let n = f.read(&mut sample).ok()?;
+                    Some(sample[..n].windows(2).any(|w| w == b"\r\n"))
+                })
+                .unwrap_or(false);
+            if uses_crlf {
+                content.replace('\n', "\r\n")
+            } else {
+                content
+            }
         } else {
             content
-        }
-    } else {
-        content
-    };
-    fs::write(p, final_content).map_err(|e| format!("Cannot write {}: {}", path, e))?;
-    Ok(file_mtime_ms(p))
+        };
+        fs::write(p, final_content).map_err(|e| format!("Cannot write {}: {}", path, e))?;
+        Ok(file_mtime_ms(p))
+    })
+    .await
+    .map_err(|e| format!("Write file failed: {}", e))?
 }
 
 #[tauri::command]
@@ -452,44 +520,41 @@ pub fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn delete_path(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
-        return Ok(());
-    }
-    if p.is_dir() {
-        fs::remove_dir_all(p).map_err(|e| format!("Cannot delete folder: {}", e))
-    } else {
-        fs::remove_file(p).map_err(|e| format!("Cannot delete file: {}", e))
-    }
+pub async fn delete_path(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        if !p.exists() {
+            return Ok(());
+        }
+        if p.is_dir() {
+            fs::remove_dir_all(p).map_err(|e| format!("Cannot delete folder: {}", e))
+        } else {
+            fs::remove_file(p).map_err(|e| format!("Cannot delete file: {}", e))
+        }
+    })
+    .await
+    .map_err(|e| format!("Delete path failed: {}", e))?
 }
 
 #[tauri::command]
 pub fn reveal_in_finder(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-R", &path])
-            .spawn()
-            .map_err(|e| format!("Failed opening Finder: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.args(["-R", &path]);
+        spawn_and_reap(cmd, "Failed opening Finder")
     }
     #[cfg(target_os = "windows")]
     {
         let win_path = path.replace('/', "\\");
         let p = Path::new(&win_path);
+        let mut cmd = Command::new("explorer.exe");
         if p.is_dir() {
-            Command::new("explorer.exe")
-                .arg(&win_path)
-                .spawn()
-                .map_err(|e| format!("Failed opening Explorer: {}", e))?;
+            cmd.arg(&win_path);
         } else {
-            Command::new("explorer.exe")
-                .arg(format!("/select,{}", win_path))
-                .spawn()
-                .map_err(|e| format!("Failed opening Explorer: {}", e))?;
+            cmd.arg(format!("/select,{}", win_path));
         }
-        Ok(())
+        spawn_and_reap(cmd, "Failed opening Explorer")
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -498,11 +563,9 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
             .unwrap_or_else(|| Path::new(&path))
             .to_string_lossy()
             .to_string();
-        Command::new("xdg-open")
-            .arg(target)
-            .spawn()
-            .map_err(|e| format!("Failed opening file manager: {}", e))?;
-        Ok(())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(target);
+        spawn_and_reap(cmd, "Failed opening file manager")
     }
 }
 
@@ -546,11 +609,12 @@ pub async fn search_workspace(
 
     // Cancel any in-flight search immediately so rapid typing stays 60fps
     let my_gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    {
+    let old_pid = {
         let mut pid_guard = state.active_pid.lock().await;
-        if let Some(old_pid) = pid_guard.take() {
-            crate::deps::kill_pid(old_pid, true);
-        }
+        pid_guard.take()
+    };
+    if let Some(pid) = old_pid {
+        crate::deps::kill_pid_async(pid, true).await;
     }
 
     let limit = max_matches.unwrap_or(200);
@@ -615,19 +679,43 @@ pub async fn search_workspace(
         .arg(&query)
         .arg(&root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute ripgrep: {}", e))?;
 
-    if let Some(pid) = child.id() {
-        let mut pid_guard = state.active_pid.lock().await;
-        *pid_guard = Some(pid);
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        crate::deps::register_managed_pid(pid);
+        let stale = {
+            let mut pid_guard = state.active_pid.lock().await;
+            if state.generation.load(Ordering::SeqCst) != my_gen {
+                true
+            } else {
+                *pid_guard = Some(pid);
+                false
+            }
+        };
+        if stale {
+            crate::deps::kill_pid_async(pid, true).await;
+            let _ = child.kill().await;
+            return Ok(SearchResponse {
+                query,
+                total_matches: 0,
+                total_files: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                truncated: false,
+                cancelled: true,
+                groups: Vec::new(),
+            });
+        }
     }
 
     let stdout = child.stdout.take().ok_or("Failed to read ripgrep stdout")?;
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::with_capacity(4096);
 
     let root_path = Path::new(&root);
     let mut groups: Vec<SearchFileGroup> = Vec::new();
@@ -636,7 +724,9 @@ pub async fn search_workspace(
     let mut truncated = false;
     let mut cancelled = false;
 
-    while let Ok(Some(line)) = reader.next_line().await {
+    while let Ok(Some(line)) =
+        crate::deps::read_bounded_line(&mut reader, &mut line_buf, MAX_RG_LINE_BYTES).await
+    {
         if state.generation.load(Ordering::SeqCst) != my_gen {
             cancelled = true;
             let _ = child.kill().await;
@@ -669,6 +759,7 @@ pub async fn search_workspace(
                 .as_array()
                 .map(|arr| {
                     arr.iter()
+                        .take(40)
                         .filter_map(|s| {
                             let start_b = s["start"].as_u64()? as usize;
                             let end_b = s["end"].as_u64()? as usize;
@@ -711,6 +802,11 @@ pub async fn search_workspace(
                     last.ranges = ranges;
                     group.match_count += 1;
                     total_matches += 1;
+                    if total_matches >= limit {
+                        truncated = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
                 }
                 continue;
             }
@@ -735,6 +831,9 @@ pub async fn search_workspace(
     }
 
     let _ = child.wait().await;
+    if let Some(pid) = child_pid {
+        crate::deps::unregister_managed_pid(pid);
+    }
     {
         let mut pid_guard = state.active_pid.lock().await;
         if state.generation.load(Ordering::SeqCst) == my_gen {
@@ -796,10 +895,11 @@ pub async fn find_symbol_definitions(
 
     let mut cmd = AsyncCommand::new(resolve_rg());
     crate::deps::configure_tokio_command(&mut cmd);
-    let output = cmd
-        .env("PATH", crate::deps::build_enriched_path())
+    cmd.env("PATH", crate::deps::build_enriched_path())
         .arg("--json")
         .arg("--mmap")
+        .arg("--max-count")
+        .arg("10")
         .arg("--max-columns")
         .arg("240")
         .arg("--max-filesize")
@@ -823,19 +923,43 @@ pub async fn find_symbol_definitions(
         .arg("--")
         .arg(&pattern)
         .arg(&root)
-        .output()
-        .await
-        .map_err(|e| format!("Definition search failed: {}", e))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Definition search failed: {}", e))?;
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        crate::deps::register_managed_pid(pid);
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Failed to read ripgrep stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::with_capacity(4096);
     let root_path = Path::new(&root);
     let mut defs = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
 
-    for line in stdout.lines() {
-        if defs.len() >= 30 {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill().await;
             break;
         }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        let line_res = tokio::time::timeout(
+            remaining,
+            crate::deps::read_bounded_line(&mut reader, &mut line_buf, MAX_RG_LINE_BYTES),
+        )
+        .await;
+        let Ok(Ok(Some(line))) = line_res else {
+            break;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         if val.get("type").and_then(|v| v.as_str()) != Some("match") {
@@ -860,43 +984,56 @@ pub async fn find_symbol_definitions(
             line: line_num,
             text,
         });
+        if defs.len() >= 30 {
+            let _ = child.kill().await;
+            break;
+        }
+    }
+
+    let _ = child.wait().await;
+    if let Some(pid) = child_pid {
+        crate::deps::unregister_managed_pid(pid);
     }
 
     Ok(defs)
 }
 
 #[tauri::command]
-pub fn get_git_status(root: String) -> Result<GitStatusSummary, String> {
-    let mut cmd = Command::new("git");
-    crate::deps::configure_std_command(&mut cmd);
-    let output = cmd
-        .env("PATH", crate::deps::build_enriched_path())
-        .args(["status", "--short", "--branch"])
-        .current_dir(&root)
-        .output()
-        .map_err(|e| format!("git status failed: {}", e))?;
+pub async fn get_git_status(root: String) -> Result<GitStatusSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new("git");
+        crate::deps::configure_std_command(&mut cmd);
+        let output = cmd
+            .env("PATH", crate::deps::build_enriched_path())
+            .args(["status", "--short", "--branch"])
+            .current_dir(&root)
+            .output()
+            .map_err(|e| format!("git status failed: {}", e))?;
 
-    if !output.status.success() {
-        return Ok(GitStatusSummary {
-            branch: String::new(),
-            changed_count: 0,
-        });
-    }
+        if !output.status.success() {
+            return Ok(GitStatusSummary {
+                branch: String::new(),
+                changed_count: 0,
+            });
+        }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout.lines();
-    let header = lines.next().unwrap_or("");
-    let branch = header
-        .strip_prefix("## ")
-        .unwrap_or("")
-        .split("...")
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let changed_count = lines.filter(|l| !l.trim().is_empty()).count();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout.lines();
+        let header = lines.next().unwrap_or("");
+        let branch = header
+            .strip_prefix("## ")
+            .unwrap_or("")
+            .split("...")
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let changed_count = lines.filter(|l| !l.trim().is_empty()).count();
 
-    Ok(GitStatusSummary {
-        branch,
-        changed_count,
+        Ok(GitStatusSummary {
+            branch,
+            changed_count,
+        })
     })
+    .await
+    .map_err(|e| format!("git status task failed: {}", e))?
 }

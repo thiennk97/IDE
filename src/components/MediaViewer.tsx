@@ -70,7 +70,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
 
   const assetUrl = useMemo(() => {
-    if (kind === "video" || kind === "audio") {
+    if (kind === "video" || kind === "audio" || kind === "pdf" || kind === "font") {
       const base = convertFileSrc(path);
       return version > 1 ? `${base}?v=${version}` : base;
     }
@@ -89,7 +89,24 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     }
   }, [playbackRate]);
 
-  // Load PDF as Blob URL (renders natively in both Windows WebView2 & macOS WKWebView)
+  // Teardown <video>/<audio> decoder buffers on file/kind/version change or unmount
+  useEffect(() => {
+    if (kind !== "video" && kind !== "audio") return;
+    const el = mediaRef.current;
+    return () => {
+      const target = el ?? mediaRef.current;
+      if (!target) return;
+      try {
+        target.pause();
+        target.removeAttribute("src");
+        target.load();
+      } catch {
+        // ignore
+      }
+    };
+  }, [path, kind, version, error]);
+
+  // Load PDF as Blob URL via asset protocol (with base64 fallback)
   useEffect(() => {
     if (kind !== "pdf") {
       setPdfBlobUrl(null);
@@ -97,17 +114,36 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     }
     let cancelled = false;
     let createdUrl: string | null = null;
+    const controller = new AbortController();
+    setPdfBlobUrl(null);
     setLoading(true);
     setError(null);
 
-    void readFileBinaryBase64(path)
-      .then((res) => {
+    const loadPdf = async () => {
+      let blob: Blob;
+      try {
+        const resp = await fetch(assetUrl, { signal: controller.signal });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const rawBlob = await resp.blob();
+        blob =
+          rawBlob.type === "application/pdf"
+            ? rawBlob
+            : new Blob([rawBlob], { type: "application/pdf" });
+      } catch {
+        if (cancelled || controller.signal.aborted) return;
+        const res = await readFileBinaryBase64(path);
         if (cancelled) return;
         const bytes = base64ToUint8Array(res.dataBase64);
-        const blob = new Blob([bytes], { type: "application/pdf" });
-        createdUrl = URL.createObjectURL(blob);
-        setPdfBlobUrl(createdUrl);
-      })
+        blob = new Blob([bytes], { type: "application/pdf" });
+      }
+      if (cancelled) return;
+      createdUrl = URL.createObjectURL(blob);
+      setPdfBlobUrl(createdUrl);
+    };
+
+    void loadPdf()
       .catch((err) => {
         if (!cancelled) setError(String(err));
       })
@@ -117,11 +153,12 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
 
     return () => {
       cancelled = true;
+      controller.abort();
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [path, kind, version]);
+  }, [path, kind, version, assetUrl]);
 
-  // Load Font via FontFace API for live interactive preview
+  // Load Font via asset protocol + FontFace API (with base64 fallback)
   useEffect(() => {
     if (kind !== "font") {
       setFontFamilyName(null);
@@ -129,20 +166,36 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     }
     let cancelled = false;
     let loadedFace: FontFace | null = null;
+    const controller = new AbortController();
+    setFontFamilyName(null);
     setLoading(true);
     setError(null);
 
-    void readFileBinaryBase64(path)
-      .then(async (res) => {
+    const loadFont = async () => {
+      let source: ArrayBuffer | Uint8Array<ArrayBuffer>;
+      try {
+        const resp = await fetch(assetUrl, { signal: controller.signal });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        source = await resp.arrayBuffer();
+      } catch {
+        if (cancelled || controller.signal.aborted) return;
+        const res = await readFileBinaryBase64(path);
         if (cancelled) return;
-        const bytes = base64ToUint8Array(res.dataBase64);
-        const fam = `mb-preview-font-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const face = new FontFace(fam, bytes);
-        loadedFace = await face.load();
-        if (cancelled) return;
-        document.fonts.add(loadedFace);
-        setFontFamilyName(fam);
-      })
+        source = base64ToUint8Array(res.dataBase64);
+      }
+      if (cancelled) return;
+      const fam = `mb-preview-font-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const face = new FontFace(fam, source);
+      const readyFace = await face.load();
+      if (cancelled) return;
+      loadedFace = readyFace;
+      document.fonts.add(loadedFace);
+      setFontFamilyName(fam);
+    };
+
+    void loadFont()
       .catch((err) => {
         if (!cancelled) setError(String(err));
       })
@@ -152,6 +205,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
 
     return () => {
       cancelled = true;
+      controller.abort();
       if (loadedFace) {
         try {
           document.fonts.delete(loadedFace);
@@ -160,7 +214,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
         }
       }
     };
-  }, [path, kind, version]);
+  }, [path, kind, version, assetUrl]);
 
   const handleOpenExternal = () => {
     void openWithDefaultApp(path).catch((err) => setError(String(err)));
@@ -286,6 +340,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
         ) : kind === "video" ? (
           <div className="media-video-stage">
             <video
+              key={`${path}:${version}`}
               ref={(el) => {
                 mediaRef.current = el;
               }}
@@ -317,6 +372,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
               {extLabel} • {formatBytes(sizeBytes)}
             </div>
             <audio
+              key={`${path}:${version}`}
               ref={(el) => {
                 mediaRef.current = el;
               }}

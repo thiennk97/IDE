@@ -12,10 +12,8 @@ interface QuickOpenModalProps {
   onOpenFile: (absPath: string, line?: number) => void;
 }
 
-function fuzzyScore(query: string, target: string): number {
-  if (!query) return 1;
-  const q = query.toLowerCase();
-  const t = target.toLowerCase();
+function fuzzyScoreLower(q: string, t: string): number {
+  if (!q) return 1;
   let qi = 0;
   let score = 0;
   let streak = 0;
@@ -49,12 +47,17 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setInput("");
-      setSelectedIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
-    }
+    if (!open) return;
+    setInput("");
+    setSelectedIdx(0);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
+    return () => window.clearTimeout(timer);
   }, [open]);
+
+  const indexedFiles = useMemo(
+    () => files.map((f) => ({ f, lower: f.toLowerCase() })),
+    [files]
+  );
 
   const { fileQuery, targetLine } = useMemo(() => {
     const parts = input.split(":");
@@ -66,14 +69,20 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   }, [input]);
 
   const filtered = useMemo(() => {
+    if (!open) return [];
     if (!fileQuery) return files.slice(0, 40);
-    return files
-      .map((f) => ({ f, score: fuzzyScore(fileQuery, f) }))
-      .filter((x) => x.score >= 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 40)
-      .map((x) => x.f);
-  }, [files, fileQuery]);
+    const qLower = fileQuery.toLowerCase();
+    const matches: { f: string; score: number }[] = [];
+    for (let i = 0; i < indexedFiles.length; i++) {
+      const item = indexedFiles[i];
+      const score = fuzzyScoreLower(qLower, item.lower);
+      if (score >= 0) {
+        matches.push({ f: item.f, score });
+      }
+    }
+    matches.sort((a, b) => b.score - a.score);
+    return matches.slice(0, 40).map((x) => x.f);
+  }, [open, files, indexedFiles, fileQuery]);
 
   useEffect(() => {
     setSelectedIdx(0);

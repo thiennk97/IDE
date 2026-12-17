@@ -5,11 +5,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
+
+const MAX_ACP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ACP_LOG_LINE_BYTES: usize = 64 * 1024;
+const MAX_JSONL_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JSONL_REPLAY_LINES: usize = 4_000;
+const MAX_AGY_WORKERS: usize = 8;
+const MAX_INLINE_IMAGES: usize = 10;
+const MAX_INLINE_IMAGE_B64_LEN: usize = 28 * 1024 * 1024; // ~20MB raw
+const RPC_CONTROL_TIMEOUT_SECS: u64 = 45;
+const CLI_ONESHOT_TIMEOUT_SECS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,6 +125,7 @@ struct ActiveCodexTurn {
 }
 
 struct AgyWorker {
+    pid: Option<u32>,
     child: Mutex<Option<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -166,6 +177,11 @@ impl AgyWorker {
             .spawn()
             .map_err(|e| format!("Failed to launch '{} acp': {}", agy_bin, e))?;
 
+        let child_pid = child.id();
+        if let Some(pid) = child_pid {
+            crate::deps::register_managed_pid(pid);
+        }
+
         let stdin = Arc::new(Mutex::new(
             child.stdin.take().ok_or("Failed to open ACP stdin")?,
         ));
@@ -184,8 +200,11 @@ impl AgyWorker {
         let reader_tag = Arc::clone(&session_tag);
         let reader_app = app.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::with_capacity(4096);
+            while let Ok(Some(line)) =
+                crate::deps::read_bounded_line(&mut reader, &mut line_buf, MAX_ACP_LINE_BYTES).await
+            {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -246,7 +265,16 @@ impl AgyWorker {
                     _ => {}
                 }
             }
-            if !reader_closed.load(Ordering::SeqCst) {
+            // Mark worker closed & unblock all pending callers immediately
+            let was_closed = reader_closed.swap(true, Ordering::SeqCst);
+            {
+                let mut map = reader_pending.lock().await;
+                map.clear();
+            }
+            if let Some(pid) = child_pid {
+                crate::deps::unregister_managed_pid(pid);
+            }
+            if !was_closed {
                 let sid = reader_tag.lock().await.clone();
                 let payload = match sid {
                     Some(s) => json!({ "provider": "antigravity", "sessionId": s }),
@@ -256,15 +284,14 @@ impl AgyWorker {
             }
         });
 
-        // Drain stderr silently so child never blocks
-        if let Some(stderr) = stderr {
+        // Drain stderr silently so child never blocks (binary-safe, zero line allocation)
+        if let Some(mut stderr) = stderr {
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(_)) = lines.next_line().await {}
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             });
         }
 
-        let init_res = send_request(
+        let init_res = send_request_with_timeout(
             &stdin,
             &pending,
             1,
@@ -277,8 +304,21 @@ impl AgyWorker {
                     "version": "0.1.0"
                 }
             }),
+            Some(Duration::from_secs(RPC_CONTROL_TIMEOUT_SECS)),
         )
-        .await?;
+        .await;
+
+        let init_res = match init_res {
+            Ok(v) => v,
+            Err(e) => {
+                closed.store(true, Ordering::SeqCst);
+                if let Some(pid) = child_pid {
+                    crate::deps::kill_pid_async(pid, true).await;
+                }
+                let _ = child.kill().await;
+                return Err(e);
+            }
+        };
 
         let agent_name = init_res["agentInfo"]["name"]
             .as_str()
@@ -290,6 +330,7 @@ impl AgyWorker {
             .to_string();
 
         let worker = Arc::new(Self {
+            pid: child_pid,
             child: Mutex::new(Some(child)),
             stdin,
             pending,
@@ -304,7 +345,12 @@ impl AgyWorker {
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        send_request(&self.stdin, &self.pending, id, method, params).await
+        let timeout = if method == "session/prompt" {
+            None
+        } else {
+            Some(Duration::from_secs(RPC_CONTROL_TIMEOUT_SECS))
+        };
+        send_request_with_timeout(&self.stdin, &self.pending, id, method, params, timeout).await
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -327,6 +373,12 @@ impl AgyWorker {
 
     fn kill_sync(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.clear();
+        }
+        if let Some(pid) = self.pid {
+            crate::deps::kill_pid(pid, true);
+        }
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut c) = guard.take() {
                 let _ = c.start_kill();
@@ -336,6 +388,13 @@ impl AgyWorker {
 
     async fn kill_async(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        {
+            let mut map = self.pending.lock().await;
+            map.clear();
+        }
+        if let Some(pid) = self.pid {
+            crate::deps::kill_pid_async(pid, true).await;
+        }
         let mut guard = self.child.lock().await;
         if let Some(mut c) = guard.take() {
             let _ = c.kill().await;
@@ -343,8 +402,51 @@ impl AgyWorker {
     }
 }
 
+async fn insert_agy_worker_capped(
+    agy_workers: &Arc<Mutex<HashMap<String, Arc<AgyWorker>>>>,
+    session_id: String,
+    worker: Arc<AgyWorker>,
+) {
+    let mut to_kill: Vec<Arc<AgyWorker>> = Vec::new();
+    {
+        let mut map = agy_workers.lock().await;
+        // Prune dead workers first
+        let dead_keys: Vec<String> = map
+            .iter()
+            .filter(|(_, w)| w.closed.load(Ordering::SeqCst))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in dead_keys {
+            if let Some(w) = map.remove(&k) {
+                to_kill.push(w);
+            }
+        }
+        if let Some(old) = map.insert(session_id.clone(), worker) {
+            to_kill.push(old);
+        }
+        // Evict idle workers if exceeding pool cap
+        while map.len() > MAX_AGY_WORKERS {
+            let candidate = map
+                .iter()
+                .find(|(k, w)| **k != session_id && w.is_idle())
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = candidate {
+                if let Some(w) = map.remove(&evict_key) {
+                    to_kill.push(w);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    for w in to_kill {
+        w.kill_async().await;
+    }
+}
+
 struct AcpProcess {
     provider: AgentProvider,
+    child_pid: Option<u32>,
     child: Option<Child>,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -426,17 +528,33 @@ impl AcpProcess {
     }
 
     async fn shutdown_async(mut self) {
+        {
+            let mut map = self.pending.lock().await;
+            map.clear();
+        }
+        if let Some(pid) = self.child_pid.take() {
+            crate::deps::kill_pid_async(pid, true).await;
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
         }
         self.kill_agy_workers_async().await;
-        let mut pids = self.claude_active_pids.lock().await;
-        for (_, pid) in pids.drain() {
-            crate::deps::kill_pid(pid, false);
+        let active_pids: Vec<u32> = {
+            let mut pids = self.claude_active_pids.lock().await;
+            pids.drain().map(|(_, pid)| pid).collect()
+        };
+        for pid in active_pids {
+            crate::deps::kill_pid_async(pid, false).await;
         }
     }
 
     fn shutdown_sync(mut self) {
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.clear();
+        }
+        if let Some(pid) = self.child_pid.take() {
+            crate::deps::kill_pid(pid, true);
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
@@ -802,6 +920,145 @@ fn describe_claude_tool(name: &str, input: &Value) -> (String, String) {
     (title, kind.to_string())
 }
 
+fn read_bounded_line_sync<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut total_read = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if total_read == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(available.len());
+                buf.extend_from_slice(&available[..take]);
+            }
+            let len = available.len();
+            total_read += len;
+            reader.consume(len);
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+struct StreamDeltaCoalescer {
+    app: AppHandle,
+    session_id: String,
+    kind: &'static str,
+    buf: String,
+    last_flush: Instant,
+}
+
+impl StreamDeltaCoalescer {
+    fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            session_id: String::new(),
+            kind: "",
+            buf: String::new(),
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, session_id: &str, kind: &'static str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.buf.is_empty() && (self.session_id != session_id || self.kind != kind) {
+            self.flush();
+        }
+        if self.buf.is_empty() {
+            self.session_id.clear();
+            self.session_id.push_str(session_id);
+            self.kind = kind;
+            self.last_flush = Instant::now();
+        }
+        self.buf.push_str(text);
+        if self.buf.len() >= 4096 || self.last_flush.elapsed() >= Duration::from_millis(24) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.buf);
+        emit_acp_chunk(
+            &self.app,
+            &self.session_id,
+            json!({
+                "sessionUpdate": self.kind,
+                "content": { "type": "text", "text": text }
+            }),
+        );
+        self.last_flush = Instant::now();
+    }
+}
+
+struct TempFilesGuard(Vec<PathBuf>);
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for f in self.0.drain(..) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+async fn run_cmd_output_timeout(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    cmd.kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed running {}: {}", label, e))?;
+    let pid = child.id();
+    if let Some(p) = pid {
+        crate::deps::register_managed_pid(p);
+    }
+    let res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+    match res {
+        Ok(Ok(out)) => {
+            if let Some(p) = pid {
+                crate::deps::unregister_managed_pid(p);
+            }
+            Ok(out)
+        }
+        Ok(Err(e)) => {
+            if let Some(p) = pid {
+                crate::deps::kill_pid_async(p, true).await;
+            }
+            Err(format!("Failed waiting for {}: {}", label, e))
+        }
+        Err(_) => {
+            if let Some(p) = pid {
+                crate::deps::kill_pid_async(p, true).await;
+            }
+            Err(format!("Timed out running {}", label))
+        }
+    }
+}
+
 fn list_claude_sessions(workspace_dir: Option<&str>) -> Vec<AcpSessionSummary> {
     let dirs = find_claude_project_dirs(workspace_dir);
     let mut sessions = Vec::new();
@@ -844,12 +1101,17 @@ fn list_claude_sessions(workspace_dir: Option<&str>) -> Vec<AcpSessionSummary> {
             let Ok(file) = std::fs::File::open(&path) else {
                 continue;
             };
-            let reader = std::io::BufReader::new(file);
+            let mut reader = std::io::BufReader::new(file);
             let mut title = String::new();
             let mut cwd = workspace_dir.unwrap_or("").to_string();
+            let mut line_buf = Vec::with_capacity(4096);
 
-            use std::io::BufRead;
-            for line in reader.lines().take(80).flatten() {
+            for _ in 0..80 {
+                let Ok(Some(line)) =
+                    read_bounded_line_sync(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
+                else {
+                    break;
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -920,11 +1182,16 @@ fn replay_claude_session_file(
 ) -> Option<String> {
     let path = find_claude_session_file(workspace_dir, session_id)?;
     let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file);
     let mut last_model: Option<String> = None;
+    let mut line_buf = Vec::with_capacity(4096);
 
-    use std::io::BufRead;
-    for line in reader.lines().flatten() {
+    for _ in 0..MAX_JSONL_REPLAY_LINES {
+        let Ok(Some(line)) =
+            read_bounded_line_sync(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
+        else {
+            break;
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -1061,18 +1328,48 @@ async fn send_raw(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) -> Result<(),
     Ok(())
 }
 
-async fn send_request(
+struct PendingRequestGuard {
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    id: u64,
+    active: bool,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let id = self.id;
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.remove(&id);
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
+        tokio::spawn(async move {
+            let mut map = pending.lock().await;
+            map.remove(&id);
+        });
+    }
+}
+
+async fn send_request_with_timeout(
     stdin: &Arc<Mutex<ChildStdin>>,
     pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     id: u64,
     method: &str,
     params: Value,
+    timeout: Option<Duration>,
 ) -> Result<Value, String> {
     let (tx, rx) = oneshot::channel();
     {
         let mut map = pending.lock().await;
         map.insert(id, tx);
     }
+    let mut guard = PendingRequestGuard {
+        pending: Arc::clone(pending),
+        id,
+        active: true,
+    };
 
     let req = json!({
         "jsonrpc": "2.0",
@@ -1084,12 +1381,38 @@ async fn send_request(
     if let Err(err) = send_raw(stdin, &req).await {
         let mut map = pending.lock().await;
         map.remove(&id);
+        guard.active = false;
         return Err(err);
     }
 
-    let resp = rx
-        .await
-        .map_err(|_| "Agent server closed before responding".to_string())?;
+    let resp = match timeout {
+        Some(dur) => match tokio::time::timeout(dur, rx).await {
+            Ok(Ok(v)) => {
+                guard.active = false;
+                v
+            }
+            Ok(Err(_)) => {
+                guard.active = false;
+                return Err("Agent server closed before responding".to_string());
+            }
+            Err(_) => {
+                let mut map = pending.lock().await;
+                map.remove(&id);
+                guard.active = false;
+                return Err(format!("Agent request '{}' timed out", method));
+            }
+        },
+        None => match rx.await {
+            Ok(v) => {
+                guard.active = false;
+                v
+            }
+            Err(_) => {
+                guard.active = false;
+                return Err("Agent server closed before responding".to_string());
+            }
+        },
+    };
 
     if let Some(err) = resp.get("error") {
         let msg = err
@@ -1100,6 +1423,24 @@ async fn send_request(
     }
 
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn send_request(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    send_request_with_timeout(
+        stdin,
+        pending,
+        id,
+        method,
+        params,
+        Some(Duration::from_secs(RPC_CONTROL_TIMEOUT_SECS)),
+    )
+    .await
 }
 
 fn parse_session_info(result: &Value, agent_name: &str, agent_version: &str) -> AcpSessionInfo {
@@ -1193,11 +1534,7 @@ fn describe_codex_item(item: &Value) -> Option<(String, String, String, String)>
     match item_type {
         "commandExecution" => {
             let cmd = item["command"].as_str().unwrap_or("shell command");
-            let short = if cmd.len() > 72 {
-                format!("{}…", &cmd[..72])
-            } else {
-                cmd.to_string()
-            };
+            let short = truncate_chars(cmd, 72);
             Some((id, format!("Run: {}", short), mapped_status, "execute".to_string()))
         }
         "fileChange" => {
@@ -1362,7 +1699,7 @@ async fn start_antigravity_acp(
     let (worker, agent_name, agent_version) =
         AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
 
-    let sess_res = worker
+    let sess_res = match worker
         .request(
             "session/new",
             json!({
@@ -1370,24 +1707,33 @@ async fn start_antigravity_acp(
                 "mcpServers": []
             }),
         )
-        .await?;
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            worker.kill_async().await;
+            return Err(e);
+        }
+    };
 
     let info = parse_session_info(&sess_res, &agent_name, &agent_version);
+    let agy_workers = Arc::new(Mutex::new(HashMap::new()));
+    let agy_control_worker = Arc::new(Mutex::new(None));
     if !info.session_id.is_empty() {
         worker.set_session_tag(info.session_id.clone()).await;
-    }
-
-    let agy_workers = Arc::new(Mutex::new(HashMap::new()));
-    if !info.session_id.is_empty() {
         let mut map = agy_workers.lock().await;
-        map.insert(info.session_id.clone(), Arc::clone(&worker));
+        map.insert(info.session_id.clone(), worker);
+    } else {
+        let mut ctrl = agy_control_worker.lock().await;
+        *ctrl = Some(worker);
     }
 
     let proc = AcpProcess {
         provider: AgentProvider::Antigravity,
+        child_pid: None,
         child: None,
-        stdin: Some(Arc::clone(&worker.stdin)),
-        pending: Arc::clone(&worker.pending),
+        stdin: None,
+        pending: Arc::new(Mutex::new(HashMap::new())),
         next_id: AtomicU64::new(100),
         session_id: info.session_id.clone(),
         workspace_dir,
@@ -1405,7 +1751,7 @@ async fn start_antigravity_acp(
         claude_started_sessions: Arc::new(Mutex::new(HashSet::new())),
         claude_active_pids: Arc::new(Mutex::new(HashMap::new())),
         agy_workers,
-        agy_control_worker: Arc::new(Mutex::new(None)),
+        agy_control_worker,
     };
 
     Ok((proc, info))
@@ -1434,6 +1780,11 @@ async fn start_codex_app_server(
         )
     })?;
 
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        crate::deps::register_managed_pid(pid);
+    }
+
     let stdin = Arc::new(Mutex::new(
         child.stdin.take().ok_or("Failed to open Codex stdin")?,
     ));
@@ -1451,8 +1802,12 @@ async fn start_codex_app_server(
     let reader_turns = Arc::clone(&active_turns);
     let reader_app = app.clone();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut coalescer = StreamDeltaCoalescer::new(reader_app.clone());
+        while let Ok(Some(line)) =
+            crate::deps::read_bounded_line(&mut reader, &mut line_buf, MAX_ACP_LINE_BYTES).await
+        {
             if line.trim().is_empty() {
                 continue;
             }
@@ -1479,6 +1834,7 @@ async fn start_codex_app_server(
                 }
                 // Server-initiated request (approvals, etc.)
                 (Some(m), Some(req_id)) => {
+                    coalescer.flush();
                     let result = match m {
                         "item/commandExecution/requestApproval"
                         | "item/fileChange/requestApproval" => {
@@ -1512,14 +1868,7 @@ async fn start_codex_app_server(
                                 params["threadId"].as_str(),
                                 params["delta"].as_str(),
                             ) {
-                                emit_acp_chunk(
-                                    &reader_app,
-                                    tid,
-                                    json!({
-                                        "sessionUpdate": "agent_message_chunk",
-                                        "content": { "type": "text", "text": delta }
-                                    }),
-                                );
+                                coalescer.push(tid, "agent_message_chunk", delta);
                             }
                         }
                         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -1527,29 +1876,16 @@ async fn start_codex_app_server(
                                 params["threadId"].as_str(),
                                 params["delta"].as_str(),
                             ) {
-                                emit_acp_chunk(
-                                    &reader_app,
-                                    tid,
-                                    json!({
-                                        "sessionUpdate": "agent_thought_chunk",
-                                        "content": { "type": "text", "text": delta }
-                                    }),
-                                );
+                                coalescer.push(tid, "agent_thought_chunk", delta);
                             }
                         }
                         "item/reasoning/summaryPartAdded" => {
                             if let Some(tid) = params["threadId"].as_str() {
-                                emit_acp_chunk(
-                                    &reader_app,
-                                    tid,
-                                    json!({
-                                        "sessionUpdate": "agent_thought_chunk",
-                                        "content": { "type": "text", "text": "\n" }
-                                    }),
-                                );
+                                coalescer.push(tid, "agent_thought_chunk", "\n");
                             }
                         }
                         "item/started" => {
+                            coalescer.flush();
                             if let Some(tid) = params["threadId"].as_str() {
                                 if let Some((id, title, _, kind)) =
                                     describe_codex_item(&params["item"])
@@ -1569,6 +1905,7 @@ async fn start_codex_app_server(
                             }
                         }
                         "item/completed" => {
+                            coalescer.flush();
                             if let Some(tid) = params["threadId"].as_str() {
                                 if let Some((id, title, status, kind)) =
                                     describe_codex_item(&params["item"])
@@ -1615,6 +1952,7 @@ async fn start_codex_app_server(
                             }
                         }
                         "turn/completed" => {
+                            coalescer.flush();
                             if let Some(tid) = params["threadId"].as_str() {
                                 let turn = params["turn"].clone();
                                 let turn_status = turn["status"].as_str().unwrap_or("completed");
@@ -1645,7 +1983,12 @@ async fn start_codex_app_server(
             }
         }
 
-        // Fail any in-flight turns when Codex disconnects
+        coalescer.flush();
+        // Fail all pending RPC requests & in-flight turns immediately when Codex disconnects
+        {
+            let mut map = reader_pending.lock().await;
+            map.clear();
+        }
         {
             let mut map = reader_turns.lock().await;
             for (_, mut active) in map.drain() {
@@ -1654,14 +1997,16 @@ async fn start_codex_app_server(
                 }
             }
         }
+        if let Some(pid) = child_pid {
+            crate::deps::unregister_managed_pid(pid);
+        }
         let _ = reader_app.emit("acp-disconnected", json!({ "provider": "codex" }));
     });
 
-    // Drain stderr silently so child never blocks, without spamming WKWebView IPC
-    if let Some(stderr) = stderr {
+    // Drain stderr silently so child never blocks (binary-safe, zero line allocation)
+    if let Some(mut stderr) = stderr {
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(_)) = lines.next_line().await {}
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         });
     }
 
@@ -1795,6 +2140,7 @@ async fn start_codex_app_server(
 
     let proc = AcpProcess {
         provider: AgentProvider::Codex,
+        child_pid,
         child: Some(child),
         stdin: Some(stdin),
         pending,
@@ -1828,13 +2174,13 @@ async fn start_claude_session(
     let claude_bin = resolve_claude_bin();
     let mut ver_cmd = Command::new(&claude_bin);
     crate::deps::configure_tokio_command(&mut ver_cmd);
-    let ver_output = ver_cmd
+    ver_cmd
         .arg("--version")
         .env("PATH", build_enriched_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    let ver_output = run_cmd_output_timeout(&mut ver_cmd, CLI_ONESHOT_TIMEOUT_SECS, "claude --version")
         .await
         .map_err(|e| {
             format!(
@@ -1862,14 +2208,13 @@ async fn start_claude_session(
 
     let mut auth_cmd = Command::new(&claude_bin);
     crate::deps::configure_tokio_command(&mut auth_cmd);
-    let auth_out = auth_cmd
+    auth_cmd
         .args(["auth", "status"])
         .env("PATH", build_enriched_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await;
+        .stderr(Stdio::piped());
+    let auth_out = run_cmd_output_timeout(&mut auth_cmd, CLI_ONESHOT_TIMEOUT_SECS, "claude auth status").await;
 
     let (authenticated, tier_name, account_email) = match auth_out {
         Ok(o) => {
@@ -1908,6 +2253,7 @@ async fn start_claude_session(
 
     let proc = AcpProcess {
         provider: AgentProvider::Claude,
+        child_pid: None,
         child: None,
         stdin: None,
         pending: Arc::new(Mutex::new(HashMap::new())),
@@ -1961,9 +2307,26 @@ pub async fn acp_start(
         let existing_info = {
             let mut map = state.contexts.lock().await;
             if let Some(existing) = map.get_mut(&key) {
-                let child_alive = match existing.child.as_mut() {
-                    Some(c) => matches!(c.try_wait(), Ok(None)),
-                    None => true,
+                let child_alive = match existing.provider {
+                    AgentProvider::Antigravity => {
+                        let workers_alive = {
+                            let wmap = existing.agy_workers.lock().await;
+                            wmap.values().any(|w| !w.closed.load(Ordering::SeqCst))
+                        };
+                        let ctrl_alive = {
+                            let cguard = existing.agy_control_worker.lock().await;
+                            cguard
+                                .as_ref()
+                                .map(|w| !w.closed.load(Ordering::SeqCst))
+                                .unwrap_or(false)
+                        };
+                        workers_alive || ctrl_alive
+                    }
+                    AgentProvider::Codex => match existing.child.as_mut() {
+                        Some(c) => matches!(c.try_wait(), Ok(None)),
+                        None => false,
+                    },
+                    AgentProvider::Claude => true,
                 };
                 if child_alive && existing.auto_approve == approve {
                     Some(existing.to_session_info())
@@ -1987,6 +2350,10 @@ pub async fn acp_start(
     if let Some(existing) = prev {
         existing.shutdown_async().await;
     }
+    {
+        let mut owners = state.session_owners.lock().await;
+        owners.retain(|_, v| v != &key);
+    }
 
     let (proc, info) = match target_provider {
         AgentProvider::Antigravity => start_antigravity_acp(app, workspace_dir, approve).await?,
@@ -1995,9 +2362,12 @@ pub async fn acp_start(
     };
 
     state.register_session(&info.session_id, &key).await;
-    {
+    let displaced = {
         let mut map = state.contexts.lock().await;
-        map.insert(key, proc);
+        map.insert(key, proc)
+    };
+    if let Some(old) = displaced {
+        old.shutdown_async().await;
     }
 
     Ok(info)
@@ -2010,6 +2380,7 @@ pub async fn acp_new_session(
     workspace_dir: String,
 ) -> Result<AcpSessionInfo, String> {
     let (
+        ctx_key,
         provider,
         stdin,
         pending,
@@ -2029,6 +2400,7 @@ pub async fn acp_new_session(
         let map = state.contexts.lock().await;
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
+            key,
             proc.provider,
             proc.stdin.clone(),
             Arc::clone(&proc.pending),
@@ -2052,7 +2424,7 @@ pub async fn acp_new_session(
             // threads execute concurrently without blocking each other (just like Antigravity).
             let (worker, w_name, w_ver) =
                 AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
-            let sess_res = worker
+            let sess_res = match worker
                 .request(
                     "session/new",
                     json!({
@@ -2060,7 +2432,14 @@ pub async fn acp_new_session(
                         "mcpServers": []
                     }),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    worker.kill_async().await;
+                    return Err(e);
+                }
+            };
             let info = parse_session_info(
                 &sess_res,
                 if w_name.is_empty() { &agent_name } else { &w_name },
@@ -2068,8 +2447,9 @@ pub async fn acp_new_session(
             );
             if !info.session_id.is_empty() {
                 worker.set_session_tag(info.session_id.clone()).await;
-                let mut map = agy_workers.lock().await;
-                map.insert(info.session_id.clone(), worker);
+                insert_agy_worker_capped(&agy_workers, info.session_id.clone(), worker).await;
+            } else {
+                worker.kill_async().await;
             }
             info
         }
@@ -2144,10 +2524,10 @@ pub async fn acp_new_session(
         }
     };
 
-    if let Some(key) = state.resolve_key(None).await {
-        state.register_session(&info.session_id, &key).await;
+    state.register_session(&info.session_id, &ctx_key).await;
+    {
         let mut map = state.contexts.lock().await;
-        if let Some(proc) = map.get_mut(&key) {
+        if let Some(proc) = map.get_mut(&ctx_key) {
             proc.session_id = info.session_id.clone();
         }
     }
@@ -2204,8 +2584,13 @@ pub async fn acp_list_sessions(
                         .filter(|d| !d.trim().is_empty())
                         .unwrap_or(&default_ws);
                     let (w, _, _) = AgyWorker::spawn(app, ws, auto_approve, None).await?;
-                    let mut guard = agy_control_worker.lock().await;
-                    *guard = Some(Arc::clone(&w));
+                    let old_ctrl = {
+                        let mut guard = agy_control_worker.lock().await;
+                        guard.replace(Arc::clone(&w))
+                    };
+                    if let Some(old) = old_ctrl {
+                        old.kill_async().await;
+                    }
                     w
                 }
             };
@@ -2304,6 +2689,7 @@ pub async fn acp_load_session(
     session_id: String,
 ) -> Result<AcpSessionInfo, String> {
     let (
+        ctx_key,
         provider,
         stdin,
         pending,
@@ -2324,6 +2710,7 @@ pub async fn acp_load_session(
         let map = state.contexts.lock().await;
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
+            key,
             proc.provider,
             proc.stdin.clone(),
             Arc::clone(&proc.pending),
@@ -2360,8 +2747,7 @@ pub async fn acp_load_session(
                     Some(session_id.clone()),
                 )
                 .await?;
-                let mut map = agy_workers.lock().await;
-                map.insert(session_id.clone(), Arc::clone(&w));
+                insert_agy_worker_capped(&agy_workers, session_id.clone(), Arc::clone(&w)).await;
                 w
             };
 
@@ -2496,10 +2882,10 @@ pub async fn acp_load_session(
         }
     };
 
-    if let Some(key) = state.resolve_key(None).await {
-        state.register_session(&info.session_id, &key).await;
+    state.register_session(&info.session_id, &ctx_key).await;
+    {
         let mut map = state.contexts.lock().await;
-        if let Some(proc) = map.get_mut(&key) {
+        if let Some(proc) = map.get_mut(&ctx_key) {
             proc.session_id = info.session_id.clone();
         }
     }
@@ -2539,7 +2925,9 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut chunk = [0u8; 4];
+    let mut len = 0usize;
     for b in input.bytes() {
         let v = match b {
             b'A'..=b'Z' => b - b'A',
@@ -2550,20 +2938,20 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
             _ => return None,
         };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            break;
-        }
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        if chunk.len() >= 3 {
+        chunk[len] = v;
+        len += 1;
+        if len == 4 {
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
             out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        }
-        if chunk.len() == 4 {
             out.push((chunk[2] << 6) | chunk[3]);
+            len = 0;
         }
+    }
+    if len >= 2 {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+    }
+    if len >= 3 {
+        out.push((chunk[1] << 4) | (chunk[2] >> 2));
     }
     Some(out)
 }
@@ -2699,8 +3087,8 @@ pub async fn acp_prompt(
                         }),
                     )
                     .await;
-                let mut map = agy_workers.lock().await;
-                map.insert(target_session_id.clone(), Arc::clone(&w));
+                insert_agy_worker_capped(&agy_workers, target_session_id.clone(), Arc::clone(&w))
+                    .await;
                 w
             };
 
@@ -2713,13 +3101,20 @@ pub async fn acp_prompt(
                     let p = resolve_attachment_path(&workspace_dir, &raw_p);
                     path_refs.push(format!("@[{}]", p));
                     if let Some(mime) = image_mime_for_path(&p) {
-                        if let Ok(bytes) = std::fs::read(&p) {
-                            if bytes.len() <= 20 * 1024 * 1024 {
-                                prompt_blocks.push(json!({
-                                    "type": "image",
-                                    "mimeType": mime,
-                                    "data": encode_base64(&bytes)
-                                }));
+                        if let Ok(meta) = tokio::fs::metadata(&p).await {
+                            if meta.len() <= 20 * 1024 * 1024 {
+                                if let Ok(bytes) = tokio::fs::read(&p).await {
+                                    let encoded = tokio::task::spawn_blocking(move || encode_base64(&bytes))
+                                        .await
+                                        .unwrap_or_default();
+                                    if !encoded.is_empty() {
+                                        prompt_blocks.push(json!({
+                                            "type": "image",
+                                            "mimeType": mime,
+                                            "data": encoded
+                                        }));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2727,12 +3122,14 @@ pub async fn acp_prompt(
             }
 
             if let Some(imgs) = inline_images {
-                for img in imgs {
-                    prompt_blocks.push(json!({
-                        "type": "image",
-                        "mimeType": img.mime_type,
-                        "data": img.data_base64
-                    }));
+                for img in imgs.into_iter().take(MAX_INLINE_IMAGES) {
+                    if img.data_base64.len() <= MAX_INLINE_IMAGE_B64_LEN {
+                        prompt_blocks.push(json!({
+                            "type": "image",
+                            "mimeType": img.mime_type,
+                            "data": img.data_base64
+                        }));
+                    }
                 }
             }
 
@@ -2764,7 +3161,7 @@ pub async fn acp_prompt(
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
             let mut input_items: Vec<Value> = Vec::new();
             let mut path_refs: Vec<String> = Vec::new();
-            let mut temp_files: Vec<std::path::PathBuf> = Vec::new();
+            let mut temp_files = TempFilesGuard(Vec::new());
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
@@ -2781,9 +3178,17 @@ pub async fn acp_prompt(
             }
 
             if let Some(imgs) = inline_images {
-                for (idx, img) in imgs.iter().enumerate() {
-                    if let Some(bytes) = decode_base64(&img.data_base64) {
-                        let ext = ext_for_mime(&img.mime_type);
+                for (idx, img) in imgs.into_iter().take(MAX_INLINE_IMAGES).enumerate() {
+                    if img.data_base64.len() > MAX_INLINE_IMAGE_B64_LEN {
+                        continue;
+                    }
+                    let b64 = img.data_base64;
+                    let ext = ext_for_mime(&img.mime_type);
+                    let decoded = tokio::task::spawn_blocking(move || decode_base64(&b64))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(bytes) = decoded {
                         let tmp = std::env::temp_dir().join(format!(
                             "matchbox-codex-img-{}-{}-{}.{}",
                             std::process::id(),
@@ -2791,12 +3196,12 @@ pub async fn acp_prompt(
                             idx,
                             ext
                         ));
-                        if std::fs::write(&tmp, bytes).is_ok() {
+                        if tokio::fs::write(&tmp, bytes).await.is_ok() {
                             input_items.push(json!({
                                 "type": "localImage",
                                 "path": tmp.to_string_lossy().to_string()
                             }));
-                            temp_files.push(tmp);
+                            temp_files.0.push(tmp);
                         }
                     }
                 }
@@ -2834,6 +3239,34 @@ pub async fn acp_prompt(
                 );
             }
 
+            struct ActiveTurnGuard {
+                active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurn>>>,
+                sid: String,
+                active: bool,
+            }
+            impl Drop for ActiveTurnGuard {
+                fn drop(&mut self) {
+                    if !self.active {
+                        return;
+                    }
+                    if let Ok(mut map) = self.active_turns.try_lock() {
+                        map.remove(&self.sid);
+                        return;
+                    }
+                    let turns = Arc::clone(&self.active_turns);
+                    let sid = self.sid.clone();
+                    tokio::spawn(async move {
+                        let mut map = turns.lock().await;
+                        map.remove(&sid);
+                    });
+                }
+            }
+            let mut turn_guard = ActiveTurnGuard {
+                active_turns: Arc::clone(&active_turns),
+                sid: target_session_id.clone(),
+                active: true,
+            };
+
             let mut params = json!({
                 "threadId": target_session_id,
                 "input": input_items
@@ -2848,9 +3281,7 @@ pub async fn acp_prompt(
                 Err(e) => {
                     let mut map = active_turns.lock().await;
                     map.remove(&target_session_id);
-                    for f in temp_files {
-                        let _ = std::fs::remove_file(f);
-                    }
+                    turn_guard.active = false;
                     return Err(e);
                 }
             };
@@ -2866,17 +3297,14 @@ pub async fn acp_prompt(
                 Ok(res) => res,
                 Err(_) => Err("Codex turn interrupted before completion".to_string()),
             };
-
-            for f in temp_files {
-                let _ = std::fs::remove_file(f);
-            }
-
+            turn_guard.active = false;
+            let _ = temp_files;
             result
         }
         AgentProvider::Claude => {
             let mut path_refs: Vec<String> = Vec::new();
             let mut image_paths: Vec<String> = Vec::new();
-            let mut temp_files: Vec<PathBuf> = Vec::new();
+            let mut temp_files = TempFilesGuard(Vec::new());
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
@@ -2890,9 +3318,17 @@ pub async fn acp_prompt(
             }
 
             if let Some(imgs) = inline_images {
-                for (idx, img) in imgs.iter().enumerate() {
-                    if let Some(bytes) = decode_base64(&img.data_base64) {
-                        let ext = ext_for_mime(&img.mime_type);
+                for (idx, img) in imgs.into_iter().take(MAX_INLINE_IMAGES).enumerate() {
+                    if img.data_base64.len() > MAX_INLINE_IMAGE_B64_LEN {
+                        continue;
+                    }
+                    let b64 = img.data_base64;
+                    let ext = ext_for_mime(&img.mime_type);
+                    let decoded = tokio::task::spawn_blocking(move || decode_base64(&b64))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(bytes) = decoded {
                         let tmp = std::env::temp_dir().join(format!(
                             "matchbox-claude-img-{}-{}-{}.{}",
                             std::process::id(),
@@ -2900,9 +3336,9 @@ pub async fn acp_prompt(
                             idx,
                             ext
                         ));
-                        if std::fs::write(&tmp, bytes).is_ok() {
+                        if tokio::fs::write(&tmp, bytes).await.is_ok() {
                             image_paths.push(tmp.to_string_lossy().to_string());
-                            temp_files.push(tmp);
+                            temp_files.0.push(tmp);
                         }
                     }
                 }
@@ -2934,10 +3370,20 @@ pub async fn acp_prompt(
                 map.get(&target_session_id).cloned()
             };
 
-            let should_resume = {
+            let already_started = {
                 let started = claude_started_sessions.lock().await;
                 started.contains(&target_session_id)
-                    || find_claude_session_file(&workspace_dir, &target_session_id).is_some()
+            };
+            let should_resume = if already_started {
+                true
+            } else {
+                let ws_c = workspace_dir.clone();
+                let sid_c = target_session_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    find_claude_session_file(&ws_c, &sid_c).is_some()
+                })
+                .await
+                .unwrap_or(false)
             };
 
             let bin = if claude_bin.is_empty() {
@@ -2978,35 +3424,77 @@ pub async fn acp_prompt(
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    for f in temp_files {
-                        let _ = std::fs::remove_file(f);
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Không thể chạy Claude CLI ('{}'): {}", bin, e))?;
+
+            let my_pid = child.id();
+            if let Some(pid) = my_pid {
+                crate::deps::register_managed_pid(pid);
+                let displaced_pid = {
+                    let mut pids = claude_active_pids.lock().await;
+                    pids.insert(target_session_id.clone(), pid)
+                };
+                if let Some(old_pid) = displaced_pid {
+                    if old_pid != pid {
+                        crate::deps::kill_pid_async(old_pid, true).await;
                     }
-                    return Err(format!("Không thể chạy Claude CLI ('{}'): {}", bin, e));
                 }
+            }
+
+            struct ClaudePidGuard {
+                pids: Arc<Mutex<HashMap<String, u32>>>,
+                sid: String,
+                my_pid: Option<u32>,
+            }
+            impl Drop for ClaudePidGuard {
+                fn drop(&mut self) {
+                    let Some(pid) = self.my_pid else {
+                        return;
+                    };
+                    crate::deps::unregister_managed_pid(pid);
+                    if let Ok(mut map) = self.pids.try_lock() {
+                        if map.get(&self.sid) == Some(&pid) {
+                            map.remove(&self.sid);
+                        }
+                        return;
+                    }
+                    let pids = Arc::clone(&self.pids);
+                    let sid = self.sid.clone();
+                    tokio::spawn(async move {
+                        let mut map = pids.lock().await;
+                        if map.get(&sid) == Some(&pid) {
+                            map.remove(&sid);
+                        }
+                    });
+                }
+            }
+            let _pid_guard = ClaudePidGuard {
+                pids: Arc::clone(&claude_active_pids),
+                sid: target_session_id.clone(),
+                my_pid,
             };
-
-            if let Some(pid) = child.id() {
-                let mut pids = claude_active_pids.lock().await;
-                pids.insert(target_session_id.clone(), pid);
-            }
-
-            if let Some(mut child_stdin) = child.stdin.take() {
-                let _ = child_stdin.write_all(final_text.as_bytes()).await;
-                let _ = child_stdin.flush().await;
-                drop(child_stdin);
-            }
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
+            // Write stdin concurrently AFTER taking stdout/stderr to prevent OS pipe deadlock
+            let stdin_task = child.stdin.take().map(|mut child_stdin| {
+                tokio::spawn(async move {
+                    let _ = child_stdin.write_all(final_text.as_bytes()).await;
+                    let _ = child_stdin.flush().await;
+                    drop(child_stdin);
+                })
+            });
 
             let err_task = tokio::spawn(async move {
                 let mut tail: Vec<String> = Vec::new();
                 if let Some(err) = stderr {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    let mut reader = BufReader::new(err);
+                    let mut buf = Vec::with_capacity(512);
+                    while let Ok(Some(line)) =
+                        crate::deps::read_bounded_line(&mut reader, &mut buf, MAX_ACP_LOG_LINE_BYTES)
+                            .await
+                    {
                         if !line.trim().is_empty() {
                             tail.push(line);
                             if tail.len() > 8 {
@@ -3020,11 +3508,14 @@ pub async fn acp_prompt(
 
             let mut streamed_text_in_msg = false;
             let mut result_error: Option<String> = None;
-            let mut active_tool_ids: HashMap<usize, String> = HashMap::new();
+            let mut coalescer = StreamDeltaCoalescer::new(app.clone());
 
             if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(out);
+                let mut buf = Vec::with_capacity(4096);
+                while let Ok(Some(line)) =
+                    crate::deps::read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES).await
+                {
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -3043,8 +3534,8 @@ pub async fn acp_prompt(
                             let ev = &msg["event"];
                             match ev["type"].as_str().unwrap_or("") {
                                 "message_start" => {
+                                    coalescer.flush();
                                     streamed_text_in_msg = false;
-                                    active_tool_ids.clear();
                                     if let Some(usage) = ev["message"]["usage"].as_object() {
                                         let used = usage
                                             .get("input_tokens")
@@ -3072,9 +3563,9 @@ pub async fn acp_prompt(
                                     }
                                 }
                                 "content_block_start" => {
-                                    let idx = ev["index"].as_u64().unwrap_or(0) as usize;
                                     let cb = &ev["content_block"];
                                     if cb["type"].as_str() == Some("tool_use") {
+                                        coalescer.flush();
                                         let call_id = cb["id"]
                                             .as_str()
                                             .unwrap_or("tool")
@@ -3082,7 +3573,6 @@ pub async fn acp_prompt(
                                         let name = cb["name"].as_str().unwrap_or("Tool");
                                         let (title, kind) =
                                             describe_claude_tool(name, &cb["input"]);
-                                        active_tool_ids.insert(idx, call_id.clone());
                                         emit_acp_chunk(
                                             &app,
                                             &target_session_id,
@@ -3104,13 +3594,10 @@ pub async fn acp_prompt(
                                                 delta["text"].as_str().filter(|s| !s.is_empty())
                                             {
                                                 streamed_text_in_msg = true;
-                                                emit_acp_chunk(
-                                                    &app,
+                                                coalescer.push(
                                                     &target_session_id,
-                                                    json!({
-                                                        "sessionUpdate": "agent_message_chunk",
-                                                        "content": { "type": "text", "text": txt }
-                                                    }),
+                                                    "agent_message_chunk",
+                                                    txt,
                                                 );
                                             }
                                         }
@@ -3118,13 +3605,10 @@ pub async fn acp_prompt(
                                             if let Some(th) =
                                                 delta["thinking"].as_str().filter(|s| !s.is_empty())
                                             {
-                                                emit_acp_chunk(
-                                                    &app,
+                                                coalescer.push(
                                                     &target_session_id,
-                                                    json!({
-                                                        "sessionUpdate": "agent_thought_chunk",
-                                                        "content": { "type": "text", "text": th }
-                                                    }),
+                                                    "agent_thought_chunk",
+                                                    th,
                                                 );
                                             }
                                         }
@@ -3135,6 +3619,7 @@ pub async fn acp_prompt(
                             }
                         }
                         "assistant" => {
+                            coalescer.flush();
                             if let Some(arr) = msg["message"]["content"].as_array() {
                                 for block in arr {
                                     match block["type"].as_str().unwrap_or("") {
@@ -3208,6 +3693,7 @@ pub async fn acp_prompt(
                             streamed_text_in_msg = false;
                         }
                         "user" => {
+                            coalescer.flush();
                             if let Some(arr) = msg["message"]["content"].as_array() {
                                 for block in arr {
                                     if block["type"].as_str() == Some("tool_result") {
@@ -3229,6 +3715,7 @@ pub async fn acp_prompt(
                             }
                         }
                         "result" => {
+                            coalescer.flush();
                             if msg["is_error"].as_bool().unwrap_or(false) {
                                 let err_msg = msg["result"]
                                     .as_str()
@@ -3243,20 +3730,22 @@ pub async fn acp_prompt(
                 }
             }
 
-            let status = child.wait().await;
-            {
-                let mut pids = claude_active_pids.lock().await;
-                pids.remove(&target_session_id);
+            coalescer.flush();
+            if let Some(t) = stdin_task {
+                t.abort();
             }
+            let status = child.wait().await;
             {
                 let mut started = claude_started_sessions.lock().await;
                 started.insert(target_session_id.clone());
             }
-            let err_str = err_task.await.unwrap_or_default();
+            let err_str = tokio::time::timeout(Duration::from_secs(2), err_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
 
-            for f in temp_files {
-                let _ = std::fs::remove_file(f);
-            }
+            let _ = temp_files;
 
             if let Some(err) = result_error {
                 return Err(err);
@@ -3351,7 +3840,7 @@ pub async fn acp_cancel(
                 map.remove(&target_session_id)
             };
             if let Some(pid) = pid {
-                crate::deps::kill_pid(pid, false);
+                crate::deps::kill_pid_async(pid, false).await;
             }
             Ok(())
         }
@@ -3431,7 +3920,7 @@ pub async fn acp_close_session(
     state: State<'_, AcpState>,
     session_id: String,
 ) -> Result<(), String> {
-    let (agy_workers, thread_models, claude_active_pids) = {
+    let (agy_workers, thread_models, claude_active_pids, claude_started_sessions) = {
         let Some(key) = state.resolve_key(Some(&session_id)).await else {
             return Ok(());
         };
@@ -3443,6 +3932,7 @@ pub async fn acp_close_session(
             Arc::clone(&proc.agy_workers),
             Arc::clone(&proc.thread_models),
             Arc::clone(&proc.claude_active_pids),
+            Arc::clone(&proc.claude_started_sessions),
         )
     };
 
@@ -3458,10 +3948,15 @@ pub async fn acp_close_session(
         map.remove(&session_id);
     }
     {
+        let mut started = claude_started_sessions.lock().await;
+        started.remove(&session_id);
+    }
+    let pid_to_kill = {
         let mut pids = claude_active_pids.lock().await;
-        if let Some(pid) = pids.remove(&session_id) {
-            crate::deps::kill_pid(pid, false);
-        }
+        pids.remove(&session_id)
+    };
+    if let Some(pid) = pid_to_kill {
+        crate::deps::kill_pid_async(pid, false).await;
     }
     {
         let mut owners = state.session_owners.lock().await;
@@ -3564,15 +4059,18 @@ pub async fn acp_auth_status(
             let codex_bin = resolve_codex_bin();
             let mut status_cmd = Command::new(&codex_bin);
             crate::deps::configure_tokio_command(&mut status_cmd);
-            let output = status_cmd
+            status_cmd
                 .args(["login", "status"])
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .map_err(|e| format!("Failed running '{} login status': {}", codex_bin, e))?;
+                .stderr(Stdio::piped());
+            let output = run_cmd_output_timeout(
+                &mut status_cmd,
+                CLI_ONESHOT_TIMEOUT_SECS,
+                "codex login status",
+            )
+            .await?;
 
             let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -3596,15 +4094,18 @@ pub async fn acp_auth_status(
             let claude_bin = resolve_claude_bin();
             let mut status_cmd = Command::new(&claude_bin);
             crate::deps::configure_tokio_command(&mut status_cmd);
-            let output = status_cmd
+            status_cmd
                 .args(["auth", "status"])
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .map_err(|e| format!("Failed running '{} auth status': {}", claude_bin, e))?;
+                .stderr(Stdio::piped());
+            let output = run_cmd_output_timeout(
+                &mut status_cmd,
+                CLI_ONESHOT_TIMEOUT_SECS,
+                "claude auth status",
+            )
+            .await?;
 
             let out = String::from_utf8_lossy(&output.stdout).to_string();
             let err = String::from_utf8_lossy(&output.stderr).to_string();
@@ -3633,15 +4134,21 @@ pub async fn acp_logout(
     };
 
     // Stop all contexts belonging to this provider
-    let to_stop: Vec<AcpProcess> = {
+    let (removed_keys, to_stop): (HashSet<String>, Vec<AcpProcess>) = {
         let mut map = state.contexts.lock().await;
         let keys: Vec<String> = map
             .iter()
             .filter(|(_, p)| p.provider == target)
             .map(|(k, _)| k.clone())
             .collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        let key_set: HashSet<String> = keys.iter().cloned().collect();
+        let procs = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
+        (key_set, procs)
     };
+    {
+        let mut owners = state.session_owners.lock().await;
+        owners.retain(|_, v| !removed_keys.contains(v));
+    }
     for proc in to_stop {
         proc.shutdown_async().await;
     }
@@ -3650,38 +4157,32 @@ pub async fn acp_logout(
         AgentProvider::Antigravity => {
             let mut c = Command::new(resolve_agy_bin());
             crate::deps::configure_tokio_command(&mut c);
-            let _ = c
-                .arg("logout")
+            c.arg("logout")
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                .stderr(Stdio::null());
+            let _ = run_cmd_output_timeout(&mut c, CLI_ONESHOT_TIMEOUT_SECS, "agy logout").await;
         }
         AgentProvider::Codex => {
             let mut c = Command::new(resolve_codex_bin());
             crate::deps::configure_tokio_command(&mut c);
-            let _ = c
-                .arg("logout")
+            c.arg("logout")
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                .stderr(Stdio::null());
+            let _ = run_cmd_output_timeout(&mut c, CLI_ONESHOT_TIMEOUT_SECS, "codex logout").await;
         }
         AgentProvider::Claude => {
             let mut c = Command::new(resolve_claude_bin());
             crate::deps::configure_tokio_command(&mut c);
-            let _ = c
-                .args(["auth", "logout"])
+            c.args(["auth", "logout"])
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                .stderr(Stdio::null());
+            let _ = run_cmd_output_timeout(&mut c, CLI_ONESHOT_TIMEOUT_SECS, "claude auth logout").await;
         }
     }
 
@@ -3702,14 +4203,16 @@ pub async fn acp_login(
         None => *state.active_provider.lock().await,
     };
 
-    // Cancel any previous in-flight login process
-    {
+    // Cancel any previous in-flight login process (release lock before killing)
+    let old_login_pid = {
         let mut pid_guard = state.login_pid.lock().await;
-        if let Some(old_pid) = pid_guard.take() {
-            crate::deps::kill_pid(old_pid, true);
-        }
+        let old = pid_guard.take();
         let mut stdin_guard = state.login_stdin.lock().await;
         *stdin_guard = None;
+        old
+    };
+    if let Some(old_pid) = old_login_pid {
+        crate::deps::kill_pid_async(old_pid, true).await;
     }
 
     let (bin, mut cmd, initial_stdin_payload) = match target {
@@ -3773,7 +4276,9 @@ pub async fn acp_login(
         .spawn()
         .map_err(|e| format!("Failed launching '{} login': {}", bin, e))?;
 
-    if let Some(pid) = child.id() {
+    let my_pid = child.id();
+    if let Some(pid) = my_pid {
+        crate::deps::register_managed_pid(pid);
         let mut pid_guard = state.login_pid.lock().await;
         *pid_guard = Some(pid);
     }
@@ -3795,11 +4300,17 @@ pub async fn acp_login(
     let out_task = tokio::spawn(async move {
         let mut collected = Vec::new();
         if let Some(out) = stdout {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::with_capacity(512);
+            while let Ok(Some(line)) =
+                crate::deps::read_bounded_line(&mut reader, &mut buf, MAX_ACP_LOG_LINE_BYTES).await
+            {
                 if !line.trim().is_empty() {
                     let _ = app_out.emit("acp-auth-log", &line);
                     collected.push(line);
+                    if collected.len() > 200 {
+                        collected.remove(0);
+                    }
                 }
             }
         }
@@ -3810,11 +4321,17 @@ pub async fn acp_login(
     let err_task = tokio::spawn(async move {
         let mut collected = Vec::new();
         if let Some(err) = stderr {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::with_capacity(512);
+            while let Ok(Some(line)) =
+                crate::deps::read_bounded_line(&mut reader, &mut buf, MAX_ACP_LOG_LINE_BYTES).await
+            {
                 if !line.trim().is_empty() {
                     let _ = app_err.emit("acp-auth-log", &line);
                     collected.push(line);
+                    if collected.len() > 200 {
+                        collected.remove(0);
+                    }
                 }
             }
         }
@@ -3826,15 +4343,28 @@ pub async fn acp_login(
         .await
         .map_err(|e| format!("Failed waiting for login: {}", e))?;
 
+    if let Some(pid) = my_pid {
+        crate::deps::unregister_managed_pid(pid);
+    }
     {
         let mut pid_guard = state.login_pid.lock().await;
-        *pid_guard = None;
-        let mut stdin_guard = state.login_stdin.lock().await;
-        *stdin_guard = None;
+        if *pid_guard == my_pid {
+            *pid_guard = None;
+            let mut stdin_guard = state.login_stdin.lock().await;
+            *stdin_guard = None;
+        }
     }
 
-    let out_str = out_task.await.unwrap_or_default();
-    let err_str = err_task.await.unwrap_or_default();
+    let out_str = tokio::time::timeout(Duration::from_secs(2), out_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let err_str = tokio::time::timeout(Duration::from_secs(2), err_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
 
     if status.success() {
         Ok(if out_str.is_empty() {
@@ -3882,12 +4412,16 @@ pub async fn acp_submit_login_code(
 
 #[tauri::command]
 pub async fn acp_cancel_login(state: State<'_, AcpState>) -> Result<(), String> {
-    let mut pid_guard = state.login_pid.lock().await;
-    if let Some(pid) = pid_guard.take() {
-        crate::deps::kill_pid(pid, true);
+    let pid_to_kill = {
+        let mut pid_guard = state.login_pid.lock().await;
+        let pid = pid_guard.take();
+        let mut stdin_guard = state.login_stdin.lock().await;
+        *stdin_guard = None;
+        pid
+    };
+    if let Some(pid) = pid_to_kill {
+        crate::deps::kill_pid_async(pid, true).await;
     }
-    let mut stdin_guard = state.login_stdin.lock().await;
-    *stdin_guard = None;
     Ok(())
 }
 
@@ -3954,14 +4488,18 @@ pub async fn acp_fetch_quota(
         let claude_bin = resolve_claude_bin();
         let mut status_cmd = Command::new(&claude_bin);
         crate::deps::configure_tokio_command(&mut status_cmd);
-        let output = status_cmd
+        status_cmd
             .args(["auth", "status"])
             .env("PATH", build_enriched_path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await;
+            .stderr(Stdio::piped());
+        let output = run_cmd_output_timeout(
+            &mut status_cmd,
+            CLI_ONESHOT_TIMEOUT_SECS,
+            "claude auth status",
+        )
+        .await;
 
         let desc = match output {
             Ok(o) => {
@@ -4043,15 +4581,14 @@ pub async fn acp_fetch_quota(
     let agy_bin = resolve_agy_bin();
     let mut usage_cmd = Command::new(&agy_bin);
     crate::deps::configure_tokio_command(&mut usage_cmd);
-    let output = usage_cmd
+    usage_cmd
         .args(["usage", "--json"])
         .env("PATH", build_enriched_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("Failed running '{} usage --json': {}", agy_bin, e))?;
+        .stderr(Stdio::piped());
+    let output = run_cmd_output_timeout(&mut usage_cmd, CLI_ONESHOT_TIMEOUT_SECS, "agy usage --json")
+        .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

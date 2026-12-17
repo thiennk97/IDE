@@ -1,10 +1,12 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { listDir, type FileEntry } from "../lib/tauri";
 import { FileIcon, FolderIcon } from "./FileIcon";
 import { isSubpathOf } from "../lib/pathUtils";
 
 export type GitDecorStatus = "modified" | "staged" | "untracked" | "deleted";
+
+const FOLDER_PAGE_SIZE = 500;
 
 interface FileTreeProps {
   rootPath: string;
@@ -46,129 +48,240 @@ function isAncestorDir(dirPath: string, targetFilePath: string | null): boolean 
   return isSubpathOf(targetFilePath, dirPath);
 }
 
-const TreeNode: React.FC<TreeNodeProps> = ({
-  entry,
-  rootPath,
-  depth,
-  activeFilePath,
-  gitFileMap,
-  gitDirtyDirs,
-  onSelectFile,
-  onContextMenuEntry,
-  refreshTrigger,
-}) => {
-  const [expanded, setExpanded] = useState(false);
-  const [children, setChildren] = useState<FileEntry[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const rowRef = useRef<HTMLDivElement>(null);
+const TreeNode: React.FC<TreeNodeProps> = React.memo(
+  ({
+    entry,
+    rootPath,
+    depth,
+    activeFilePath,
+    gitFileMap,
+    gitDirtyDirs,
+    onSelectFile,
+    onContextMenuEntry,
+    refreshTrigger,
+  }) => {
+    const [expanded, setExpanded] = useState(false);
+    const [children, setChildren] = useState<FileEntry[] | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [showAll, setShowAll] = useState(false);
+    const rowRef = useRef<HTMLDivElement>(null);
+    const mountedRef = useRef(true);
+    const loadReqIdRef = useRef(0);
+    const childrenRef = useRef<FileEntry[] | null>(null);
+    const loadingRef = useRef(false);
 
-  const loadChildren = async (force = false) => {
-    if (!force && (children !== null || loading)) return;
-    setLoading(true);
-    try {
-      const items = await listDir(entry.path);
-      setChildren(items);
-    } catch {
-      setChildren([]);
-    } finally {
-      setLoading(false);
-    }
-  };
+    childrenRef.current = children;
+    loadingRef.current = loading;
 
-  // Auto-expand ancestor folders when activeFilePath changes
-  useEffect(() => {
-    if (entry.isDir && isAncestorDir(entry.path, activeFilePath)) {
-      setExpanded(true);
-      void loadChildren(false);
-    }
-  }, [activeFilePath, entry.isDir, entry.path]);
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        loadReqIdRef.current += 1;
+      };
+    }, []);
 
-  // Reload already-expanded folders when refreshTrigger changes (after create/rename/delete)
-  useEffect(() => {
-    if (entry.isDir && expanded && refreshTrigger > 0) {
-      void loadChildren(true);
-    }
-  }, [refreshTrigger]);
-
-  const isActive = activeFilePath === entry.path;
-
-  useEffect(() => {
-    if (isActive && rowRef.current) {
-      rowRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }
-  }, [isActive]);
-
-  const toggleDir = async () => {
-    if (!entry.isDir) {
-      onSelectFile(entry.path);
-      return;
-    }
-    const next = !expanded;
-    setExpanded(next);
-    if (next) {
-      await loadChildren(false);
-    }
-  };
-
-  const gitStatus = entry.isDir ? undefined : gitFileMap[entry.path];
-  const dirHasChanges = entry.isDir && gitDirtyDirs.has(entry.path);
-
-  return (
-    <div>
-      <div
-        ref={rowRef}
-        className={`tree-row ${isActive ? "active" : ""} ${gitStatus ? `git-${gitStatus}` : ""} ${dirHasChanges ? "git-dir-dirty" : ""}`}
-        style={{ paddingLeft: `${8 + depth * 13}px` }}
-        draggable={!entry.isDir}
-        onDragStart={(e) => {
-          if (!entry.isDir) {
-            e.dataTransfer.setData("text/x-matchbox-path", entry.path);
-            e.dataTransfer.setData("text/plain", `@[${entry.path}]`);
-            e.dataTransfer.effectAllowed = "copy";
+    const loadChildren = useCallback(
+      async (force = false) => {
+        if (!force && (childrenRef.current !== null || loadingRef.current)) return;
+        const reqId = ++loadReqIdRef.current;
+        setLoading(true);
+        try {
+          const items = await listDir(entry.path);
+          if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
+          setChildren(items);
+        } catch {
+          if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
+          setChildren([]);
+        } finally {
+          if (mountedRef.current && reqId === loadReqIdRef.current) {
+            setLoading(false);
           }
-        }}
-        onClick={toggleDir}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onContextMenuEntry(e, entry, rootPath);
-        }}
-        title={entry.path}
-      >
-        {entry.isDir ? (
-          <>
-            <span className="tree-chevron">
-              {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            </span>
-            <span className={`tree-icon folder ${dirHasChanges ? "dirty" : ""}`}>
-              <FolderIcon name={entry.name} open={expanded} dirty={dirHasChanges} size={16} />
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="tree-chevron" />
-            <FileIcon name={entry.name} size={16} />
-          </>
-        )}
-        <span className="tree-label">{entry.name}</span>
-        {gitStatus && (
-          <span className={`tree-git-badge ${gitStatus}`}>{statusLetter(gitStatus)}</span>
-        )}
-        {dirHasChanges && <span className="tree-git-dot" title="Contains uncommitted changes" />}
-      </div>
-      {expanded && loading && (
-        <div className="tree-muted" style={{ paddingLeft: `${24 + depth * 13}px` }}>
-          Loading...
+        }
+      },
+      [entry.path]
+    );
+
+    // Auto-expand ancestor folders when activeFilePath changes
+    useEffect(() => {
+      if (entry.isDir && isAncestorDir(entry.path, activeFilePath)) {
+        setExpanded(true);
+        void loadChildren(false);
+      }
+    }, [activeFilePath, entry.isDir, entry.path, loadChildren]);
+
+    // Reload already-expanded folders when refreshTrigger changes (after create/rename/delete)
+    useEffect(() => {
+      if (entry.isDir && expanded && refreshTrigger > 0) {
+        void loadChildren(true);
+      }
+    }, [refreshTrigger, entry.isDir, expanded, loadChildren]);
+
+    const isActive = activeFilePath === entry.path;
+
+    useEffect(() => {
+      if (isActive && rowRef.current) {
+        rowRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    }, [isActive]);
+
+    const toggleDir = async () => {
+      if (!entry.isDir) {
+        onSelectFile(entry.path);
+        return;
+      }
+      const next = !expanded;
+      setExpanded(next);
+      if (next) {
+        await loadChildren(false);
+      }
+    };
+
+    const gitStatus = entry.isDir ? undefined : gitFileMap[entry.path];
+    const dirHasChanges = entry.isDir && gitDirtyDirs.has(entry.path);
+    const visibleChildren =
+      children && !showAll && children.length > FOLDER_PAGE_SIZE
+        ? children.slice(0, FOLDER_PAGE_SIZE)
+        : children;
+
+    return (
+      <div>
+        <div
+          ref={rowRef}
+          className={`tree-row ${isActive ? "active" : ""} ${gitStatus ? `git-${gitStatus}` : ""} ${dirHasChanges ? "git-dir-dirty" : ""}`}
+          style={{ paddingLeft: `${8 + depth * 13}px` }}
+          draggable={!entry.isDir}
+          onDragStart={(e) => {
+            if (!entry.isDir) {
+              e.dataTransfer.setData("text/x-matchbox-path", entry.path);
+              e.dataTransfer.setData("text/plain", `@[${entry.path}]`);
+              e.dataTransfer.effectAllowed = "copy";
+            }
+          }}
+          onClick={toggleDir}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onContextMenuEntry(e, entry, rootPath);
+          }}
+          title={entry.path}
+        >
+          {entry.isDir ? (
+            <>
+              <span className="tree-chevron">
+                {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              </span>
+              <span className={`tree-icon folder ${dirHasChanges ? "dirty" : ""}`}>
+                <FolderIcon name={entry.name} open={expanded} dirty={dirHasChanges} size={16} />
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="tree-chevron" />
+              <FileIcon name={entry.name} size={16} />
+            </>
+          )}
+          <span className="tree-label">{entry.name}</span>
+          {gitStatus && (
+            <span className={`tree-git-badge ${gitStatus}`}>{statusLetter(gitStatus)}</span>
+          )}
+          {dirHasChanges && <span className="tree-git-dot" title="Contains uncommitted changes" />}
         </div>
-      )}
-      {expanded &&
-        children &&
-        children.map((child) => (
+        {expanded && loading && (
+          <div className="tree-muted" style={{ paddingLeft: `${24 + depth * 13}px` }}>
+            Loading...
+          </div>
+        )}
+        {expanded &&
+          visibleChildren &&
+          visibleChildren.map((child) => (
+            <TreeNode
+              key={child.path}
+              entry={child}
+              rootPath={rootPath}
+              depth={depth + 1}
+              activeFilePath={activeFilePath}
+              gitFileMap={gitFileMap}
+              gitDirtyDirs={gitDirtyDirs}
+              onSelectFile={onSelectFile}
+              onContextMenuEntry={onContextMenuEntry}
+              refreshTrigger={refreshTrigger}
+            />
+          ))}
+        {expanded && children && !showAll && children.length > FOLDER_PAGE_SIZE && (
+          <button
+            type="button"
+            className="tree-muted"
+            style={{
+              paddingLeft: `${24 + depth * 13}px`,
+              background: "none",
+              border: "none",
+              cursor: "pointer",
+              textAlign: "left",
+              width: "100%",
+              textDecoration: "underline",
+            }}
+            onClick={() => setShowAll(true)}
+          >
+            Show all {children.length} items
+          </button>
+        )}
+      </div>
+    );
+  }
+);
+
+export const FileTree: React.FC<FileTreeProps> = React.memo(
+  ({
+    rootPath,
+    activeFilePath,
+    gitFileMap,
+    gitDirtyDirs,
+    onSelectFile,
+    onContextMenuEntry,
+    refreshTrigger,
+  }) => {
+    const [entries, setEntries] = useState<FileEntry[]>([]);
+    const [error, setError] = useState<string | null>(null);
+    const [showAllRoot, setShowAllRoot] = useState(false);
+
+    useEffect(() => {
+      setShowAllRoot(false);
+    }, [rootPath]);
+
+    useEffect(() => {
+      if (!rootPath) return;
+      let cancelled = false;
+      setError(null);
+      listDir(rootPath)
+        .then((items) => {
+          if (!cancelled) setEntries(items);
+        })
+        .catch((e) => {
+          if (!cancelled) setError(String(e));
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [rootPath, refreshTrigger]);
+
+    if (error) {
+      return <div className="tree-muted">{error}</div>;
+    }
+
+    const visibleEntries =
+      !showAllRoot && entries.length > FOLDER_PAGE_SIZE
+        ? entries.slice(0, FOLDER_PAGE_SIZE)
+        : entries;
+
+    return (
+      <div className="file-tree">
+        {visibleEntries.map((entry) => (
           <TreeNode
-            key={child.path}
-            entry={child}
+            key={entry.path}
+            entry={entry}
             rootPath={rootPath}
-            depth={depth + 1}
+            depth={0}
             activeFilePath={activeFilePath}
             gitFileMap={gitFileMap}
             gitDirtyDirs={gitDirtyDirs}
@@ -177,50 +290,25 @@ const TreeNode: React.FC<TreeNodeProps> = ({
             refreshTrigger={refreshTrigger}
           />
         ))}
-    </div>
-  );
-};
-
-export const FileTree: React.FC<FileTreeProps> = ({
-  rootPath,
-  activeFilePath,
-  gitFileMap,
-  gitDirtyDirs,
-  onSelectFile,
-  onContextMenuEntry,
-  refreshTrigger,
-}) => {
-  const [entries, setEntries] = useState<FileEntry[]>([]);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!rootPath) return;
-    setError(null);
-    listDir(rootPath)
-      .then(setEntries)
-      .catch((e) => setError(String(e)));
-  }, [rootPath, refreshTrigger]);
-
-  if (error) {
-    return <div className="tree-muted">{error}</div>;
+        {!showAllRoot && entries.length > FOLDER_PAGE_SIZE && (
+          <button
+            type="button"
+            className="tree-muted"
+            style={{
+              paddingLeft: "24px",
+              background: "none",
+              border: "none",
+              cursor: "pointer",
+              textAlign: "left",
+              width: "100%",
+              textDecoration: "underline",
+            }}
+            onClick={() => setShowAllRoot(true)}
+          >
+            Show all {entries.length} items
+          </button>
+        )}
+      </div>
+    );
   }
-
-  return (
-    <div className="file-tree">
-      {entries.map((entry) => (
-        <TreeNode
-          key={entry.path}
-          entry={entry}
-          rootPath={rootPath}
-          depth={0}
-          activeFilePath={activeFilePath}
-          gitFileMap={gitFileMap}
-          gitDirtyDirs={gitDirtyDirs}
-          onSelectFile={onSelectFile}
-          onContextMenuEntry={onContextMenuEntry}
-          refreshTrigger={refreshTrigger}
-        />
-      ))}
-    </div>
-  );
-};
+);

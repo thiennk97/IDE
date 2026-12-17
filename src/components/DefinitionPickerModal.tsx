@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { SymbolDefinition } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
@@ -18,33 +18,37 @@ export const DefinitionPickerModal: React.FC<DefinitionPickerModalProps> = ({
   onSelect,
 }) => {
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const selectedIdxRef = useRef(0);
+  selectedIdxRef.current = selectedIdx;
 
   useEffect(() => {
     setSelectedIdx(0);
   }, [symbol, definitions]);
 
   useEffect(() => {
-    if (!symbol) return;
+    if (!symbol || definitions.length === 0) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIdx((i) => Math.min(i + 1, Math.max(0, definitions.length - 1)));
+        setSelectedIdx((i) => Math.min(i + 1, definitions.length - 1));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIdx((i) => Math.max(i - 1, 0));
-      } else if (e.key === "Enter" && definitions[selectedIdx]) {
-        e.preventDefault();
-        const item = definitions[selectedIdx];
-        onSelect(item.path, item.line);
-        onClose();
+      } else if (e.key === "Enter") {
+        const item = definitions[selectedIdxRef.current];
+        if (item) {
+          e.preventDefault();
+          onSelect(item.path, item.line);
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [symbol, definitions, selectedIdx, onClose, onSelect]);
+  }, [symbol, definitions, onClose, onSelect]);
 
   if (!symbol || definitions.length === 0) return null;
 

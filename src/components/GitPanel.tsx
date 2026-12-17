@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   FileCode2,
@@ -28,6 +28,143 @@ interface GitPanelProps {
   onGitMutated: (toastMsg?: string) => void;
 }
 
+function statusTag(f: GitChangedFile, isStaged: boolean): string {
+  if (f.untracked) return "U";
+  return isStaged ? f.indexStatus : f.worktreeStatus;
+}
+
+interface GitChangedListsProps {
+  stagedFiles: GitChangedFile[];
+  unstagedFiles: GitChangedFile[];
+  totalFiles: number;
+  busy: boolean;
+  onSelectDiff: (relPath: string, absPath: string, staged: boolean) => void;
+  onOpenFile: (absPath: string) => void;
+  onUnstage: (relPath: string) => void;
+  onDiscard: (relPath: string, untracked: boolean, base: string) => void;
+  onStage: (relPath: string) => void;
+}
+
+const GitChangedLists: React.FC<GitChangedListsProps> = React.memo(
+  ({
+    stagedFiles,
+    unstagedFiles,
+    totalFiles,
+    busy,
+    onSelectDiff,
+    onOpenFile,
+    onUnstage,
+    onDiscard,
+    onStage,
+  }) => {
+    return (
+      <div className="git-lists">
+        <div className="git-section-title">Staged Changes ({stagedFiles.length})</div>
+        {stagedFiles.map((f) => {
+          const base = pathBasename(f.path) || f.path;
+          return (
+            <div
+              key={`staged-${f.path}`}
+              className="git-row"
+              onClick={() => onSelectDiff(f.path, f.absPath, true)}
+              title={f.path}
+            >
+              <FileIcon name={base} size={13} />
+              <span className="git-file-label git-staged">{base}</span>
+              <span className="git-status-badge staged">{statusTag(f, true)}</span>
+              <div className="git-row-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenFile(f.absPath);
+                  }}
+                  title="Open File"
+                >
+                  <FileCode2 size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUnstage(f.path);
+                  }}
+                  title="Unstage"
+                >
+                  <Minus size={12} />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
+        <div className="git-section-title">Changes ({unstagedFiles.length})</div>
+        {unstagedFiles.map((f) => {
+          const base = pathBasename(f.path) || f.path;
+          return (
+            <div
+              key={`unstaged-${f.path}`}
+              className="git-row"
+              onClick={() => onSelectDiff(f.path, f.absPath, false)}
+              title={f.path}
+            >
+              <FileIcon name={base} size={13} />
+              <span className={`git-file-label ${f.untracked ? "git-untracked" : "git-modified"}`}>
+                {base}
+              </span>
+              <span className={`git-status-badge ${f.untracked ? "untracked" : "modified"}`}>
+                {statusTag(f, false)}
+              </span>
+              <div className="git-row-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenFile(f.absPath);
+                  }}
+                  title="Open File"
+                >
+                  <FileCode2 size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDiscard(f.path, f.untracked, base);
+                  }}
+                  title="Discard Changes"
+                >
+                  <RotateCcw size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onStage(f.path);
+                  }}
+                  title="Stage"
+                >
+                  <Plus size={12} />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
+        {totalFiles === 0 && <div className="tree-muted">Working tree clean</div>}
+      </div>
+    );
+  }
+);
+
 export const GitPanel: React.FC<GitPanelProps> = ({
   rootPath,
   refreshTrigger,
@@ -40,51 +177,97 @@ export const GitPanel: React.FC<GitPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadFiles = async () => {
+  const mountedRef = useRef(true);
+  const loadReqIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadReqIdRef.current += 1;
+    };
+  }, []);
+
+  const loadFiles = useCallback(async () => {
     if (!rootPath) return;
+    const reqId = ++loadReqIdRef.current;
     try {
       const list = await gitChangedFiles(rootPath);
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       setFiles(list);
       setError(null);
     } catch (err) {
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       setError(String(err));
     }
-  };
+  }, [rootPath]);
 
   useEffect(() => {
     void loadFiles();
-  }, [rootPath, refreshTrigger]);
+    return () => {
+      loadReqIdRef.current += 1;
+    };
+  }, [rootPath, refreshTrigger, loadFiles]);
 
-  const stagedFiles = files.filter((f) => f.staged);
-  const unstagedFiles = files.filter((f) => f.unstaged || f.untracked);
+  const stagedFiles = useMemo(() => files.filter((f) => f.staged), [files]);
+  const unstagedFiles = useMemo(() => files.filter((f) => f.unstaged || f.untracked), [files]);
 
-  const runAction = async (fn: () => Promise<unknown>, toast?: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await fn();
-      await loadFiles();
-      onGitMutated(toast);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const runAction = useCallback(
+    async (fn: () => Promise<unknown>, toast?: string) => {
+      setBusy(true);
+      setError(null);
+      try {
+        await fn();
+        await loadFiles();
+        if (mountedRef.current) {
+          onGitMutated(toast);
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setError(String(err));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setBusy(false);
+        }
+      }
+    },
+    [loadFiles, onGitMutated]
+  );
 
   const handleCommit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!commitMsg.trim()) return;
+    if (busy || !commitMsg.trim() || stagedFiles.length === 0) return;
     await runAction(async () => {
       await gitCommit(rootPath, commitMsg);
-      setCommitMsg("");
+      if (mountedRef.current) {
+        setCommitMsg("");
+      }
     }, "Committed changes");
   };
 
-  const statusTag = (f: GitChangedFile, isStaged: boolean) => {
-    if (f.untracked) return "U";
-    return isStaged ? f.indexStatus : f.worktreeStatus;
-  };
+  const handleUnstage = useCallback(
+    (relPath: string) => {
+      void runAction(() => gitUnstageFile(rootPath, relPath));
+    },
+    [rootPath, runAction]
+  );
+
+  const handleDiscard = useCallback(
+    (relPath: string, untracked: boolean, base: string) => {
+      if (window.confirm(`Discard changes in ${relPath}?`)) {
+        void runAction(() => gitDiscardFile(rootPath, relPath, untracked), `Discarded ${base}`);
+      }
+    },
+    [rootPath, runAction]
+  );
+
+  const handleStage = useCallback(
+    (relPath: string) => {
+      void runAction(() => gitStageFile(rootPath, relPath));
+    },
+    [rootPath, runAction]
+  );
 
   return (
     <div className="git-panel">
@@ -134,108 +317,17 @@ export const GitPanel: React.FC<GitPanelProps> = ({
 
       {error && <div className="git-error">{error}</div>}
 
-      <div className="git-lists">
-        <div className="git-section-title">Staged Changes ({stagedFiles.length})</div>
-        {stagedFiles.map((f) => {
-          const base = pathBasename(f.path) || f.path;
-          return (
-            <div
-              key={`staged-${f.path}`}
-              className="git-row"
-              onClick={() => onSelectDiff(f.path, f.absPath, true)}
-              title={f.path}
-            >
-              <FileIcon name={base} size={13} />
-              <span className="git-file-label git-staged">{base}</span>
-              <span className="git-status-badge staged">{statusTag(f, true)}</span>
-              <div className="git-row-actions">
-                <button
-                  className="icon-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenFile(f.absPath);
-                  }}
-                  title="Open File"
-                >
-                  <FileCode2 size={12} />
-                </button>
-                <button
-                  className="icon-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void runAction(() => gitUnstageFile(rootPath, f.path));
-                  }}
-                  title="Unstage"
-                >
-                  <Minus size={12} />
-                </button>
-              </div>
-            </div>
-          );
-        })}
-
-        <div className="git-section-title">Changes ({unstagedFiles.length})</div>
-        {unstagedFiles.map((f) => {
-          const base = pathBasename(f.path) || f.path;
-          return (
-            <div
-              key={`unstaged-${f.path}`}
-              className="git-row"
-              onClick={() => onSelectDiff(f.path, f.absPath, false)}
-              title={f.path}
-            >
-              <FileIcon name={base} size={13} />
-              <span className={`git-file-label ${f.untracked ? "git-untracked" : "git-modified"}`}>
-                {base}
-              </span>
-              <span className={`git-status-badge ${f.untracked ? "untracked" : "modified"}`}>
-                {statusTag(f, false)}
-              </span>
-              <div className="git-row-actions">
-                <button
-                  className="icon-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenFile(f.absPath);
-                  }}
-                  title="Open File"
-                >
-                  <FileCode2 size={12} />
-                </button>
-                <button
-                  className="icon-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (window.confirm(`Discard changes in ${f.path}?`)) {
-                      void runAction(
-                        () => gitDiscardFile(rootPath, f.path, f.untracked),
-                        `Discarded ${base}`
-                      );
-                    }
-                  }}
-                  title="Discard Changes"
-                >
-                  <RotateCcw size={12} />
-                </button>
-                <button
-                  className="icon-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void runAction(() => gitStageFile(rootPath, f.path));
-                  }}
-                  title="Stage"
-                >
-                  <Plus size={12} />
-                </button>
-              </div>
-            </div>
-          );
-        })}
-
-        {files.length === 0 && (
-          <div className="tree-muted">Working tree clean</div>
-        )}
-      </div>
+      <GitChangedLists
+        stagedFiles={stagedFiles}
+        unstagedFiles={unstagedFiles}
+        totalFiles={files.length}
+        busy={busy}
+        onSelectDiff={onSelectDiff}
+        onOpenFile={onOpenFile}
+        onUnstage={handleUnstage}
+        onDiscard={handleDiscard}
+        onStage={handleStage}
+      />
     </div>
   );
 };

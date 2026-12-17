@@ -7,11 +7,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,7 +33,138 @@ pub fn configure_tokio_command(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct JobHandle(usize);
+
+    static GLOBAL_JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
+
+    fn job_handle() -> Option<*mut c_void> {
+        GLOBAL_JOB
+            .get_or_init(|| unsafe {
+                let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    let _ = CloseHandle(h);
+                    return None;
+                }
+                Some(JobHandle(h as usize))
+            })
+            .as_ref()
+            .map(|h| h.0 as *mut c_void)
+    }
+
+    pub fn assign_pid(pid: u32) {
+        let Some(job) = job_handle() else {
+            return;
+        };
+        unsafe {
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if !proc.is_null() {
+                let _ = AssignProcessToJobObject(job, proc);
+                let _ = CloseHandle(proc);
+            }
+        }
+    }
+}
+
+static MANAGED_PIDS: OnceLock<StdMutex<HashSet<u32>>> = OnceLock::new();
+
+fn managed_pids() -> &'static StdMutex<HashSet<u32>> {
+    MANAGED_PIDS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+pub fn register_managed_pid(pid: u32) {
+    #[cfg(windows)]
+    win_job::assign_pid(pid);
+    if let Ok(mut set) = managed_pids().lock() {
+        set.insert(pid);
+    }
+}
+
+pub fn unregister_managed_pid(pid: u32) {
+    if let Ok(mut set) = managed_pids().lock() {
+        set.remove(&pid);
+    }
+}
+
+pub fn kill_all_managed_pids_sync() {
+    let pids: Vec<u32> = managed_pids()
+        .lock()
+        .map(|mut set| set.drain().collect())
+        .unwrap_or_default();
+    for pid in pids {
+        kill_pid(pid, true);
+    }
+}
+
 pub fn kill_pid(pid: u32, force: bool) {
+    unregister_managed_pid(pid);
     #[cfg(windows)]
     {
         let _ = force;
@@ -54,9 +186,89 @@ pub fn kill_pid(pid: u32, force: bool) {
     }
 }
 
+pub async fn kill_pid_async(pid: u32, force: bool) {
+    unregister_managed_pid(pid);
+    #[cfg(windows)]
+    {
+        let _ = force;
+        let mut cmd = Command::new("taskkill");
+        configure_tokio_command(&mut cmd);
+        let _ = cmd
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await;
+    }
+    #[cfg(not(windows))]
+    {
+        let sig = if force { "-9" } else { "-TERM" };
+        let _ = Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await;
+    }
+}
+
+/// Reads a single newline-delimited line safely into `buf` up to `max_bytes`.
+/// - Never fails on invalid UTF-8 (uses `String::from_utf8_lossy`).
+/// - If a line exceeds `max_bytes`, discards remaining bytes until `\n` to prevent OOM
+///   while keeping the pipe drained.
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut total_read = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if total_read == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(available.len());
+                buf.extend_from_slice(&available[..take]);
+            }
+            let len = available.len();
+            total_read += len;
+            reader.consume(len);
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
 #[derive(Default)]
 pub struct DepsState {
-    pub installing: Mutex<bool>,
+    pub installing: AtomicBool,
+}
+
+struct InstallFlagGuard<'a>(&'a AtomicBool);
+impl Drop for InstallFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +403,35 @@ fn collect_versioned_bins(parent: &Path, sub: &str) -> Vec<String> {
         .collect()
 }
 
+static PATH_CACHE: OnceLock<RwLock<Option<(Instant, String)>>> = OnceLock::new();
+const PATH_CACHE_TTL: Duration = Duration::from_secs(45);
+
+fn path_cache() -> &'static RwLock<Option<(Instant, String)>> {
+    PATH_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn invalidate_path_cache() {
+    if let Ok(mut guard) = path_cache().write() {
+        *guard = None;
+    }
+}
+
 pub fn build_enriched_path() -> String {
+    if let Ok(guard) = path_cache().read() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < PATH_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = build_enriched_path_uncached();
+    if let Ok(mut guard) = path_cache().write() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn build_enriched_path_uncached() -> String {
     let home = home_dir();
     let mut parts: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -331,9 +571,8 @@ pub fn build_enriched_path() -> String {
         .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
 }
 
-pub fn find_executable(name: &str) -> Option<String> {
-    let enriched = build_enriched_path();
-    for dir in std::env::split_paths(&enriched) {
+fn find_executable_in_path(enriched: &str, name: &str) -> Option<String> {
+    for dir in std::env::split_paths(enriched) {
         if dir.as_os_str().is_empty() {
             continue;
         }
@@ -342,6 +581,11 @@ pub fn find_executable(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn find_executable(name: &str) -> Option<String> {
+    let enriched = build_enriched_path();
+    find_executable_in_path(&enriched, name)
 }
 
 pub fn resolve_rg() -> String {
@@ -387,13 +631,16 @@ pub fn resolve_ts_lsp(workspace_dir: Option<&str>) -> Option<String> {
     find_executable("typescript-language-server")
 }
 
-fn check_one(id: &str, workspace_dir: Option<&str>) -> DepStatus {
-    let has_npm = find_executable("npm").is_some();
-    let has_gem = find_executable("gem").is_some();
-
+fn check_one_with_ctx(
+    id: &str,
+    workspace_dir: Option<&str>,
+    enriched_path: &str,
+    has_npm: bool,
+    has_gem: bool,
+) -> DepStatus {
     match id {
         "rg" => {
-            let found = find_executable("rg");
+            let found = find_executable_in_path(enriched_path, "rg");
             DepStatus {
                 id: "rg".to_string(),
                 name: "Ripgrep (rg)".to_string(),
@@ -419,7 +666,7 @@ fn check_one(id: &str, workspace_dir: Option<&str>) -> DepStatus {
             }
         }
         "agy" => {
-            let found = find_executable("agy");
+            let found = find_executable_in_path(enriched_path, "agy");
             DepStatus {
                 id: "agy".to_string(),
                 name: "Antigravity CLI (agy)".to_string(),
@@ -437,7 +684,7 @@ fn check_one(id: &str, workspace_dir: Option<&str>) -> DepStatus {
             }
         }
         "codex" => {
-            let found = find_executable("codex");
+            let found = find_executable_in_path(enriched_path, "codex");
             DepStatus {
                 id: "codex".to_string(),
                 name: "OpenAI Codex CLI (codex)".to_string(),
@@ -456,7 +703,7 @@ fn check_one(id: &str, workspace_dir: Option<&str>) -> DepStatus {
             }
         }
         "claude" => {
-            let found = find_executable("claude");
+            let found = find_executable_in_path(enriched_path, "claude");
             DepStatus {
                 id: "claude".to_string(),
                 name: "Claude Code CLI (claude)".to_string(),
@@ -532,12 +779,22 @@ fn check_one(id: &str, workspace_dir: Option<&str>) -> DepStatus {
     }
 }
 
+fn check_one(id: &str, workspace_dir: Option<&str>) -> DepStatus {
+    let enriched = build_enriched_path();
+    let has_npm = find_executable_in_path(&enriched, "npm").is_some();
+    let has_gem = find_executable_in_path(&enriched, "gem").is_some();
+    check_one_with_ctx(id, workspace_dir, &enriched, has_npm, has_gem)
+}
+
 const ALL_DEP_IDS: [&str; 6] = ["rg", "agy", "codex", "claude", "ts_lsp", "ruby_lsp"];
 
 pub fn check_all(workspace_dir: Option<&str>) -> Vec<DepStatus> {
+    let enriched = build_enriched_path();
+    let has_npm = find_executable_in_path(&enriched, "npm").is_some();
+    let has_gem = find_executable_in_path(&enriched, "gem").is_some();
     ALL_DEP_IDS
         .iter()
-        .map(|id| check_one(id, workspace_dir))
+        .map(|id| check_one_with_ctx(id, workspace_dir, &enriched, has_npm, has_gem))
         .collect()
 }
 
@@ -593,15 +850,23 @@ async fn run_install_script(app: &AppHandle, id: &str, script: &str) -> Result<(
         .spawn()
         .map_err(|e| format!("Không thể chạy trình cài đặt: {}", e))?;
 
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        register_managed_pid(pid);
+    }
+
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+
+    const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 
     let app_out = app.clone();
     let id_out = id.to_string();
     let out_task = tokio::spawn(async move {
         if let Some(out) = stdout {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::with_capacity(512);
+            while let Ok(Some(line)) = read_bounded_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES).await {
                 if !line.trim().is_empty() {
                     emit_log(&app_out, &id_out, "log", line);
                 }
@@ -614,8 +879,9 @@ async fn run_install_script(app: &AppHandle, id: &str, script: &str) -> Result<(
     let err_task = tokio::spawn(async move {
         let mut last_lines: Vec<String> = Vec::new();
         if let Some(err) = stderr {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::with_capacity(512);
+            while let Ok(Some(line)) = read_bounded_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES).await {
                 if !line.trim().is_empty() {
                     emit_log(&app_err, &id_err, "log", line.clone());
                     last_lines.push(line);
@@ -630,16 +896,37 @@ async fn run_install_script(app: &AppHandle, id: &str, script: &str) -> Result<(
 
     let wait_res = tokio::time::timeout(Duration::from_secs(300), child.wait()).await;
     let status = match wait_res {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(format!("Lỗi tiến trình cài đặt: {}", e)),
+        Ok(Ok(s)) => {
+            if let Some(pid) = child_pid {
+                unregister_managed_pid(pid);
+            }
+            s
+        }
+        Ok(Err(e)) => {
+            if let Some(pid) = child_pid {
+                kill_pid_async(pid, true).await;
+            }
+            out_task.abort();
+            err_task.abort();
+            return Err(format!("Lỗi tiến trình cài đặt: {}", e));
+        }
         Err(_) => {
+            if let Some(pid) = child_pid {
+                kill_pid_async(pid, true).await;
+            }
             let _ = child.kill().await;
+            out_task.abort();
+            err_task.abort();
             return Err("Quá thời gian cài đặt (5 phút)".to_string());
         }
     };
 
-    let _ = out_task.await;
-    let err_tail = err_task.await.unwrap_or_default();
+    let _ = tokio::time::timeout(Duration::from_secs(2), out_task).await;
+    let err_tail = tokio::time::timeout(Duration::from_secs(2), err_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
 
     if status.success() {
         Ok(())
@@ -977,21 +1264,29 @@ pub async fn deps_install(
     ids: Vec<String>,
     workspace_dir: Option<String>,
 ) -> Result<Vec<DepStatus>, String> {
+    if state
+        .installing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
     {
-        let mut guard = state.installing.lock().await;
-        if *guard {
-            return Err("Đang có tiến trình cài đặt khác chạy, vui lòng đợi xong.".to_string());
-        }
-        *guard = true;
+        return Err("Đang có tiến trình cài đặt khác chạy, vui lòng đợi xong.".to_string());
     }
+    let _guard = InstallFlagGuard(&state.installing);
 
-    let _ = fs::create_dir_all(matchbox_bin_dir());
-    let _ = fs::create_dir_all(matchbox_npm_bin_dir());
+    let _ = tokio::task::spawn_blocking(|| {
+        let _ = fs::create_dir_all(matchbox_bin_dir());
+        let _ = fs::create_dir_all(matchbox_npm_bin_dir());
+    })
+    .await;
 
     let mut errors: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     for id in ids {
-        let current = check_one(&id, workspace_dir.as_deref());
+        let id_check = id.clone();
+        let ws_check = workspace_dir.clone();
+        let current = tokio::task::spawn_blocking(move || check_one(&id_check, ws_check.as_deref()))
+            .await
+            .map_err(|e| format!("Deps check failed: {}", e))?;
         if current.installed {
             emit_log(&app, &id, "done", format!("{} đã được cài sẵn.", current.name));
             continue;
@@ -1007,7 +1302,14 @@ pub async fn deps_install(
         match install_script_for(&id) {
             Ok(script) => match run_install_script(&app, &id, &script).await {
                 Ok(()) => {
-                    let after = check_one(&id, workspace_dir.as_deref());
+                    invalidate_path_cache();
+                    let id_after = id.clone();
+                    let ws_after = workspace_dir.clone();
+                    let after = tokio::task::spawn_blocking(move || {
+                        check_one(&id_after, ws_after.as_deref())
+                    })
+                    .await
+                    .map_err(|e| format!("Deps check failed: {}", e))?;
                     if after.installed {
                         emit_log(
                             &app,
@@ -1040,12 +1342,11 @@ pub async fn deps_install(
         }
     }
 
-    {
-        let mut guard = state.installing.lock().await;
-        *guard = false;
-    }
-
-    let mut statuses = check_all(workspace_dir.as_deref());
+    invalidate_path_cache();
+    let ws_final = workspace_dir.clone();
+    let mut statuses = tokio::task::spawn_blocking(move || check_all(ws_final.as_deref()))
+        .await
+        .map_err(|e| format!("Deps check failed: {}", e))?;
     for st in &mut statuses {
         if let Some(err) = errors.get(&st.id) {
             if !st.installed {

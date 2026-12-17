@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -72,11 +72,37 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const authRunIdRef = useRef(0);
+  const copyUrlTimerRef = useRef<number | null>(null);
+  const copyCodeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      authRunIdRef.current += 1;
+      if (copyUrlTimerRef.current !== null) {
+        window.clearTimeout(copyUrlTimerRef.current);
+        copyUrlTimerRef.current = null;
+      }
+      if (copyCodeTimerRef.current !== null) {
+        window.clearTimeout(copyCodeTimerRef.current);
+        copyCodeTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (open) {
       setSelectedTab(provider);
       setShowApiKeyForm(false);
       setApiKeyInput("");
+      setAuthLogs([]);
+      setAuthUrl(null);
+      setDeviceCode(null);
+      setAuthCode("");
+      setStatusMessage(null);
+      setErrorMsg(null);
+      setCopiedUrl(false);
+      setCopiedCode(false);
     }
   }, [open, provider]);
 
@@ -117,7 +143,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       } else {
         unlisten = fn;
       }
-    });
+    }).catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
@@ -146,101 +172,127 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   };
 
   const handleClose = () => {
+    authRunIdRef.current += 1;
     if (busyMode === "auto" || busyMode === "manual") {
-      void acpCancelLogin();
-      setBusyMode(null);
+      void acpCancelLogin().catch(() => {});
     }
+    setBusyMode(null);
     onClose();
   };
 
-  const finishAuthSuccess = async (msg: string) => {
+  const finishAuthSuccess = async (msg: string, runId: number, targetTab: AgentProvider) => {
+    if (runId !== authRunIdRef.current) return;
     setStatusMessage(msg);
     try {
-      const st = await acpAuthStatus(selectedTab);
+      const st = await acpAuthStatus(targetTab);
+      if (runId !== authRunIdRef.current) return;
       setAuthStatus(st);
     } catch {
-      // ignore
+      if (runId !== authRunIdRef.current) return;
     }
-    if (selectedTab !== provider) {
-      onProviderChange(selectedTab);
+    if (runId !== authRunIdRef.current) return;
+    if (targetTab !== provider) {
+      onProviderChange(targetTab);
     } else {
       onAccountChanged();
     }
   };
 
   const handleSwitchAuto = async () => {
+    const runId = ++authRunIdRef.current;
+    const targetTab = selectedTab;
     resetFeedback();
     setShowApiKeyForm(false);
     setBusyMode("auto");
     try {
-      if (isCodex) {
+      if (targetTab === "codex") {
         if (authStatus?.authenticated) {
           setStatusMessage("Đang đăng xuất tài khoản Codex cũ...");
           await acpLogout("codex");
+          if (runId !== authRunIdRef.current) return;
         }
         setStatusMessage("Đang mở trình duyệt — đăng nhập ChatGPT xong sẽ tự kết nối lại...");
         await acpLogin(false, "codex", "chatgpt");
-        await finishAuthSuccess("Đăng nhập Codex thành công! Đang kết nối lại...");
-      } else if (isClaude) {
+        if (runId !== authRunIdRef.current) return;
+        await finishAuthSuccess("Đăng nhập Codex thành công! Đang kết nối lại...", runId, targetTab);
+      } else if (targetTab === "claude") {
         if (authStatus?.authenticated) {
           setStatusMessage("Đang đăng xuất tài khoản Claude cũ...");
           await acpLogout("claude");
+          if (runId !== authRunIdRef.current) return;
         }
         setStatusMessage("Đang mở trình duyệt — đăng nhập Claude.ai xong sẽ tự kết nối lại...");
         await acpLogin(false, "claude", "claude");
-        await finishAuthSuccess("Đăng nhập Claude thành công! Đang kết nối lại...");
+        if (runId !== authRunIdRef.current) return;
+        await finishAuthSuccess("Đăng nhập Claude thành công! Đang kết nối lại...", runId, targetTab);
       } else {
         setStatusMessage("Đang đăng xuất tài khoản cũ...");
         await acpLogout("antigravity");
+        if (runId !== authRunIdRef.current) return;
         setStatusMessage("Đang mở trình duyệt — chọn tài khoản Google xong sẽ tự đăng nhập...");
         await acpLogin(false, "antigravity");
-        await finishAuthSuccess("Đổi tài khoản thành công! Đang kết nối lại Antigravity...");
+        if (runId !== authRunIdRef.current) return;
+        await finishAuthSuccess("Đổi tài khoản thành công! Đang kết nối lại Antigravity...", runId, targetTab);
       }
     } catch (err) {
+      if (runId !== authRunIdRef.current) return;
       setErrorMsg(String(err));
       setStatusMessage(null);
     } finally {
-      setBusyMode(null);
+      if (runId === authRunIdRef.current) {
+        setBusyMode(null);
+      }
     }
   };
 
   const handleSwitchWithCode = async () => {
+    const runId = ++authRunIdRef.current;
+    const targetTab = selectedTab;
     resetFeedback();
     setShowApiKeyForm(false);
     setBusyMode("manual");
     try {
-      if (isCodex) {
+      if (targetTab === "codex") {
         if (authStatus?.authenticated) {
           setStatusMessage("Đang đăng xuất tài khoản Codex cũ...");
           await acpLogout("codex");
+          if (runId !== authRunIdRef.current) return;
         }
         setStatusMessage(
           "Mở link bên dưới (có thể dùng cửa sổ ẩn danh) → nhập mã Device Code để hoàn tất đăng nhập:"
         );
         await acpLogin(true, "codex", "device");
-        await finishAuthSuccess("Đăng nhập Codex thành công! Đang kết nối lại...");
-      } else if (isClaude) {
+        if (runId !== authRunIdRef.current) return;
+        await finishAuthSuccess("Đăng nhập Codex thành công! Đang kết nối lại...", runId, targetTab);
+      } else if (targetTab === "claude") {
         if (authStatus?.authenticated) {
           setStatusMessage("Đang đăng xuất tài khoản Claude cũ...");
           await acpLogout("claude");
+          if (runId !== authRunIdRef.current) return;
         }
         setStatusMessage("Đang mở trình duyệt — đăng nhập Anthropic Console (API billing)...");
         await acpLogin(false, "claude", "console");
-        await finishAuthSuccess("Đăng nhập Claude Console thành công! Đang kết nối lại...");
+        if (runId !== authRunIdRef.current) return;
+        await finishAuthSuccess("Đăng nhập Claude Console thành công! Đang kết nối lại...", runId, targetTab);
       } else {
         setStatusMessage("Đang đăng xuất tài khoản cũ...");
         await acpLogout("antigravity");
+        if (runId !== authRunIdRef.current) return;
         setStatusMessage(
           "Copy link bên dưới mở bằng cửa sổ ẩn danh → đăng nhập → dán Authorization Code vào ô dưới:"
         );
         await acpLogin(true, "antigravity");
-        await finishAuthSuccess("Đăng nhập thành công! Đang kết nối lại Antigravity...");
+        if (runId !== authRunIdRef.current) return;
+        await finishAuthSuccess("Đăng nhập thành công! Đang kết nối lại Antigravity...", runId, targetTab);
       }
     } catch (err) {
+      if (runId !== authRunIdRef.current) return;
       setErrorMsg(String(err));
       setStatusMessage(null);
     } finally {
-      setBusyMode(null);
+      if (runId === authRunIdRef.current) {
+        setBusyMode(null);
+      }
     }
   };
 
@@ -248,60 +300,78 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     e.preventDefault();
     const key = apiKeyInput.trim();
     if (!key || busyMode) return;
+    const runId = ++authRunIdRef.current;
+    const targetTab = selectedTab;
     resetFeedback();
     setBusyMode("apikey");
     try {
       setStatusMessage("Đang lưu OpenAI API Key cho Codex...");
       await acpLogin(false, "codex", "apiKey", key);
+      if (runId !== authRunIdRef.current) return;
       setApiKeyInput("");
       setShowApiKeyForm(false);
-      await finishAuthSuccess("Đã đăng nhập Codex bằng API Key! Đang kết nối lại...");
+      await finishAuthSuccess("Đã đăng nhập Codex bằng API Key! Đang kết nối lại...", runId, targetTab);
     } catch (err) {
+      if (runId !== authRunIdRef.current) return;
       setErrorMsg(String(err));
       setStatusMessage(null);
     } finally {
-      setBusyMode(null);
+      if (runId === authRunIdRef.current) {
+        setBusyMode(null);
+      }
     }
   };
 
   const handleSubmitCode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!authCode.trim() || submittingCode) return;
+    const runId = authRunIdRef.current;
     setSubmittingCode(true);
     setErrorMsg(null);
     try {
       await acpSubmitLoginCode(authCode.trim());
+      if (runId !== authRunIdRef.current) return;
       setAuthCode("");
       setStatusMessage("Đã gửi mã xác nhận, đang hoàn tất đăng nhập...");
     } catch (err) {
+      if (runId !== authRunIdRef.current) return;
       setErrorMsg(String(err));
     } finally {
-      setSubmittingCode(false);
+      if (runId === authRunIdRef.current) {
+        setSubmittingCode(false);
+      }
     }
   };
 
   const handleSignOut = async () => {
+    const runId = ++authRunIdRef.current;
+    const targetTab = selectedTab;
     resetFeedback();
     setShowApiKeyForm(false);
     setBusyMode("logout");
     try {
-      await acpLogout(selectedTab);
+      await acpLogout(targetTab);
+      if (runId !== authRunIdRef.current) return;
       setStatusMessage(
-        isCodex
+        targetTab === "codex"
           ? "Đã đăng xuất khỏi tài khoản Codex."
-          : isClaude
+          : targetTab === "claude"
             ? "Đã đăng xuất khỏi tài khoản Claude."
             : "Đã đăng xuất khỏi tài khoản Google."
       );
-      const st = await acpAuthStatus(selectedTab).catch(() => null);
+      const st = await acpAuthStatus(targetTab).catch(() => null);
+      if (runId !== authRunIdRef.current) return;
       setAuthStatus(st);
-      if (selectedTab === provider) {
+      if (targetTab === provider) {
         onAccountChanged();
       }
     } catch (err) {
+      if (runId !== authRunIdRef.current) return;
       setErrorMsg(String(err));
     } finally {
-      setBusyMode(null);
+      if (runId === authRunIdRef.current) {
+        setBusyMode(null);
+      }
     }
   };
 
@@ -310,10 +380,22 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       await navigator.clipboard.writeText(value);
       if (kind === "url") {
         setCopiedUrl(true);
-        setTimeout(() => setCopiedUrl(false), 1600);
+        if (copyUrlTimerRef.current !== null) {
+          window.clearTimeout(copyUrlTimerRef.current);
+        }
+        copyUrlTimerRef.current = window.setTimeout(() => {
+          copyUrlTimerRef.current = null;
+          setCopiedUrl(false);
+        }, 1600);
       } else {
         setCopiedCode(true);
-        setTimeout(() => setCopiedCode(false), 1600);
+        if (copyCodeTimerRef.current !== null) {
+          window.clearTimeout(copyCodeTimerRef.current);
+        }
+        copyCodeTimerRef.current = window.setTimeout(() => {
+          copyCodeTimerRef.current = null;
+          setCopiedCode(false);
+        }, 1600);
       }
     } catch {
       // ignore

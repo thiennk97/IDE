@@ -4,9 +4,15 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
+use tokio::sync::mpsc;
+
+const TERM_BATCH_MAX_BYTES: usize = 64 * 1024;
+const TERM_BATCH_WINDOW_MS: u64 = 12;
 
 struct TerminalSession {
+    pid: Option<u32>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -14,7 +20,7 @@ struct TerminalSession {
 
 #[derive(Default)]
 pub struct TerminalState {
-    sessions: Mutex<HashMap<String, Arc<TerminalSession>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<TerminalSession>>>>,
     counter: AtomicU64,
 }
 
@@ -33,11 +39,18 @@ struct TermExitPayload {
 
 impl TerminalState {
     pub fn kill_all_sync(&self) {
-        if let Ok(mut map) = self.sessions.lock() {
-            for (_, sess) in map.drain() {
-                if let Ok(mut child) = sess.child.lock() {
-                    let _ = child.kill();
-                }
+        let drained: Vec<Arc<TerminalSession>> = self
+            .sessions
+            .lock()
+            .map(|mut map| map.drain().map(|(_, s)| s).collect())
+            .unwrap_or_default();
+        for sess in drained {
+            if let Some(pid) = sess.pid {
+                crate::deps::kill_pid(pid, true);
+            }
+            if let Ok(mut child) = sess.child.lock() {
+                let _ = child.kill();
+                let _ = child.try_wait();
             }
         }
     }
@@ -49,10 +62,7 @@ fn default_shell() -> (String, Vec<String>) {
         if let Some(pwsh) = crate::deps::find_executable("pwsh") {
             return (pwsh, vec!["-NoLogo".to_string()]);
         }
-        (
-            "powershell.exe".to_string(),
-            vec!["-NoLogo".to_string()],
-        )
+        ("powershell.exe".to_string(), vec!["-NoLogo".to_string()])
     }
     #[cfg(not(windows))]
     {
@@ -64,108 +74,220 @@ fn default_shell() -> (String, Vec<String>) {
     }
 }
 
+/// Decodes as much valid UTF-8 as possible from `carry`, keeping any incomplete trailing
+/// multi-byte sequence (1..3 bytes) for the next read chunk.
+fn decode_utf8_streaming(carry: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut offset = 0usize;
+    while offset < carry.len() {
+        match std::str::from_utf8(&carry[offset..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                offset = carry.len();
+                break;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&carry[offset..offset + valid_len]) {
+                        out.push_str(valid);
+                    }
+                    offset += valid_len;
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    offset += err_len;
+                } else {
+                    // Incomplete multi-byte sequence at the end of buffer: keep for next read
+                    break;
+                }
+            }
+        }
+    }
+    if offset > 0 {
+        carry.drain(..offset);
+    }
+    out
+}
+
 #[tauri::command]
-pub fn term_spawn(
+pub async fn term_spawn(
     app: AppHandle,
     state: State<'_, TerminalState>,
     cwd: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<String, String> {
-    let pty_system = native_pty_system();
-    let size = PtySize {
-        rows: rows.unwrap_or(24).max(4),
-        cols: cols.unwrap_or(100).max(20),
-        pixel_width: 0,
-        pixel_height: 0,
-    };
-
-    let pair = pty_system
-        .openpty(size)
-        .map_err(|e| format!("Failed to open PTY: {}", e))?;
-
-    let (shell_bin, shell_args) = default_shell();
-    let mut cmd = CommandBuilder::new(&shell_bin);
-    for arg in &shell_args {
-        cmd.arg(arg);
-    }
-
-    let target_cwd = cwd
-        .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).is_dir())
-        .unwrap_or_else(crate::fs_ops::default_workspace_dir);
-    if std::path::Path::new(&target_cwd).is_dir() {
-        cmd.cwd(&target_cwd);
-    }
-    cmd.env("PATH", crate::deps::build_enriched_path());
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| format!("Failed to spawn shell '{}': {}", shell_bin, e))?;
-    drop(pair.slave);
-
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| format!("Failed to open PTY reader: {}", e))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| format!("Failed to open PTY writer: {}", e))?;
-
+    let sessions = Arc::clone(&state.sessions);
     let id = format!(
         "term-{}",
         state.counter.fetch_add(1, Ordering::SeqCst) + 1
     );
+    let id_for_spawn = id.clone();
 
-    let session = Arc::new(TerminalSession {
-        master: Mutex::new(pair.master),
-        writer: Mutex::new(writer),
-        child: Mutex::new(child),
-    });
+    let (reader, session_pid) = tokio::task::spawn_blocking(move || -> Result<(Box<dyn Read + Send>, Option<u32>), String> {
+        let pty_system = native_pty_system();
+        let size = PtySize {
+            rows: rows.unwrap_or(24).max(4),
+            cols: cols.unwrap_or(100).max(20),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
 
-    {
-        let mut map = state
-            .sessions
-            .lock()
-            .map_err(|_| "Terminal state lock poisoned".to_string())?;
-        map.insert(id.clone(), session);
-    }
+        let pair = pty_system
+            .openpty(size)
+            .map_err(|e| format!("Failed to open PTY: {}", e))?;
 
-    let id_for_thread = id.clone();
+        let (shell_bin, shell_args) = default_shell();
+        let mut cmd = CommandBuilder::new(&shell_bin);
+        for arg in &shell_args {
+            cmd.arg(arg);
+        }
+
+        let target_cwd = cwd
+            .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).is_dir())
+            .unwrap_or_else(crate::fs_ops::default_workspace_dir);
+        if std::path::Path::new(&target_cwd).is_dir() {
+            cmd.cwd(&target_cwd);
+        }
+        cmd.env("PATH", crate::deps::build_enriched_path());
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("Failed to spawn shell '{}': {}", shell_bin, e))?;
+        drop(pair.slave);
+
+        let pid = child.process_id();
+
+        let reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.try_wait();
+                return Err(format!("Failed to open PTY reader: {}", e));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.try_wait();
+                return Err(format!("Failed to open PTY writer: {}", e));
+            }
+        };
+
+        if let Some(p) = pid {
+            crate::deps::register_managed_pid(p);
+        }
+
+        let session = Arc::new(TerminalSession {
+            pid,
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            child: Mutex::new(child),
+        });
+
+        {
+            let mut map = sessions
+                .lock()
+                .map_err(|_| "Terminal state lock poisoned".to_string())?;
+            map.insert(id_for_spawn, session);
+        }
+
+        Ok((reader, pid))
+    })
+    .await
+    .map_err(|e| format!("Terminal spawn task failed: {}", e))??;
+
+    // Bounded channel provides automatic backpressure under high-output commands (e.g. `yes` / huge logs)
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut reader = reader;
+        let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let _ = app.emit(
-                        "term-output",
-                        TermOutputPayload {
-                            id: id_for_thread.clone(),
-                            data: text,
-                        },
-                    );
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
                 }
                 Err(_) => break,
             }
         }
-        let _ = app.emit(
-            "term-exit",
-            TermExitPayload {
-                id: id_for_thread,
-            },
-        );
+    });
+
+    let sessions_cleanup = Arc::clone(&state.sessions);
+    let id_for_task = id.clone();
+    tokio::spawn(async move {
+        let mut carry: Vec<u8> = Vec::with_capacity(8192);
+        let batch_window = Duration::from_millis(TERM_BATCH_WINDOW_MS);
+
+        while let Some(first) = rx.recv().await {
+            carry.extend_from_slice(&first);
+            let deadline = tokio::time::Instant::now() + batch_window;
+            while carry.len() < TERM_BATCH_MAX_BYTES {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Some(more)) => carry.extend_from_slice(&more),
+                    _ => break,
+                }
+            }
+            let text = decode_utf8_streaming(&mut carry);
+            if !text.is_empty() {
+                let _ = app.emit(
+                    "term-output",
+                    TermOutputPayload {
+                        id: id_for_task.clone(),
+                        data: text,
+                    },
+                );
+            }
+        }
+
+        // Flush any remaining trailing incomplete bytes as replacement chars
+        if !carry.is_empty() {
+            let tail = String::from_utf8_lossy(&carry).into_owned();
+            let _ = app.emit(
+                "term-output",
+                TermOutputPayload {
+                    id: id_for_task.clone(),
+                    data: tail,
+                },
+            );
+        }
+
+        // Remove exited session and reap child process on blocking pool
+        let removed = sessions_cleanup
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&id_for_task));
+        if let Some(sess) = removed {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut child) = sess.child.lock() {
+                    let _ = child.try_wait();
+                }
+            })
+            .await;
+        }
+        if let Some(pid) = session_pid {
+            crate::deps::unregister_managed_pid(pid);
+        }
+
+        let _ = app.emit("term-exit", TermExitPayload { id: id_for_task });
     });
 
     Ok(id)
 }
 
 #[tauri::command]
-pub fn term_write(
+pub async fn term_write(
     state: State<'_, TerminalState>,
     id: String,
     data: String,
@@ -178,20 +300,25 @@ pub fn term_write(
         map.get(&id).cloned()
     };
     if let Some(sess) = sess {
-        let mut writer = sess
-            .writer
-            .lock()
-            .map_err(|_| "Terminal writer lock poisoned".to_string())?;
-        writer
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("Terminal write failed: {}", e))?;
-        let _ = writer.flush();
+        tokio::task::spawn_blocking(move || {
+            let mut writer = sess
+                .writer
+                .lock()
+                .map_err(|_| "Terminal writer lock poisoned".to_string())?;
+            writer
+                .write_all(data.as_bytes())
+                .map_err(|e| format!("Terminal write failed: {}", e))?;
+            let _ = writer.flush();
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("Terminal write task failed: {}", e))??;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn term_resize(
+pub async fn term_resize(
     state: State<'_, TerminalState>,
     id: String,
     cols: u16,
@@ -205,22 +332,23 @@ pub fn term_resize(
         map.get(&id).cloned()
     };
     if let Some(sess) = sess {
-        let master = sess
-            .master
-            .lock()
-            .map_err(|_| "Terminal master lock poisoned".to_string())?;
-        let _ = master.resize(PtySize {
-            rows: rows.max(2),
-            cols: cols.max(10),
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(master) = sess.master.lock() {
+                let _ = master.resize(PtySize {
+                    rows: rows.max(2),
+                    cols: cols.max(10),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
+        })
+        .await;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn term_kill(state: State<'_, TerminalState>, id: String) -> Result<(), String> {
+pub async fn term_kill(state: State<'_, TerminalState>, id: String) -> Result<(), String> {
     let sess = {
         let mut map = state
             .sessions
@@ -229,9 +357,16 @@ pub fn term_kill(state: State<'_, TerminalState>, id: String) -> Result<(), Stri
         map.remove(&id)
     };
     if let Some(sess) = sess {
-        if let Ok(mut child) = sess.child.lock() {
-            let _ = child.kill();
+        if let Some(pid) = sess.pid {
+            crate::deps::kill_pid_async(pid, true).await;
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut child) = sess.child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })
+        .await;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -23,6 +23,8 @@ interface SetupModalProps {
   onInstallIds: (ids: string[]) => void;
 }
 
+const MAX_DISPLAY_LOG_LINES = 500;
+
 export const SetupModal: React.FC<SetupModalProps> = ({
   open,
   deps,
@@ -34,13 +36,22 @@ export const SetupModal: React.FC<SetupModalProps> = ({
   onRefresh,
   onInstallIds,
 }) => {
-  const logEndRef = useRef<HTMLDivElement>(null);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+  const visibleLogs = useMemo(
+    () => (logs.length > MAX_DISPLAY_LOG_LINES ? logs.slice(-MAX_DISPLAY_LOG_LINES) : logs),
+    [logs]
+  );
 
   useEffect(() => {
-    if (open && logs.length > 0) {
-      logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [open, logs]);
+    if (!open || visibleLogs.length === 0) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = logPreRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [open, visibleLogs]);
 
   if (!open) return null;
 
@@ -192,9 +203,8 @@ export const SetupModal: React.FC<SetupModalProps> = ({
                 <Terminal size={12} />
                 <span>Log cài đặt trực tiếp</span>
               </div>
-              <pre className="setup-log-pre">
-                {logs.join("\n")}
-                <div ref={logEndRef} />
+              <pre ref={logPreRef} className="setup-log-pre">
+                {visibleLogs.join("\n")}
               </pre>
             </div>
           )}

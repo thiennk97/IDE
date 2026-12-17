@@ -116,6 +116,11 @@ function appendInlineMarkdown(
   }
 }
 
+const FENCE_OPEN_RE = /^\s*(?:(`{3,})([^`]*)|(~{3,})([^~]*))$/;
+const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+const HEADING_RE = /^\s*#{1,6}\s+(.*)$/;
+const LIST_RE = /^\s*[-*+]\s+(.*)$/;
+
 export function renderLspHoverDom(
   rawMarkdown: string,
   onNavigate?: (path: string, line: number) => void
@@ -147,10 +152,11 @@ export function renderLspHoverDom(
     }
 
     // Fenced code block (```lang ... ``` or ~~~lang ... ~~~)
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})\s*([\w#.+-]*)\s*$/);
+    const fenceMatch = line.match(FENCE_OPEN_RE);
     if (fenceMatch) {
-      const fenceChar = fenceMatch[1][0];
-      const fenceLen = fenceMatch[1].length;
+      const fenceDelim = fenceMatch[1] || fenceMatch[3];
+      const fenceChar = fenceDelim[0];
+      const fenceLen = fenceDelim.length;
       const closeRe = new RegExp(`^\\s*${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
       i++;
       const codeLines: string[] = [];
@@ -176,37 +182,43 @@ export function renderLspHoverDom(
     }
 
     // Horizontal rule
-    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+    if (HR_RE.test(line)) {
       pushHr();
       i++;
       continue;
     }
 
     // Heading (# .. ######)
-    const headingMatch = line.match(/^\s*#{1,6}\s+(.+)$/);
+    const headingMatch = line.match(HEADING_RE);
     if (headingMatch) {
-      const heading = document.createElement("div");
-      heading.className = "cm-hover-heading";
-      appendInlineMarkdown(heading, headingMatch[1].trim(), onNavigate);
-      root.appendChild(heading);
+      const headingText = headingMatch[1].trim();
+      if (headingText) {
+        const heading = document.createElement("div");
+        heading.className = "cm-hover-heading";
+        appendInlineMarkdown(heading, headingText, onNavigate);
+        root.appendChild(heading);
+      }
       i++;
       continue;
     }
 
     // Bullet list item
-    const listMatch = line.match(/^\s*[-*+]\s+(.+)$/);
+    const listMatch = line.match(LIST_RE);
     if (listMatch) {
-      const item = document.createElement("div");
-      item.className = "cm-hover-list-item";
-      const bullet = document.createElement("span");
-      bullet.className = "cm-hover-bullet";
-      bullet.textContent = "•";
-      const body = document.createElement("span");
-      body.className = "cm-hover-list-body";
-      appendInlineMarkdown(body, listMatch[1].trim(), onNavigate);
-      item.appendChild(bullet);
-      item.appendChild(body);
-      root.appendChild(item);
+      const listText = listMatch[1].trim();
+      if (listText) {
+        const item = document.createElement("div");
+        item.className = "cm-hover-list-item";
+        const bullet = document.createElement("span");
+        bullet.className = "cm-hover-bullet";
+        bullet.textContent = "•";
+        const body = document.createElement("span");
+        body.className = "cm-hover-list-body";
+        appendInlineMarkdown(body, listText, onNavigate);
+        item.appendChild(bullet);
+        item.appendChild(body);
+        root.appendChild(item);
+      }
       i++;
       continue;
     }
@@ -217,14 +229,20 @@ export function renderLspHoverDom(
       const cur = lines[i];
       if (
         !cur.trim() ||
-        /^\s*(`{3,}|~{3,})/.test(cur) ||
-        /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(cur) ||
-        /^\s*#{1,6}\s+/.test(cur) ||
-        /^\s*[-*+]\s+/.test(cur)
+        FENCE_OPEN_RE.test(cur) ||
+        HR_RE.test(cur) ||
+        HEADING_RE.test(cur) ||
+        LIST_RE.test(cur)
       ) {
         break;
       }
       paraLines.push(cur.trim());
+      i++;
+    }
+
+    // Hard progress guard so malformed lines can never cause an infinite loop
+    if (paraLines.length === 0) {
+      paraLines.push(lines[i].trim());
       i++;
     }
 

@@ -59,12 +59,31 @@ interface ToolCallItem {
   kind?: string;
 }
 
+const SUBAGENT_TOOL_RE = /subagent|invoke_subagent|delegate|spawn_agent|swarm|\bagent\b|\btask\b/i;
+
+function isSubagentTool(tool: ToolCallItem): boolean {
+  if (tool.status !== "in_progress") return false;
+  return SUBAGENT_TOOL_RE.test(tool.kind || "") || SUBAGENT_TOOL_RE.test(tool.title || "");
+}
+
+interface RunningSubagentInfo {
+  id: string;
+  title: string;
+  kind?: string;
+  sessionId: string;
+  threadTitle: string;
+  isCurrentThread: boolean;
+}
+
+const MAX_PASTED_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_PASTED_IMAGES = 8;
+const MAX_CACHED_IDLE_THREADS = 10;
+
 interface PastedImageItem {
   id: string;
   name: string;
   mimeType: string;
   dataBase64: string;
-  previewUrl: string;
 }
 
 interface ChatMessage {
@@ -97,6 +116,7 @@ interface ThreadState {
   queue: QueuedPromptItem[];
   hasUnreadDone: boolean;
   errorMsg: string | null;
+  lastAccessedAt: number;
 }
 
 export interface ModelQuotaSummary {
@@ -299,13 +319,29 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     onRetryPrompt,
   }) => {
     const [copied, setCopied] = useState(false);
+    const copyTimerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = null;
+        }
+      };
+    }, []);
 
     const handleCopy = async () => {
       if (!msg.text) return;
       try {
         await navigator.clipboard.writeText(msg.text);
         setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1500);
       } catch {
         // ignore
       }
@@ -439,6 +475,7 @@ function createEmptyThread(
     queue: [],
     hasUnreadDone: false,
     errorMsg: null,
+    lastAccessedAt: Date.now(),
   };
 }
 
@@ -486,6 +523,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [subagentListOpen, setSubagentListOpen] = useState(false);
 
   // Per-(provider, workspace) view snapshot so switching Project or Provider never loses running threads!
   const contextViewsRef = useRef<
@@ -526,6 +564,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   >({});
   const deltaFlushRafRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
+  const scrollNowRaf1Ref = useRef<number | null>(null);
+  const scrollNowRaf2Ref = useRef<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+  const threadsByIdRef = useRef<Record<string, ThreadState>>({});
+  const onAgentTurnCompleteRef = useRef(onAgentTurnComplete);
+  const lastEmittedQuotaKeyRef = useRef<string | null>(null);
 
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -547,6 +591,42 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   useEffect(() => {
     providerRef.current = provider;
   }, [provider]);
+
+  useEffect(() => {
+    threadsByIdRef.current = threadsById;
+  }, [threadsById]);
+
+  useEffect(() => {
+    onAgentTurnCompleteRef.current = onAgentTurnComplete;
+  }, [onAgentTurnComplete]);
+
+  const scheduleFocusTextarea = useCallback(() => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
+      textareaRef.current?.focus();
+    }, 20);
+  }, []);
+
+  // Cancel any pending timers or nested scroll rAFs on unmount
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+      if (scrollNowRaf1Ref.current !== null) {
+        cancelAnimationFrame(scrollNowRaf1Ref.current);
+        scrollNowRaf1Ref.current = null;
+      }
+      if (scrollNowRaf2Ref.current !== null) {
+        cancelAnimationFrame(scrollNowRaf2Ref.current);
+        scrollNowRaf2Ref.current = null;
+      }
+    };
+  }, []);
 
   const flushPendingDeltas = useCallback(() => {
     if (deltaFlushRafRef.current !== null) {
@@ -600,6 +680,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }));
   }, []);
 
+  const pruneExpandedThoughts = useCallback((msgIds: string[]) => {
+    if (msgIds.length === 0) return;
+    setExpandedThoughts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of msgIds) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
   const activeThread = currentSessionId ? threadsById[currentSessionId] : undefined;
   const messages = activeThread?.messages || [];
   const isStreaming = !!activeThread?.isStreaming;
@@ -609,13 +704,93 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const activeQueue = activeThread?.queue || [];
   const errorMsg = activeThread?.errorMsg || globalError;
 
-  const runningSessionIds = useMemo(
-    () =>
-      Object.values(threadsById)
-        .filter((t) => t.isStreaming)
-        .map((t) => t.sessionId),
+  const runningThreads = useMemo(
+    () => Object.values(threadsById).filter((t) => t.isStreaming),
     [threadsById]
   );
+
+  const runningSessionIds = useMemo(
+    () => runningThreads.map((t) => t.sessionId),
+    [runningThreads]
+  );
+
+  const runningThreadsCount = runningThreads.length;
+
+  const runningSubagents = useMemo<RunningSubagentInfo[]>(() => {
+    const list: RunningSubagentInfo[] = [];
+    for (const t of runningThreads) {
+      for (const msg of t.messages) {
+        if (!msg.tools || msg.tools.length === 0) continue;
+        for (const tool of msg.tools) {
+          if (isSubagentTool(tool)) {
+            list.push({
+              id: `${t.sessionId}:${tool.id}`,
+              title: tool.title,
+              kind: tool.kind,
+              sessionId: t.sessionId,
+              threadTitle: t.title,
+              isCurrentThread: t.sessionId === currentSessionId,
+            });
+          }
+        }
+      }
+    }
+    list.sort((a, b) => Number(b.isCurrentThread) - Number(a.isCurrentThread));
+    return list;
+  }, [runningThreads, currentSessionId]);
+
+  const showSubagentBar = runningSubagents.length > 0 || runningThreadsCount > 1;
+
+  useEffect(() => {
+    if (!showSubagentBar && subagentListOpen) {
+      setSubagentListOpen(false);
+    }
+  }, [showSubagentBar, subagentListOpen]);
+
+  // Evict oldest idle non-open threads when cached count exceeds MAX_CACHED_IDLE_THREADS
+  const totalThreadCount = Object.keys(threadsById).length;
+  useEffect(() => {
+    if (totalThreadCount <= MAX_CACHED_IDLE_THREADS) return;
+    const protectedIds = new Set<string>(openThreadIds);
+    if (currentSessionId) protectedIds.add(currentSessionId);
+    for (const ctx of Object.values(contextViewsRef.current)) {
+      for (const sid of ctx.openThreadIds) {
+        protectedIds.add(sid);
+      }
+    }
+    const idleThreads = Object.values(threadsByIdRef.current).filter(
+      (t) => !protectedIds.has(t.sessionId) && !t.isStreaming && !t.isLoadingHistory
+    );
+    if (idleThreads.length <= MAX_CACHED_IDLE_THREADS) return;
+
+    idleThreads.sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+    const toEvict = idleThreads.slice(0, idleThreads.length - MAX_CACHED_IDLE_THREADS);
+    const evictIds = new Set(toEvict.map((t) => t.sessionId));
+    const msgIdsToPrune: string[] = [];
+
+    for (const t of toEvict) {
+      for (const m of t.messages) msgIdsToPrune.push(m.id);
+      delete queueBySessionRef.current[t.sessionId];
+      delete replayMsgCountBySessionRef.current[t.sessionId];
+      delete activeAssistantBySessionRef.current[t.sessionId];
+      delete replayAssistantBySessionRef.current[t.sessionId];
+      delete pendingDeltasRef.current[t.sessionId];
+      replayingSessionsRef.current.delete(t.sessionId);
+    }
+
+    setThreadsById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of evictIds) {
+        if (sid in next && !next[sid].isStreaming) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    pruneExpandedThoughts(msgIdsToPrune);
+  }, [totalThreadCount, openThreadIds, currentSessionId, runningThreadsCount, pruneExpandedThoughts]);
 
   const updateThread = (
     sessionId: string,
@@ -667,14 +842,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [historyOpen]);
 
-  const fetchSessions = async (dir: string): Promise<AcpSessionSummary[]> => {
+  const fetchSessions = async (
+    dir: string,
+    expectedCtxKey?: string
+  ): Promise<AcpSessionSummary[]> => {
+    const ctxKey = expectedCtxKey ?? activeContextKeyRef.current;
     if (!dir) {
-      setSessions([]);
+      if (activeContextKeyRef.current === ctxKey) setSessions([]);
       return [];
     }
     setHistoryLoading(true);
     try {
       const list = await acpListSessions(dir);
+      if (activeContextKeyRef.current !== ctxKey) return [];
       const sorted = sortSessionsNewest(list);
       setSessions(sorted);
       // Sync official titles from ACP back into open thread tabs
@@ -695,7 +875,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       // ignore transient list failures
       return [];
     } finally {
-      setHistoryLoading(false);
+      if (activeContextKeyRef.current === ctxKey) {
+        setHistoryLoading(false);
+      }
     }
   };
 
@@ -742,6 +924,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     sess: AcpSessionSummary,
     fallbackModelId: string
   ) => {
+    const ctxKey = activeContextKeyRef.current;
     const placeholder = createEmptyThread(
       sess.sessionId,
       fallbackModelId,
@@ -761,13 +944,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     try {
       const info = await acpLoadSession(dir, sess.sessionId);
       flushPendingDeltas();
-      if (info.models.length > 0) setModels(info.models);
-      if (info.tierName) setTierName(info.tierName);
-
       const loadedCount = replayMsgCountBySessionRef.current[sess.sessionId] || 0;
       updateThread(sess.sessionId, (t) => ({
         ...t,
         isLoadingHistory: false,
+        lastAccessedAt: Date.now(),
         modelId: info.currentModelId || t.modelId,
         messages:
           loadedCount === 0 && t.messages.length === 0
@@ -780,6 +961,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               ]
             : t.messages,
       }));
+      if (activeContextKeyRef.current !== ctxKey) return;
+      if (info.models.length > 0) setModels(info.models);
+      if (info.tierName) setTierName(info.tierName);
     } catch (err) {
       updateThread(sess.sessionId, (t) => ({
         ...t,
@@ -789,6 +973,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     } finally {
       replayingSessionsRef.current.delete(sess.sessionId);
       delete replayAssistantBySessionRef.current[sess.sessionId];
+      delete replayMsgCountBySessionRef.current[sess.sessionId];
     }
   };
 
@@ -840,7 +1025,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setCurrentSessionId("");
       setOpenThreadIds([]);
       setSessions([]);
-      onModelQuotaChange(null);
+      if (lastEmittedQuotaKeyRef.current !== "null") {
+        lastEmittedQuotaKeyRef.current = "null";
+        onModelQuotaChange(null);
+      }
       onConnectionChange(false, "Select a project");
       return;
     }
@@ -867,11 +1055,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       onConnectionChange(cached.isAuthenticated, cached.connLabel);
       try {
         await acpStart(dir, autoApprove, targetProvider, false);
-        void fetchSessions(dir);
+        if (activeContextKeyRef.current !== ctxKey) return;
+        void fetchSessions(dir, ctxKey);
+        return;
       } catch {
-        // fallback below if backend process died
+        // Backend process died — clear stale cache and fall through to reconnect
+        delete contextViewsRef.current[ctxKey];
+        if (activeContextKeyRef.current !== ctxKey) return;
       }
-      return;
     }
 
     setStatus("connecting");
@@ -931,7 +1122,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       };
       onConnectionChange(info.authenticated, connLabel);
 
-      const list = await fetchSessions(dir);
+      const list = await fetchSessions(dir, ctxKey);
+      if (activeContextKeyRef.current !== ctxKey) return;
       // Auto-restore the user's last active thread if WebView reloaded or reconnected
       const savedSid = getSavedThreadId(dir, targetProvider);
       if (savedSid && savedSid !== info.sessionId) {
@@ -978,6 +1170,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     };
 
     const setup = async () => {
+      try {
       const fnUpdate = await onAcpUpdate((payload: AcpUpdatePayload) => {
         const upd = payload.update;
         if (!upd) return;
@@ -989,6 +1182,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setThreadsById((prev) => {
             const t = prev[sid];
             if (!t) return prev;
+            if (t.usage && t.usage.used === nextUsage.used && t.usage.size === nextUsage.size) {
+              return prev;
+            }
             return { ...prev, [sid]: { ...t, usage: nextUsage } };
           });
           return;
@@ -1196,6 +1392,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           // Only mark this specific parallel worker thread as interrupted; keep other threads running
           streamingSessionsRef.current.delete(disconnectedSid);
           delete activeAssistantBySessionRef.current[disconnectedSid];
+          delete queueBySessionRef.current[disconnectedSid];
           setThreadsById((prev) => {
             const t = prev[disconnectedSid];
             if (!t) return prev;
@@ -1204,6 +1401,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               [disconnectedSid]: {
                 ...t,
                 isStreaming: false,
+                queue: [],
                 errorMsg: "Thread worker disconnected (gửi tin nhắn mới để tự kết nối lại).",
               },
             };
@@ -1212,11 +1410,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
         streamingSessionsRef.current.clear();
         activeAssistantBySessionRef.current = {};
+        queueBySessionRef.current = {};
         setStatus("error");
         setThreadsById((prev) => {
           const next: Record<string, ThreadState> = {};
           for (const [id, t] of Object.entries(prev)) {
-            next[id] = { ...t, isStreaming: false };
+            next[id] = { ...t, isStreaming: false, queue: [] };
           }
           return next;
         });
@@ -1228,6 +1427,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         return;
       }
       unlistenDisconnect = fnDisconnect;
+      } catch (err) {
+        if (!disposed) {
+          setGlobalError(`ACP listener setup failed: ${String(err)}`);
+        }
+      }
     };
 
     void setup();
@@ -1248,8 +1452,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [flushPendingDeltas, scheduleDeltaFlush, onConnectionChange]);
 
   const scrollToBottomNow = useCallback((smooth = false) => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+    if (scrollNowRaf1Ref.current !== null) {
+      cancelAnimationFrame(scrollNowRaf1Ref.current);
+      scrollNowRaf1Ref.current = null;
+    }
+    if (scrollNowRaf2Ref.current !== null) {
+      cancelAnimationFrame(scrollNowRaf2Ref.current);
+      scrollNowRaf2Ref.current = null;
+    }
+    scrollNowRaf1Ref.current = requestAnimationFrame(() => {
+      scrollNowRaf1Ref.current = null;
+      scrollNowRaf2Ref.current = requestAnimationFrame(() => {
+        scrollNowRaf2Ref.current = null;
         const el = messagesContainerRef.current;
         if (el) {
           if (smooth) {
@@ -1277,19 +1491,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [currentSessionId, isLoadingHistory, isVisible, scrollToBottomNow]);
 
   // Smooth-free auto-scroll throttled via rAF — avoids WebKit layout thrashing during streaming
+  const msgCount = messages.length;
+  const lastMsgTextLen = messages[msgCount - 1]?.text.length ?? 0;
+
   useEffect(() => {
-    const el = messagesContainerRef.current;
-    if (!el || !isVisible) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distFromBottom > 180 && messages.length > 2) return;
-    if (scrollRafRef.current !== null) return;
+    if (!isVisible) return;
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+    }
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
-      if (messagesContainerRef.current) {
-        messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
-      }
+      const el = messagesContainerRef.current;
+      if (!el) return;
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (distFromBottom > 180 && msgCount > 2) return;
+      el.scrollTop = el.scrollHeight;
     });
-  }, [isVisible, messages.length, messages[messages.length - 1]?.text.length]);
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [isVisible, msgCount, lastMsgTextLen]);
 
   // Cmd+L explicitly attaches active file + line range and focuses chat input
   useEffect(() => {
@@ -1300,18 +1524,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         if (prev.some((r) => `${r.path}:${r.lineRange}` === key)) return prev;
         return [...prev, queuedContextRef];
       });
-      setTimeout(() => textareaRef.current?.focus(), 20);
+      scheduleFocusTextarea();
     }
-  }, [queuedContextRef]);
+  }, [queuedContextRef, scheduleFocusTextarea]);
 
   // Attach file directly from ImageViewer / Editor
   useEffect(() => {
     if (queuedAttachPath && queuedAttachPath.seq !== lastAttachSeqRef.current) {
       lastAttachSeqRef.current = queuedAttachPath.seq;
       addAttachedPaths([queuedAttachPath.path]);
-      setTimeout(() => textareaRef.current?.focus(), 20);
+      scheduleFocusTextarea();
     }
-  }, [queuedAttachPath]);
+  }, [queuedAttachPath, scheduleFocusTextarea]);
 
   const dispatchPromptToSession = async (sessionId: string, item: QueuedPromptItem) => {
     if (!sessionId) return;
@@ -1350,6 +1574,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       isStreaming: true,
       hasUnreadDone: false,
       errorMsg: null,
+      lastAccessedAt: Date.now(),
     }));
 
     const inlineImgs: InlineImageAttachment[] = item.images.map((img) => ({
@@ -1398,7 +1623,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           isStreaming: true,
           queue: rest,
         }));
-        onAgentTurnComplete();
+        onAgentTurnCompleteRef.current();
         void dispatchPromptToSession(sessionId, nextItem);
       } else {
         updateThread(sessionId, (t) => ({
@@ -1407,7 +1632,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           isStreaming: false,
           hasUnreadDone: activeSessionIdRef.current !== sessionId,
         }));
-        onAgentTurnComplete();
+        onAgentTurnCompleteRef.current();
         void fetchSessions(workspaceDirRef.current);
       }
     }
@@ -1460,6 +1685,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     void dispatchPromptToSession(sessionId, item);
   };
+
+  const enqueueOrSendPromptRef = useRef(enqueueOrSendPrompt);
+  enqueueOrSendPromptRef.current = enqueueOrSendPrompt;
+
+  const handleRetryPrompt = useCallback((promptText: string) => {
+    const sid = activeSessionIdRef.current;
+    if (sid) enqueueOrSendPromptRef.current(sid, promptText);
+  }, []);
 
   useEffect(() => {
     if (
@@ -1587,32 +1820,53 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   };
 
   const handleAttachButton = async () => {
-    const picked = await pickFilesToAttach(workspaceDir || undefined);
-    if (picked.length > 0) {
-      addAttachedPaths(picked);
-      textareaRef.current?.focus();
+    try {
+      const picked = await pickFilesToAttach(workspaceDir || undefined);
+      if (picked.length > 0) {
+        addAttachedPaths(picked);
+        textareaRef.current?.focus();
+      }
+    } catch (err) {
+      setGlobalError(String(err));
     }
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    let queuedInPaste = 0;
     const readImageFile = (file: File, fallbackMime: string) => {
+      if (file.size > MAX_PASTED_IMAGE_BYTES) {
+        setGlobalError(
+          `Ảnh "${file.name || "pasted"}" vượt quá giới hạn 15 MB.`
+        );
+        return;
+      }
+      if (pastedImages.length + queuedInPaste >= MAX_PASTED_IMAGES) {
+        setGlobalError(`Chỉ hỗ trợ dán tối đa ${MAX_PASTED_IMAGES} ảnh mỗi lần.`);
+        return;
+      }
+      queuedInPaste += 1;
       const mimeType = file.type || fallbackMime || "image/png";
       const reader = new FileReader();
+      reader.onerror = () => {
+        setGlobalError(`Không thể đọc ảnh "${file.name || "pasted"}".`);
+      };
       reader.onload = () => {
         const dataUrl = String(reader.result || "");
         const commaIdx = dataUrl.indexOf(",");
         if (commaIdx < 0) return;
         const base64 = dataUrl.slice(commaIdx + 1);
-        setPastedImages((prev) => [
-          ...prev,
-          {
-            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            name: file.name || `screenshot-${prev.length + 1}.png`,
-            mimeType,
-            dataBase64: base64,
-            previewUrl: dataUrl,
-          },
-        ]);
+        setPastedImages((prev) => {
+          if (prev.length >= MAX_PASTED_IMAGES) return prev;
+          return [
+            ...prev,
+            {
+              id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name || `screenshot-${prev.length + 1}.png`,
+              mimeType,
+              dataBase64: base64,
+            },
+          ];
+        });
       };
       reader.readAsDataURL(file);
     };
@@ -1643,9 +1897,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   // Start a new parallel thread even while other threads are running
   const handleNewSession = async () => {
     if (!workspaceDir || status !== "ready") return;
+    const ctxKey = activeContextKeyRef.current;
     setHistoryOpen(false);
     try {
       const info = await acpNewSession(workspaceDir);
+      if (activeContextKeyRef.current !== ctxKey) return;
       if (info.models.length > 0) setModels(info.models);
       const nextModel = info.currentModelId || currentModelId || defaultModelId;
       const newThread = createEmptyThread(
@@ -1659,9 +1915,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setCurrentSessionId(info.sessionId);
       activeSessionIdRef.current = info.sessionId;
       setSavedThreadId(workspaceDir, provider, null);
-      setTimeout(() => textareaRef.current?.focus(), 20);
-      void fetchSessions(workspaceDir);
+      scheduleFocusTextarea();
+      void fetchSessions(workspaceDir, ctxKey);
     } catch (err) {
+      if (activeContextKeyRef.current !== ctxKey) return;
       setGlobalError(String(err));
     }
   };
@@ -1673,7 +1930,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     if (threadsById[sessionId].messages.some((m) => m.role !== "system")) {
       setSavedThreadId(workspaceDir, provider, sessionId);
     }
-    updateThread(sessionId, (t) => (t.hasUnreadDone ? { ...t, hasUnreadDone: false } : t));
+    updateThread(sessionId, (t) => ({
+      ...t,
+      hasUnreadDone: false,
+      lastAccessedAt: Date.now(),
+    }));
   };
 
   const handleCloseThreadTab = (e: React.MouseEvent, sessionId: string) => {
@@ -1683,6 +1944,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const nextOpen = openThreadIds.filter((id) => id !== sessionId);
     setOpenThreadIds(nextOpen);
     void acpCloseSession(sessionId).catch(() => {});
+
+    const msgIdsToPrune = t ? t.messages.map((m) => m.id) : [];
+    delete queueBySessionRef.current[sessionId];
+    delete replayMsgCountBySessionRef.current[sessionId];
+    delete activeAssistantBySessionRef.current[sessionId];
+    delete replayAssistantBySessionRef.current[sessionId];
+    delete pendingDeltasRef.current[sessionId];
+    replayingSessionsRef.current.delete(sessionId);
+
+    setThreadsById((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    pruneExpandedThoughts(msgIdsToPrune);
+
     if (currentSessionId === sessionId && nextOpen.length > 0) {
       setCurrentSessionId(nextOpen[0]);
       activeSessionIdRef.current = nextOpen[0];
@@ -1723,25 +2001,37 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       )
     : sessions;
 
-  // Sync selected model + context usage up to the status bar
+  // Sync selected model + context usage up to the status bar (deduped to avoid cascading App re-renders)
   useEffect(() => {
     if (status !== "ready" || !currentModelId) {
-      onModelQuotaChange(null);
+      if (lastEmittedQuotaKeyRef.current !== "null") {
+        lastEmittedQuotaKeyRef.current = "null";
+        onModelQuotaChange(null);
+      }
       return;
     }
     const modelObj = models.find((m) => m.modelId === currentModelId);
+    const modelName = modelObj?.name || currentModelId;
     const defaultSize =
       provider === "codex"
         ? 272000
         : provider === "claude" || currentModelId.startsWith("claude-")
           ? 200000
           : 1048576;
+    const used = usage?.used ?? 0;
+    const size = usage?.size || defaultSize;
+    const usedK = Math.round(used / 1000);
+    const sizeK = Math.round(size / 1000);
+    const pct = size > 0 ? Math.min(100, Math.round((used / size) * 100)) : 0;
+    const quotaKey = `${currentModelId}|${modelName}|${tierName}|${usedK}|${sizeK}|${pct}`;
+    if (lastEmittedQuotaKeyRef.current === quotaKey) return;
+    lastEmittedQuotaKeyRef.current = quotaKey;
     onModelQuotaChange({
       modelId: currentModelId,
-      modelName: modelObj?.name || currentModelId,
+      modelName,
       tierName,
-      used: usage?.used ?? 0,
-      size: usage?.size || defaultSize,
+      used,
+      size,
     });
   }, [status, currentModelId, models, tierName, usage, provider, onModelQuotaChange]);
 
@@ -2094,6 +2384,74 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
       {errorMsg && <div className="agent-error">{errorMsg}</div>}
 
+      {/* Live Running Subagents & Parallel Threads Indicator */}
+      {showSubagentBar && (
+        <div className="agent-subagent-bar">
+          <button
+            type="button"
+            className={`agent-subagent-pill ${subagentListOpen ? "open" : ""}`}
+            onClick={() => setSubagentListOpen((v) => !v)}
+            title="Xem danh sách subagents và threads đang chạy"
+          >
+            <span className="agent-subagent-dot" aria-hidden="true" />
+            <span className="agent-subagent-summary">
+              {runningSubagents.length > 0 && runningThreadsCount > 1
+                ? `${runningSubagents.length} ${runningSubagents.length === 1 ? "subagent" : "subagents"} đang chạy · ${runningThreadsCount} threads đang chạy`
+                : runningSubagents.length > 0
+                  ? `${runningSubagents.length} ${runningSubagents.length === 1 ? "subagent" : "subagents"} đang chạy`
+                  : `${runningThreadsCount} threads đang chạy`}
+            </span>
+            {subagentListOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </button>
+
+          {subagentListOpen && (
+            <div className="agent-subagent-list">
+              {runningSubagents.map((sa) => (
+                <button
+                  key={sa.id}
+                  type="button"
+                  className={`agent-subagent-item ${sa.isCurrentThread ? "current" : ""}`}
+                  onClick={() => {
+                    if (!sa.isCurrentThread && threadsById[sa.sessionId]) {
+                      ensureOpenTab(sa.sessionId);
+                      handleSwitchThreadTab(sa.sessionId);
+                    }
+                  }}
+                  title={`${sa.title} — ${sa.threadTitle}`}
+                >
+                  <span className="agent-subagent-dot small" aria-hidden="true" />
+                  <span className="agent-subagent-item-title">{sa.title}</span>
+                  <span className="agent-subagent-item-thread">{sa.threadTitle}</span>
+                </button>
+              ))}
+              {runningThreadsCount > 1 &&
+                runningThreads
+                  .filter((rt) => !runningSubagents.some((sa) => sa.sessionId === rt.sessionId))
+                  .map((rt) => (
+                    <button
+                      key={rt.sessionId}
+                      type="button"
+                      className={`agent-subagent-item thread-only ${rt.sessionId === currentSessionId ? "current" : ""}`}
+                      onClick={() => {
+                        if (rt.sessionId !== currentSessionId) {
+                          ensureOpenTab(rt.sessionId);
+                          handleSwitchThreadTab(rt.sessionId);
+                        }
+                      }}
+                      title={rt.title}
+                    >
+                      <LogoLoading size={11} />
+                      <span className="agent-subagent-item-title">{rt.title}</span>
+                      <span className="agent-subagent-item-thread">
+                        {rt.sessionId === currentSessionId ? "Đang xem" : "Chạy nền"}
+                      </span>
+                    </button>
+                  ))}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="agent-messages-wrap">
         <div
           className="agent-messages"
@@ -2117,9 +2475,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 isStreaming && activeAssistantBySessionRef.current[currentSessionId] === msg.id
               }
               onToggleThought={handleToggleThought}
-              onRetryPrompt={(promptText) => {
-                if (currentSessionId) enqueueOrSendPrompt(currentSessionId, promptText);
-              }}
+              onRetryPrompt={handleRetryPrompt}
             />
           ))}
           {isStreaming &&

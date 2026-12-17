@@ -101,6 +101,21 @@ const erbStreamParser = StreamLanguage.define<{
       rubyState: ruby.startState ? ruby.startState(indentUnit) : {},
     };
   },
+  copyState(state) {
+    const rb = state.rubyState as { tokenize?: unknown[] } | null | undefined;
+    const copiedRuby = ruby.copyState
+      ? ruby.copyState(state.rubyState as never)
+      : rb && typeof rb === "object"
+        ? {
+            ...rb,
+            tokenize: Array.isArray(rb.tokenize) ? rb.tokenize.slice() : [],
+          }
+        : {};
+    return {
+      ...state,
+      rubyState: copiedRuby,
+    };
+  },
   token(stream, state) {
     // ERB comment <%# ... %>
     if (state.inErbComment) {
@@ -236,6 +251,18 @@ const enhancedRubyLanguage = StreamLanguage.define({
   },
 });
 
+const EMPTY_EXTENSIONS: Extension[] = [];
+const languageExtensionCache = new Map<string, Extension[]>();
+
+function getCachedLanguage(key: string, factory: () => Extension[]): Extension[] {
+  let cached = languageExtensionCache.get(key);
+  if (!cached) {
+    cached = factory();
+    languageExtensionCache.set(key, cached);
+  }
+  return cached;
+}
+
 export function detectLanguageExtension(filePath: string): Extension[] {
   const lower = filePath.toLowerCase();
   const name = lower.split(/[\\/]/).pop() || "";
@@ -250,47 +277,75 @@ export function detectLanguageExtension(filePath: string): Extension[] {
     name === "rakefile" ||
     name === "capfile"
   ) {
-    return [enhancedRubyLanguage];
+    return getCachedLanguage("ruby", () => [enhancedRubyLanguage]);
   }
-  if (lower.endsWith(".erb")) return [erbStreamParser];
-  if (lower.endsWith(".vue")) return [vue()];
-  if (lower.endsWith(".ts")) return [javascript({ typescript: true })];
-  if (lower.endsWith(".tsx")) return [javascript({ typescript: true, jsx: true })];
-  if (lower.endsWith(".jsx")) return [javascript({ jsx: true })];
+  if (lower.endsWith(".erb")) return getCachedLanguage("erb", () => [erbStreamParser]);
+  if (lower.endsWith(".vue")) return getCachedLanguage("vue", () => [vue()]);
+  if (lower.endsWith(".ts")) return getCachedLanguage("ts", () => [javascript({ typescript: true })]);
+  if (lower.endsWith(".tsx")) {
+    return getCachedLanguage("tsx", () => [javascript({ typescript: true, jsx: true })]);
+  }
+  if (lower.endsWith(".jsx")) return getCachedLanguage("jsx", () => [javascript({ jsx: true })]);
   if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
-    return [javascript()];
+    return getCachedLanguage("js", () => [javascript()]);
   }
-  if (lower.endsWith(".html") || lower.endsWith(".htm")) return [html()];
-  if (lower.endsWith(".scss")) return [sass()];
-  if (lower.endsWith(".sass")) return [sass({ indented: true })];
-  if (lower.endsWith(".css")) return [css()];
-  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return [json()];
-  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return [markdown()];
-  if (lower.endsWith(".py")) return [python()];
-  if (lower.endsWith(".rs")) return [rust()];
-  if (lower.endsWith(".sql")) return [sql()];
-  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return [yaml()];
-  if (lower.endsWith(".go")) return [StreamLanguage.define(go)];
-  if (lower.endsWith(".swift")) return [StreamLanguage.define(swift)];
-  if (lower.endsWith(".java")) return [StreamLanguage.define(java)];
-  if (lower.endsWith(".kt") || lower.endsWith(".kts")) return [StreamLanguage.define(kotlin)];
-  if (lower.endsWith(".c") || lower.endsWith(".h")) return [StreamLanguage.define(c)];
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return getCachedLanguage("html", () => [html()]);
+  }
+  if (lower.endsWith(".scss")) return getCachedLanguage("scss", () => [sass()]);
+  if (lower.endsWith(".sass")) return getCachedLanguage("sass", () => [sass({ indented: true })]);
+  if (lower.endsWith(".css")) return getCachedLanguage("css", () => [css()]);
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) {
+    return getCachedLanguage("json", () => [json()]);
+  }
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) {
+    return getCachedLanguage("markdown", () => [markdown()]);
+  }
+  if (lower.endsWith(".py")) return getCachedLanguage("python", () => [python()]);
+  if (lower.endsWith(".rs")) return getCachedLanguage("rust", () => [rust()]);
+  if (lower.endsWith(".sql")) return getCachedLanguage("sql", () => [sql()]);
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) {
+    return getCachedLanguage("yaml", () => [yaml()]);
+  }
+  if (lower.endsWith(".go")) return getCachedLanguage("go", () => [StreamLanguage.define(go)]);
+  if (lower.endsWith(".swift")) {
+    return getCachedLanguage("swift", () => [StreamLanguage.define(swift)]);
+  }
+  if (lower.endsWith(".java")) return getCachedLanguage("java", () => [StreamLanguage.define(java)]);
+  if (lower.endsWith(".kt") || lower.endsWith(".kts")) {
+    return getCachedLanguage("kotlin", () => [StreamLanguage.define(kotlin)]);
+  }
+  if (lower.endsWith(".c") || lower.endsWith(".h")) {
+    return getCachedLanguage("c", () => [StreamLanguage.define(c)]);
+  }
   if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".hpp")) {
-    return [StreamLanguage.define(cpp)];
+    return getCachedLanguage("cpp", () => [StreamLanguage.define(cpp)]);
   }
-  if (lower.endsWith(".m") || lower.endsWith(".mm")) return [StreamLanguage.define(objectiveC)];
-  if (lower.endsWith(".cs")) return [StreamLanguage.define(csharp)];
+  if (lower.endsWith(".m") || lower.endsWith(".mm")) {
+    return getCachedLanguage("objc", () => [StreamLanguage.define(objectiveC)]);
+  }
+  if (lower.endsWith(".cs")) {
+    return getCachedLanguage("csharp", () => [StreamLanguage.define(csharp)]);
+  }
   if (name === "dockerfile" || lower.endsWith(".dockerfile")) {
-    return [StreamLanguage.define(dockerFile)];
+    return getCachedLanguage("dockerfile", () => [StreamLanguage.define(dockerFile)]);
   }
-  if (lower.endsWith(".toml")) return [StreamLanguage.define(toml)];
-  if (lower.endsWith(".diff") || lower.endsWith(".patch")) return [StreamLanguage.define(diff)];
+  if (lower.endsWith(".toml")) {
+    return getCachedLanguage("toml", () => [StreamLanguage.define(toml)]);
+  }
+  if (lower.endsWith(".diff") || lower.endsWith(".patch")) {
+    return getCachedLanguage("diff", () => [StreamLanguage.define(diff)]);
+  }
   if (lower.endsWith(".xml") || lower.endsWith(".svg") || lower.endsWith(".plist")) {
-    return [StreamLanguage.define(xml)];
+    return getCachedLanguage("xml", () => [StreamLanguage.define(xml)]);
   }
-  if (lower.endsWith(".conf") || name.includes("nginx")) return [StreamLanguage.define(nginx)];
-  if (lower.endsWith(".lua")) return [StreamLanguage.define(lua)];
-  if (lower.endsWith(".pl") || lower.endsWith(".pm")) return [StreamLanguage.define(perl)];
+  if (lower.endsWith(".conf") || name.includes("nginx")) {
+    return getCachedLanguage("nginx", () => [StreamLanguage.define(nginx)]);
+  }
+  if (lower.endsWith(".lua")) return getCachedLanguage("lua", () => [StreamLanguage.define(lua)]);
+  if (lower.endsWith(".pl") || lower.endsWith(".pm")) {
+    return getCachedLanguage("perl", () => [StreamLanguage.define(perl)]);
+  }
   if (
     lower.endsWith(".sh") ||
     lower.endsWith(".zsh") ||
@@ -300,9 +355,9 @@ export function detectLanguageExtension(filePath: string): Extension[] {
     name === ".env" ||
     name.startsWith(".env.")
   ) {
-    return [StreamLanguage.define(shell)];
+    return getCachedLanguage("shell", () => [StreamLanguage.define(shell)]);
   }
-  return [];
+  return EMPTY_EXTENSIONS;
 }
 
 export function detectLanguageLabel(filePath: string): string {
@@ -347,30 +402,26 @@ export function detectLanguageLabel(filePath: string): string {
   return "Plain Text";
 }
 
-function createSublimeEditorTheme(
-  palette: {
-    bg: string;
-    fg: string;
-    activeLine: string;
-    selection: string;
-    caret: string;
-    gutterFg: string;
-    gutterActiveFg: string;
-    panelBg: string;
-    border: string;
-    tooltipBg: string;
-    indentGuide: string;
-    indentGuideActive: string;
-  },
-  fontSize: number
-): Extension {
+function createSublimeEditorTheme(palette: {
+  bg: string;
+  fg: string;
+  activeLine: string;
+  selection: string;
+  caret: string;
+  gutterFg: string;
+  gutterActiveFg: string;
+  panelBg: string;
+  border: string;
+  tooltipBg: string;
+  indentGuide: string;
+  indentGuideActive: string;
+}): Extension {
   return EditorView.theme(
     {
       "&": {
         color: palette.fg,
         backgroundColor: palette.bg,
         height: "100%",
-        fontSize: `${fontSize}px`,
         lineHeight: "1.55",
         fontFamily: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace',
         fontWeight: "400",
@@ -402,7 +453,6 @@ function createSublimeEditorTheme(
         borderRight: `1px solid ${palette.border}`,
         paddingLeft: "6px",
         paddingRight: "10px",
-        fontSize: `${Math.max(12, fontSize - 1)}px`,
       },
       ".cm-activeLineGutter": {
         backgroundColor: palette.activeLine,
@@ -706,120 +756,111 @@ const draculaHighlight = syntaxHighlighting(
   ])
 );
 
+const monokaiEditorTheme = createSublimeEditorTheme({
+  bg: "#23241f",
+  fg: "#f8f8f2",
+  activeLine: "rgba(255, 255, 255, 0.06)",
+  selection: "#5c5b4d",
+  caret: "#ffffff",
+  gutterFg: "#8a8672",
+  gutterActiveFg: "#f8f8f2",
+  panelBg: "#1b1c18",
+  border: "#3f3e34",
+  tooltipBg: "#1b1c18",
+  indentGuide: "rgba(248, 248, 242, 0.09)",
+  indentGuideActive: "rgba(248, 248, 242, 0.28)",
+});
+
+const oneDarkEditorTheme = createSublimeEditorTheme({
+  bg: "#282c34",
+  fg: "#dce2ec",
+  activeLine: "rgba(255, 255, 255, 0.048)",
+  selection: "#3e485c",
+  caret: "#528bff",
+  gutterFg: "#636d83",
+  gutterActiveFg: "#dce2ec",
+  panelBg: "#21252b",
+  border: "#383e4a",
+  tooltipBg: "#21252b",
+  indentGuide: "rgba(171, 178, 191, 0.12)",
+  indentGuideActive: "rgba(171, 178, 191, 0.34)",
+});
+
+const tokyoNightEditorTheme = createSublimeEditorTheme({
+  bg: "#1a1b26",
+  fg: "#c0caf5",
+  activeLine: "rgba(122, 162, 247, 0.08)",
+  selection: "#33467c",
+  caret: "#7aa2f7",
+  gutterFg: "#565f89",
+  gutterActiveFg: "#c0caf5",
+  panelBg: "#16161e",
+  border: "#292e42",
+  tooltipBg: "#16161e",
+  indentGuide: "rgba(122, 162, 247, 0.13)",
+  indentGuideActive: "rgba(122, 162, 247, 0.36)",
+});
+
+const draculaEditorTheme = createSublimeEditorTheme({
+  bg: "#282a36",
+  fg: "#f8f8f2",
+  activeLine: "rgba(189, 147, 249, 0.08)",
+  selection: "#44475a",
+  caret: "#ff79c6",
+  gutterFg: "#6272a4",
+  gutterActiveFg: "#f8f8f2",
+  panelBg: "#21222c",
+  border: "#3c3f52",
+  tooltipBg: "#21222c",
+  indentGuide: "rgba(248, 248, 242, 0.10)",
+  indentGuideActive: "rgba(189, 147, 249, 0.36)",
+});
+
+const marianaEditorTheme = createSublimeEditorTheme({
+  bg: "#282f37",
+  fg: "#eef2f7",
+  activeLine: "rgba(255, 255, 255, 0.055)",
+  selection: "#4d6785",
+  caret: "#ffb85c",
+  gutterFg: "#7d8c9e",
+  gutterActiveFg: "#eef2f7",
+  panelBg: "#1f252c",
+  border: "#3e4957",
+  tooltipBg: "#1f252c",
+  indentGuide: "rgba(216, 222, 233, 0.10)",
+  indentGuideActive: "rgba(216, 222, 233, 0.28)",
+});
+
+const THEME_SINGLETONS: Record<EditorThemeName, [Extension, Extension]> = {
+  monokai: [monokaiEditorTheme, monokaiHighlight],
+  "one-dark": [oneDarkEditorTheme, oneDarkHighlight],
+  "tokyo-night": [tokyoNightEditorTheme, tokyoNightHighlight],
+  dracula: [draculaEditorTheme, draculaHighlight],
+  mariana: [marianaEditorTheme, marianaHighlight],
+};
+
+const fontSizeThemeCache = new Map<number, Extension>();
+
+function getFontSizeTheme(fontSize: number): Extension {
+  let cached = fontSizeThemeCache.get(fontSize);
+  if (!cached) {
+    cached = EditorView.theme({
+      "&": {
+        fontSize: `${fontSize}px`,
+      },
+      ".cm-gutters": {
+        fontSize: `${Math.max(12, fontSize - 1)}px`,
+      },
+    });
+    fontSizeThemeCache.set(fontSize, cached);
+  }
+  return cached;
+}
+
 export function getSublimeThemeExtensions(
   themeName: EditorThemeName,
   fontSize: number
 ): Extension[] {
-  if (themeName === "monokai") {
-    return [
-      createSublimeEditorTheme(
-        {
-          bg: "#23241f",
-          fg: "#f8f8f2",
-          activeLine: "rgba(255, 255, 255, 0.06)",
-          selection: "#5c5b4d",
-          caret: "#ffffff",
-          gutterFg: "#8a8672",
-          gutterActiveFg: "#f8f8f2",
-          panelBg: "#1b1c18",
-          border: "#3f3e34",
-          tooltipBg: "#1b1c18",
-          indentGuide: "rgba(248, 248, 242, 0.09)",
-          indentGuideActive: "rgba(248, 248, 242, 0.28)",
-        },
-        fontSize
-      ),
-      monokaiHighlight,
-    ];
-  }
-
-  if (themeName === "one-dark") {
-    return [
-      createSublimeEditorTheme(
-        {
-          bg: "#282c34",
-          fg: "#dce2ec",
-          activeLine: "rgba(255, 255, 255, 0.048)",
-          selection: "#3e485c",
-          caret: "#528bff",
-          gutterFg: "#636d83",
-          gutterActiveFg: "#dce2ec",
-          panelBg: "#21252b",
-          border: "#383e4a",
-          tooltipBg: "#21252b",
-          indentGuide: "rgba(171, 178, 191, 0.12)",
-          indentGuideActive: "rgba(171, 178, 191, 0.34)",
-        },
-        fontSize
-      ),
-      oneDarkHighlight,
-    ];
-  }
-
-  if (themeName === "tokyo-night") {
-    return [
-      createSublimeEditorTheme(
-        {
-          bg: "#1a1b26",
-          fg: "#c0caf5",
-          activeLine: "rgba(122, 162, 247, 0.08)",
-          selection: "#33467c",
-          caret: "#7aa2f7",
-          gutterFg: "#565f89",
-          gutterActiveFg: "#c0caf5",
-          panelBg: "#16161e",
-          border: "#292e42",
-          tooltipBg: "#16161e",
-          indentGuide: "rgba(122, 162, 247, 0.13)",
-          indentGuideActive: "rgba(122, 162, 247, 0.36)",
-        },
-        fontSize
-      ),
-      tokyoNightHighlight,
-    ];
-  }
-
-  if (themeName === "dracula") {
-    return [
-      createSublimeEditorTheme(
-        {
-          bg: "#282a36",
-          fg: "#f8f8f2",
-          activeLine: "rgba(189, 147, 249, 0.08)",
-          selection: "#44475a",
-          caret: "#ff79c6",
-          gutterFg: "#6272a4",
-          gutterActiveFg: "#f8f8f2",
-          panelBg: "#21222c",
-          border: "#3c3f52",
-          tooltipBg: "#21222c",
-          indentGuide: "rgba(248, 248, 242, 0.10)",
-          indentGuideActive: "rgba(189, 147, 249, 0.36)",
-        },
-        fontSize
-      ),
-      draculaHighlight,
-    ];
-  }
-
-  return [
-    createSublimeEditorTheme(
-      {
-        bg: "#282f37",
-        fg: "#eef2f7",
-        activeLine: "rgba(255, 255, 255, 0.055)",
-        selection: "#4d6785",
-        caret: "#ffb85c",
-        gutterFg: "#7d8c9e",
-        gutterActiveFg: "#eef2f7",
-        panelBg: "#1f252c",
-        border: "#3e4957",
-        tooltipBg: "#1f252c",
-        indentGuide: "rgba(216, 222, 233, 0.10)",
-        indentGuideActive: "rgba(216, 222, 233, 0.28)",
-      },
-      fontSize
-    ),
-    marianaHighlight,
-  ];
+  const [baseTheme, highlight] = THEME_SINGLETONS[themeName] ?? THEME_SINGLETONS.mariana;
+  return [baseTheme, highlight, getFontSizeTheme(fontSize)];
 }

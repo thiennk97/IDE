@@ -130,6 +130,8 @@ interface ActiveBlockRange {
   endLine: number;
 }
 
+const ACTIVE_BLOCK_SCAN_MARGIN = 400;
+
 function findActiveBlock(
   view: EditorView,
   indentWidth: number,
@@ -137,12 +139,27 @@ function findActiveBlock(
 ): ActiveBlockRange | null {
   const doc = view.state.doc;
   const cursorLineNo = doc.lineAt(view.state.selection.main.head).number;
+
+  let visibleFromLine = cursorLineNo;
+  let visibleToLine = cursorLineNo;
+  if (view.visibleRanges.length > 0) {
+    visibleFromLine = doc.lineAt(view.visibleRanges[0].from).number;
+    visibleToLine = doc.lineAt(view.visibleRanges[view.visibleRanges.length - 1].to).number;
+  }
+
+  const minLine = Math.max(1, visibleFromLine - ACTIVE_BLOCK_SCAN_MARGIN);
+  const maxLine = Math.min(doc.lines, visibleToLine + ACTIVE_BLOCK_SCAN_MARGIN);
+
+  if (cursorLineNo < minLine || cursorLineNo > maxLine) {
+    return null;
+  }
+
   const cursorCols = getEffectiveIndent(doc, cursorLineNo, indentWidth, cache);
 
   let targetCol = -1;
 
   // If cursor is on a block header line (next non-blank line is indented deeper), highlight its block
-  for (let n = cursorLineNo + 1; n <= Math.min(doc.lines, cursorLineNo + 10); n++) {
+  for (let n = cursorLineNo + 1; n <= Math.min(maxLine, cursorLineNo + 10); n++) {
     const nextInfo = getRawIndent(doc, n, indentWidth, cache);
     if (!nextInfo.isBlank) {
       if (nextInfo.cols >= cursorCols + indentWidth) {
@@ -159,7 +176,7 @@ function findActiveBlock(
   }
 
   let startLine = cursorLineNo;
-  while (startLine > 1) {
+  while (startLine > minLine) {
     const prevCols = getEffectiveIndent(doc, startLine - 1, indentWidth, cache);
     if (prevCols > targetCol) {
       startLine -= 1;
@@ -169,7 +186,7 @@ function findActiveBlock(
   }
 
   let endLine = cursorLineNo;
-  while (endLine < doc.lines) {
+  while (endLine < maxLine) {
     const nextCols = getEffectiveIndent(doc, endLine + 1, indentWidth, cache);
     if (nextCols > targetCol) {
       endLine += 1;
@@ -216,15 +233,30 @@ export function createIndentGuidesExtension(filePath: string): Extension {
     class {
       decorations: DecorationSet;
       private indentWidth: number;
+      private lastDetectedLines: number;
+      private lastDetectedLength: number;
 
       constructor(view: EditorView) {
         this.indentWidth = detectIndentWidth(view, filePath);
+        this.lastDetectedLines = view.state.doc.lines;
+        this.lastDetectedLength = view.state.doc.length;
         this.decorations = this.buildDecorations(view);
       }
 
       update(update: ViewUpdate) {
         if (update.docChanged) {
-          this.indentWidth = detectIndentWidth(update.view, filePath);
+          const doc = update.state.doc;
+          const lineDelta = Math.abs(doc.lines - this.lastDetectedLines);
+          const lengthDelta = Math.abs(doc.length - this.lastDetectedLength);
+          if (
+            (this.lastDetectedLines <= 10 && lineDelta > 0) ||
+            lineDelta >= 20 ||
+            lengthDelta >= 1000
+          ) {
+            this.indentWidth = detectIndentWidth(update.view, filePath);
+            this.lastDetectedLines = doc.lines;
+            this.lastDetectedLength = doc.length;
+          }
         }
         if (update.docChanged || update.viewportChanged || update.selectionSet) {
           this.decorations = this.buildDecorations(update.view);

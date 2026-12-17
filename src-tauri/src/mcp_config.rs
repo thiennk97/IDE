@@ -4,7 +4,49 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Mutex;
+
+const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+static CONFIG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn config_lock() -> &'static Mutex<()> {
+    CONFIG_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn atomic_write_string(path: &Path, content: &str) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tmp_name = format!(
+        ".{}.matchbox-{}-{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Không thể ghi tạm '{}': {}", tmp_path.display(), e))?;
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        // Fallback on Windows if target is locked briefly: try direct write then remove tmp
+        let fallback = fs::write(path, content);
+        let _ = fs::remove_file(&tmp_path);
+        fallback.map_err(|e| {
+            format!(
+                "Không thể ghi '{}' ({}; {})",
+                path.display(),
+                rename_err,
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
 
 const CODEX_BLOCK_START: &str = "# >>> MatchBoxIDE MCP >>>";
 const CODEX_BLOCK_END: &str = "# <<< MatchBoxIDE MCP <<<";
@@ -129,6 +171,11 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 }
 
 fn read_json_object(path: &Path) -> Map<String, Value> {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_CONFIG_FILE_BYTES {
+            return Map::new();
+        }
+    }
     let Ok(raw) = fs::read_to_string(path) else {
         return Map::new();
     };
@@ -139,11 +186,9 @@ fn read_json_object(path: &Path) -> Map<String, Value> {
 }
 
 fn write_json_pretty(path: &Path, val: &Value) -> Result<(), String> {
-    ensure_parent_dir(path)?;
     let text = serde_json::to_string_pretty(val)
         .map_err(|e| format!("Serialize JSON lỗi: {}", e))?;
-    fs::write(path, format!("{}\n", text))
-        .map_err(|e| format!("Không thể ghi '{}': {}", path.display(), e))
+    atomic_write_string(path, &format!("{}\n", text))
 }
 
 fn sanitize_server_id(raw: &str) -> String {
@@ -657,156 +702,164 @@ fn sync_codex_toml_file(
         final_content.push('\n');
     }
 
-    ensure_parent_dir(path)?;
-    fs::write(path, final_content)
-        .map_err(|e| format!("Không thể ghi '{}': {}", path.display(), e))
+    atomic_write_string(path, &final_content)
 }
 
 #[tauri::command]
 pub async fn mcp_list_servers() -> Result<Vec<UnifiedMcpServer>, String> {
-    let store = load_unified_store();
-    let mut by_id: BTreeMap<String, UnifiedMcpServer> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let _guard = config_lock().lock().await;
+    tokio::task::spawn_blocking(move || {
+        let store = load_unified_store();
+        let mut by_id: BTreeMap<String, UnifiedMcpServer> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
 
-    for s in store.servers {
-        if !by_id.contains_key(&s.id) {
-            order.push(s.id.clone());
-            by_id.insert(s.id.clone(), s);
-        }
-    }
-
-    // Merge servers discovered from native CLI configs that aren't in unified store yet
-    let discovered: Vec<(&str, Vec<UnifiedMcpServer>)> = vec![
-        (
-            "antigravity",
-            read_mcp_from_json_file(&antigravity_mcp_path(), "antigravity"),
-        ),
-        (
-            "claude",
-            read_mcp_from_json_file(&claude_config_path(), "claude"),
-        ),
-        ("codex", read_mcp_from_codex_toml(&codex_config_path())),
-    ];
-
-    for (provider, entries) in discovered {
-        for entry in entries {
-            if let Some(existing) = by_id.get_mut(&entry.id) {
-                // Only auto-check target if it wasn't already explicitly disabled in unified store
-                if !store.managed_ids.contains(&entry.id) {
-                    match provider {
-                        "antigravity" => existing.targets.antigravity = true,
-                        "claude" => existing.targets.claude = true,
-                        "codex" => existing.targets.codex = true,
-                        _ => {}
-                    }
-                }
-            } else {
-                order.push(entry.id.clone());
-                by_id.insert(entry.id.clone(), entry);
+        for s in store.servers {
+            if !by_id.contains_key(&s.id) {
+                order.push(s.id.clone());
+                by_id.insert(s.id.clone(), s);
             }
         }
-    }
 
-    Ok(order
-        .into_iter()
-        .filter_map(|id| by_id.remove(&id))
-        .collect())
+        // Merge servers discovered from native CLI configs that aren't in unified store yet
+        let discovered: Vec<(&str, Vec<UnifiedMcpServer>)> = vec![
+            (
+                "antigravity",
+                read_mcp_from_json_file(&antigravity_mcp_path(), "antigravity"),
+            ),
+            (
+                "claude",
+                read_mcp_from_json_file(&claude_config_path(), "claude"),
+            ),
+            ("codex", read_mcp_from_codex_toml(&codex_config_path())),
+        ];
+
+        for (provider, entries) in discovered {
+            for entry in entries {
+                if let Some(existing) = by_id.get_mut(&entry.id) {
+                    // Only auto-check target if it wasn't already explicitly disabled in unified store
+                    if !store.managed_ids.contains(&entry.id) {
+                        match provider {
+                            "antigravity" => existing.targets.antigravity = true,
+                            "claude" => existing.targets.claude = true,
+                            "codex" => existing.targets.codex = true,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    order.push(entry.id.clone());
+                    by_id.insert(entry.id.clone(), entry);
+                }
+            }
+        }
+
+        Ok(order
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("mcp_list_servers failed: {}", e))?
 }
 
 #[tauri::command]
 pub async fn mcp_save_and_sync(servers: Vec<UnifiedMcpServer>) -> Result<McpSyncResult, String> {
-    let prev_store = load_unified_store();
-    let mut prev_managed: HashSet<String> = prev_store.managed_ids.into_iter().collect();
+    let _guard = config_lock().lock().await;
+    tokio::task::spawn_blocking(move || {
+        let prev_store = load_unified_store();
+        let mut prev_managed: HashSet<String> = prev_store.managed_ids.into_iter().collect();
 
-    let mut cleaned: Vec<UnifiedMcpServer> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut cleaned: Vec<UnifiedMcpServer> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for mut s in servers {
-        let id = sanitize_server_id(&s.id);
-        if id.is_empty() || seen_ids.contains(&id) {
-            continue;
+        for mut s in servers {
+            let id = sanitize_server_id(&s.id);
+            if id.is_empty() || seen_ids.contains(&id) {
+                continue;
+            }
+            seen_ids.insert(id.clone());
+            s.id = id;
+            s.transport = if s.transport.eq_ignore_ascii_case("http") {
+                "http".to_string()
+            } else {
+                "stdio".to_string()
+            };
+            if s.transport == "http" {
+                s.url = s
+                    .url
+                    .as_deref()
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty());
+                if s.url.is_none() {
+                    continue;
+                }
+                s.command = None;
+                s.args.clear();
+            } else {
+                s.command = s
+                    .command
+                    .as_deref()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty());
+                if s.command.is_none() {
+                    continue;
+                }
+                s.url = None;
+            }
+            prev_managed.insert(s.id.clone());
+            cleaned.push(s);
         }
-        seen_ids.insert(id.clone());
-        s.id = id;
-        s.transport = if s.transport.eq_ignore_ascii_case("http") {
-            "http".to_string()
-        } else {
-            "stdio".to_string()
+
+        let next_managed: Vec<String> = cleaned.iter().map(|s| s.id.clone()).collect();
+        let store_payload = UnifiedStoreFile {
+            servers: cleaned.clone(),
+            managed_ids: next_managed,
         };
-        if s.transport == "http" {
-            s.url = s
-                .url
-                .as_deref()
-                .map(|u| u.trim().to_string())
-                .filter(|u| !u.is_empty());
-            if s.url.is_none() {
-                continue;
-            }
-            s.command = None;
-            s.args.clear();
-        } else {
-            s.command = s
-                .command
-                .as_deref()
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty());
-            if s.command.is_none() {
-                continue;
-            }
-            s.url = None;
+
+        let store_val = serde_json::to_value(&store_payload)
+            .map_err(|e| format!("Serialize store lỗi: {}", e))?;
+        write_json_pretty(&unified_store_path(), &store_val)?;
+
+        let mut synced_providers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        // 1. Sync Antigravity (~/.gemini/config/mcp_config.json)
+        match sync_json_mcp_file(
+            &antigravity_mcp_path(),
+            &cleaned,
+            &prev_managed,
+            false,
+            |s| s.targets.antigravity,
+        ) {
+            Ok(()) => synced_providers.push("Antigravity".to_string()),
+            Err(e) => warnings.push(format!("Antigravity: {}", e)),
         }
-        prev_managed.insert(s.id.clone());
-        cleaned.push(s);
-    }
 
-    let next_managed: Vec<String> = cleaned.iter().map(|s| s.id.clone()).collect();
-    let store_payload = UnifiedStoreFile {
-        servers: cleaned.clone(),
-        managed_ids: next_managed,
-    };
+        // 2. Sync Claude Code (~/.claude.json)
+        match sync_json_mcp_file(
+            &claude_config_path(),
+            &cleaned,
+            &prev_managed,
+            true,
+            |s| s.targets.claude,
+        ) {
+            Ok(()) => synced_providers.push("Claude".to_string()),
+            Err(e) => warnings.push(format!("Claude: {}", e)),
+        }
 
-    let store_val =
-        serde_json::to_value(&store_payload).map_err(|e| format!("Serialize store lỗi: {}", e))?;
-    write_json_pretty(&unified_store_path(), &store_val)?;
+        // 3. Sync Codex (~/.codex/config.toml)
+        match sync_codex_toml_file(&codex_config_path(), &cleaned, &mut warnings) {
+            Ok(()) => synced_providers.push("Codex".to_string()),
+            Err(e) => warnings.push(format!("Codex: {}", e)),
+        }
 
-    let mut synced_providers: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-
-    // 1. Sync Antigravity (~/.gemini/config/mcp_config.json)
-    match sync_json_mcp_file(
-        &antigravity_mcp_path(),
-        &cleaned,
-        &prev_managed,
-        false,
-        |s| s.targets.antigravity,
-    ) {
-        Ok(()) => synced_providers.push("Antigravity".to_string()),
-        Err(e) => warnings.push(format!("Antigravity: {}", e)),
-    }
-
-    // 2. Sync Claude Code (~/.claude.json)
-    match sync_json_mcp_file(
-        &claude_config_path(),
-        &cleaned,
-        &prev_managed,
-        true,
-        |s| s.targets.claude,
-    ) {
-        Ok(()) => synced_providers.push("Claude".to_string()),
-        Err(e) => warnings.push(format!("Claude: {}", e)),
-    }
-
-    // 3. Sync Codex (~/.codex/config.toml)
-    match sync_codex_toml_file(&codex_config_path(), &cleaned, &mut warnings) {
-        Ok(()) => synced_providers.push("Codex".to_string()),
-        Err(e) => warnings.push(format!("Codex: {}", e)),
-    }
-
-    Ok(McpSyncResult {
-        servers: cleaned,
-        synced_providers,
-        warnings,
+        Ok(McpSyncResult {
+            servers: cleaned,
+            synced_providers,
+            warnings,
+        })
     })
+    .await
+    .map_err(|e| format!("mcp_save_and_sync failed: {}", e))?
 }
 
 fn read_plugin_overrides() -> BTreeMap<String, bool> {
@@ -936,7 +989,10 @@ fn collect_plugins(workspace_dir: Option<&str>) -> Vec<PluginInfo> {
 
 #[tauri::command]
 pub async fn plugins_list(workspace_dir: Option<String>) -> Result<Vec<PluginInfo>, String> {
-    Ok(collect_plugins(workspace_dir.as_deref()))
+    let _guard = config_lock().lock().await;
+    tokio::task::spawn_blocking(move || collect_plugins(workspace_dir.as_deref()))
+        .await
+        .map_err(|e| format!("plugins_list failed: {}", e))
 }
 
 #[tauri::command]
@@ -945,30 +1001,35 @@ pub async fn plugin_set_enabled(
     enabled: bool,
     workspace_dir: Option<String>,
 ) -> Result<Vec<PluginInfo>, String> {
-    let id = plugin_id.trim();
-    if id.is_empty() {
-        return Err("Plugin ID không hợp lệ".to_string());
-    }
+    let _guard = config_lock().lock().await;
+    tokio::task::spawn_blocking(move || {
+        let id = plugin_id.trim();
+        if id.is_empty() {
+            return Err("Plugin ID không hợp lệ".to_string());
+        }
 
-    let cfg_path = antigravity_config_path();
-    let mut root = read_json_object(&cfg_path);
-    let mut plugins_map = root
-        .get("plugins")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
+        let cfg_path = antigravity_config_path();
+        let mut root = read_json_object(&cfg_path);
+        let mut plugins_map = root
+            .get("plugins")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
 
-    let mut entry = plugins_map
-        .get(id)
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    entry.insert("enabled".to_string(), Value::Bool(enabled));
-    plugins_map.insert(id.to_string(), Value::Object(entry));
-    root.insert("plugins".to_string(), Value::Object(plugins_map));
+        let mut entry = plugins_map
+            .get(id)
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("enabled".to_string(), Value::Bool(enabled));
+        plugins_map.insert(id.to_string(), Value::Object(entry));
+        root.insert("plugins".to_string(), Value::Object(plugins_map));
 
-    write_json_pretty(&cfg_path, &Value::Object(root))?;
-    Ok(collect_plugins(workspace_dir.as_deref()))
+        write_json_pretty(&cfg_path, &Value::Object(root))?;
+        Ok(collect_plugins(workspace_dir.as_deref()))
+    })
+    .await
+    .map_err(|e| format!("plugin_set_enabled failed: {}", e))?
 }
 
 #[tauri::command]
@@ -976,26 +1037,60 @@ pub async fn plugin_install(
     source: String,
     workspace_dir: Option<String>,
 ) -> Result<String, String> {
-    let src = source.trim();
+    let src = source.trim().to_string();
     if src.is_empty() {
         return Err("Vui lòng nhập tên, đường dẫn hoặc URL plugin".to_string());
     }
-    let agy_bin = crate::deps::resolve_agy_bin();
+    let (agy_bin, enriched_path) = tokio::task::spawn_blocking(|| {
+        (
+            crate::deps::resolve_agy_bin(),
+            crate::deps::build_enriched_path(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed resolving agy binary: {}", e))?;
+
     let mut cmd = Command::new(&agy_bin);
     crate::deps::configure_tokio_command(&mut cmd);
-    cmd.arg("plugin").arg("install").arg(src);
+    cmd.arg("plugin").arg("install").arg(&src);
     if let Some(ws) = workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.current_dir(ws);
     }
-    cmd.env("PATH", crate::deps::build_enriched_path())
+    cmd.env("PATH", enriched_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = cmd
-        .output()
-        .await
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Không thể chạy '{} plugin install': {}", agy_bin, e))?;
+    let pid = child.id();
+    if let Some(p) = pid {
+        crate::deps::register_managed_pid(p);
+    }
+
+    let output = match tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await
+    {
+        Ok(Ok(o)) => {
+            if let Some(p) = pid {
+                crate::deps::unregister_managed_pid(p);
+            }
+            o
+        }
+        Ok(Err(e)) => {
+            if let Some(p) = pid {
+                crate::deps::kill_pid_async(p, true).await;
+            }
+            return Err(format!("Không thể chạy '{} plugin install': {}", agy_bin, e));
+        }
+        Err(_) => {
+            if let Some(p) = pid {
+                crate::deps::kill_pid_async(p, true).await;
+            }
+            return Err("Quá thời gian cài plugin (2 phút)".to_string());
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
