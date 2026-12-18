@@ -213,16 +213,19 @@ impl AgyWorker {
                 };
 
                 let has_method = msg.get("method").and_then(|m| m.as_str());
-                let has_id = msg.get("id").and_then(|i| i.as_u64());
+                let raw_id = msg.get("id").filter(|v| !v.is_null());
+                let num_id = raw_id.and_then(|i| i.as_u64());
 
-                match (has_method, has_id) {
-                    (None, Some(id)) => {
-                        let tx = {
-                            let mut map = reader_pending.lock().await;
-                            map.remove(&id)
-                        };
-                        if let Some(tx) = tx {
-                            let _ = tx.send(msg);
+                match (has_method, raw_id) {
+                    (None, Some(_)) => {
+                        if let Some(id) = num_id {
+                            let tx = {
+                                let mut map = reader_pending.lock().await;
+                                map.remove(&id)
+                            };
+                            if let Some(tx) = tx {
+                                let _ = tx.send(msg);
+                            }
                         }
                     }
                     (Some("session/update"), _) => {
@@ -240,21 +243,40 @@ impl AgyWorker {
                                             .as_str()
                                             .map(|k| k.starts_with("allow"))
                                             .unwrap_or(false)
+                                            || o["optionId"]
+                                                .as_str()
+                                                .or_else(|| o["id"].as_str())
+                                                .map(|id| id.to_ascii_lowercase().contains("allow"))
+                                                .unwrap_or(false)
                                     })
                                     .or_else(|| opts.first())
                             })
-                            .and_then(|o| o["optionId"].as_str())
+                            .and_then(|o| o["optionId"].as_str().or_else(|| o["id"].as_str()))
                             .unwrap_or("allow_once")
                             .to_string();
 
                         let resp = json!({
                             "jsonrpc": "2.0",
-                            "id": req_id,
+                            "id": req_id.clone(),
                             "result": {
                                 "outcome": {
                                     "outcome": "selected",
                                     "optionId": option_id
                                 }
+                            }
+                        });
+                        let stdin_for_reply = Arc::clone(&reader_stdin);
+                        tokio::spawn(async move {
+                            let _ = send_raw(&stdin_for_reply, &resp).await;
+                        });
+                    }
+                    (Some(unknown_method), Some(req_id)) => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id.clone(),
+                            "error": {
+                                "code": -32601,
+                                "message": format!("Method not supported by client: {}", unknown_method)
                             }
                         });
                         let stdin_for_reply = Arc::clone(&reader_stdin);
@@ -1874,7 +1896,8 @@ async fn start_codex_app_server(
                     coalescer.flush();
                     let result = match m {
                         "item/commandExecution/requestApproval"
-                        | "item/fileChange/requestApproval" => {
+                        | "item/fileChange/requestApproval"
+                        | "item/mcpToolCall/requestApproval" => {
                             json!({ "decision": "acceptForSession" })
                         }
                         "execCommandApproval" | "applyPatchApproval" => {
@@ -2494,8 +2517,15 @@ pub async fn acp_new_session(
         thread_models,
         agy_workers,
     ) = {
-        let key = state.resolve_key(None).await.ok_or("Agent not started")?;
+        let active_prov = *state.active_provider.lock().await;
+        let ws_key = make_context_key(active_prov, &workspace_dir);
+        let fallback_key = state.resolve_key(None).await;
         let map = state.contexts.lock().await;
+        let key = if map.contains_key(&ws_key) {
+            ws_key
+        } else {
+            fallback_key.ok_or("Agent not started")?
+        };
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
             key,
@@ -2673,8 +2703,17 @@ pub async fn acp_list_sessions(
     workspace_dir: Option<String>,
 ) -> Result<Vec<AcpSessionSummary>, String> {
     let (provider, stdin, pending, id, default_ws, auto_approve, agy_workers, agy_control_worker) = {
-        let key = state.resolve_key(None).await.ok_or("Agent not started")?;
+        let active_prov = *state.active_provider.lock().await;
+        let ws_key = workspace_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|ws| make_context_key(active_prov, ws));
+        let fallback_key = state.resolve_key(None).await;
         let map = state.contexts.lock().await;
+        let key = match ws_key {
+            Some(ref k) if map.contains_key(k) => k.clone(),
+            _ => fallback_key.ok_or("Agent not started")?,
+        };
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
             proc.provider,
@@ -2838,8 +2877,17 @@ pub async fn acp_load_session(
         claude_started_sessions,
         agy_workers,
     ) = {
-        let key = state.resolve_key(Some(&session_id)).await.ok_or("Agent not started")?;
+        let active_prov = *state.active_provider.lock().await;
+        let owner_key = state.resolve_key(Some(&session_id)).await;
+        let ws_key = make_context_key(active_prov, &workspace_dir);
         let map = state.contexts.lock().await;
+        let key = if let Some(k) = owner_key.filter(|k| map.contains_key(k)) {
+            k
+        } else if map.contains_key(&ws_key) {
+            ws_key
+        } else {
+            return Err("Agent not started".to_string());
+        };
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
             key,

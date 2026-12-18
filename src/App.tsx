@@ -83,6 +83,7 @@ import {
   MOD_SYMBOL,
   REVEAL_IN_OS_LABEL,
   SHIFT_SYMBOL,
+  commonAncestorDir,
   isMac,
   isSameOrSubpathOf,
   isSubpathOf,
@@ -2120,6 +2121,7 @@ export default function App() {
   ]);
 
   const workspaceName = pathBasename(workspaceDir) || "No Project";
+  const agentWorkspaceDir = useMemo(() => commonAncestorDir(projects), [projects]);
   const activeDiagnostics = activeTabPath ? diagnosticsMap[activeTabPath] || EMPTY_DIAGNOSTICS : EMPTY_DIAGNOSTICS;
   const activeLspLang = activeTabPath ? detectLspLanguage(activeTabPath) : null;
   const activeLspState = activeLspLang ? lspServers[activeLspLang.serverKey] : null;
@@ -2326,12 +2328,11 @@ export default function App() {
                       return (
                         <div
                           key={projDir}
-                          className={`project-group ${isActiveProject ? "active-project" : ""}`}
+                          className="project-group"
                         >
                           <div
                             className="project-header"
                             onClick={() => {
-                              switchActiveProject(projDir);
                               setCollapsedProjects((prev) => ({
                                 ...prev,
                                 [projDir]: !prev[projDir],
@@ -2720,7 +2721,8 @@ export default function App() {
         >
           <ErrorBoundary name="Agent">
             <AgentPanel
-              workspaceDir={workspaceDir}
+              workspaceDir={agentWorkspaceDir}
+              openProjects={projects}
               provider={agentProvider}
               isVisible={showRight}
               autoApprove={extraSettings.autoApproveAgent}

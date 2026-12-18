@@ -107,6 +107,7 @@ interface QueuedPromptItem {
 
 interface ThreadState {
   sessionId: string;
+  workspaceDir: string;
   title: string;
   messages: ChatMessage[];
   isStreaming: boolean;
@@ -136,6 +137,7 @@ export interface LineContextRef {
 
 interface AgentPanelProps {
   workspaceDir: string;
+  openProjects?: string[];
   provider: AgentProvider;
   isVisible?: boolean;
   autoApprove?: boolean;
@@ -506,10 +508,12 @@ function createEmptyThread(
   sessionId: string,
   modelId: string,
   title = "New thread",
-  systemText?: string
+  systemText?: string,
+  workspaceDir = ""
 ): ThreadState {
   return {
     sessionId,
+    workspaceDir,
     title,
     messages: systemText
       ? [{ id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: "system", text: systemText }]
@@ -527,6 +531,7 @@ function createEmptyThread(
 
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   workspaceDir,
+  openProjects = [],
   provider,
   isVisible = true,
   autoApprove = true,
@@ -590,14 +595,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     >
   >({});
   const activeContextKeyRef = useRef<string>("");
+  const lastProviderRef = useRef<AgentProvider>(provider);
   const lastReconnectSeqRef = useRef<number>(reconnectTrigger);
   const lastNewThreadSeqRef = useRef<number>(newThreadTrigger);
   const lastAutoApproveRef = useRef<boolean>(autoApprove);
+  const openThreadIdsRef = useRef<string[]>(openThreadIds);
+  openThreadIdsRef.current = openThreadIds;
 
   // Refs for async concurrent ACP event routing without stale closures
   const activeSessionIdRef = useRef<string>("");
   const defaultModelIdRef = useRef<string>("");
   const workspaceDirRef = useRef<string>(workspaceDir);
+  const openProjectsRef = useRef<string[]>(openProjects);
+  openProjectsRef.current = openProjects;
   const providerRef = useRef<AgentProvider>(provider);
   const streamingSessionsRef = useRef<Set<string>>(new Set());
   const activeAssistantBySessionRef = useRef<Record<string, string>>({});
@@ -975,7 +985,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const placeholder = createEmptyThread(
       sess.sessionId,
       fallbackModelId,
-      sess.title || "Thread"
+      sess.title || "Thread",
+      undefined,
+      dir
     );
     placeholder.isLoadingHistory = true;
 
@@ -1026,16 +1038,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
-  const makeCtxKey = (dir: string, prov: AgentProvider) => `${prov}::${dir}`;
+  const makeCtxKey = (prov: AgentProvider) => prov;
 
-  // Continuously persist active context's view state into contextViewsRef
+  // Continuously persist active provider's view state into contextViewsRef
   useEffect(() => {
     const key = activeContextKeyRef.current;
     if (!key || status !== "ready" || openThreadIds.length === 0) return;
     const prev = contextViewsRef.current[key];
+    const currentThreadDir =
+      (currentSessionId ? threadsById[currentSessionId]?.workspaceDir : "") ||
+      prev?.workspaceDir ||
+      workspaceDir;
     contextViewsRef.current[key] = {
       provider,
-      workspaceDir,
+      workspaceDir: currentThreadDir,
       openThreadIds,
       currentSessionId,
       models,
@@ -1051,6 +1067,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     status,
     openThreadIds,
     currentSessionId,
+    threadsById,
     models,
     defaultModelId,
     tierName,
@@ -1083,17 +1100,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return;
     }
 
-    const ctxKey = makeCtxKey(dir, targetProvider);
+    const ctxKey = makeCtxKey(targetProvider);
     activeContextKeyRef.current = ctxKey;
     setGlobalError(null);
     setHistoryOpen(false);
     setModelMenuOpen(false);
 
-    // If we already have a live view cached for this (provider, workspace) and not forcing restart,
-    // restore it instantaneously while keeping all other projects/providers running in background!
+    // If we already have a live view cached for this provider and not forcing restart,
+    // restore it instantaneously while keeping all threads running undisturbed!
     const savedModelId = getSavedModelId(targetProvider);
     const cached = !forceRestart ? contextViewsRef.current[ctxKey] : undefined;
     if (cached && cached.openThreadIds.length > 0) {
+      const effectiveDir = cached.workspaceDir || dir;
       const effectiveDefault = resolvePreferredModelId(
         cached.models,
         savedModelId,
@@ -1111,9 +1129,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setStatus("ready");
       onConnectionChange(cached.isAuthenticated, cached.connLabel);
       try {
-        await acpStart(dir, autoApprove, targetProvider, false, effectiveDefault || savedModelId);
+        await acpStart(
+          effectiveDir,
+          autoApprove,
+          targetProvider,
+          false,
+          effectiveDefault || savedModelId
+        );
         if (activeContextKeyRef.current !== ctxKey) return;
-        void fetchSessions(dir, ctxKey);
+        void fetchSessions(effectiveDir, ctxKey);
         return;
       } catch {
         // Backend process died — clear stale cache and fall through to reconnect
@@ -1153,7 +1177,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         info.sessionId,
         initModelId,
         "New thread",
-        `${info.agentName} ${info.agentVersion} • ${pathBasename(dir)}`.trim()
+        `${info.agentName} ${info.agentVersion} • ${pathBasename(dir)}`.trim(),
+        dir
       );
       initThread.usage = {
         used: 0,
@@ -1191,7 +1216,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       const savedSid = getSavedThreadId(dir, targetProvider);
       if (savedSid && savedSid !== info.sessionId) {
         const match = list.find((s) => s.sessionId === savedSid);
-        if (match && workspaceDirRef.current === dir && providerRef.current === targetProvider) {
+        if (match && providerRef.current === targetProvider) {
           void restoreSessionFromHistory(dir, match, initModelId);
         }
       }
@@ -1214,9 +1239,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   useEffect(() => {
     const isReconnect = reconnectTrigger !== lastReconnectSeqRef.current;
     const isApproveChanged = autoApprove !== lastAutoApproveRef.current;
+    const isProviderChanged = provider !== lastProviderRef.current;
     lastReconnectSeqRef.current = reconnectTrigger;
     lastAutoApproveRef.current = autoApprove;
-    void connectAcp(workspaceDir, provider, isReconnect || isApproveChanged);
+    lastProviderRef.current = provider;
+
+    // Clicking files/folders in another project must NEVER hide or hijack an active thread!
+    // Only connect when: (1) initial connect with no open threads yet, (2) provider switched,
+    // or (3) explicit reconnect / autoApprove toggle.
+    if (!isReconnect && !isApproveChanged && !isProviderChanged) {
+      if (activeContextKeyRef.current === provider && openThreadIdsRef.current.length > 0) {
+        return;
+      }
+    }
+
+    const activeThreadDir = activeSessionIdRef.current
+      ? threadsByIdRef.current[activeSessionIdRef.current]?.workspaceDir
+      : "";
+    const targetDir =
+      isReconnect || isApproveChanged
+        ? activeThreadDir || workspaceDir
+        : workspaceDir || activeThreadDir;
+    void connectAcp(targetDir, provider, isReconnect || isApproveChanged);
   }, [workspaceDir, reconnectTrigger, provider, autoApprove]);
 
   // Multiplexed ACP event listener — routes updates by payload.sessionId for concurrent threads
@@ -1605,8 +1649,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     const refPrefixes = item.refs.map((r) => `@[${r.path}:${r.lineRange}]`);
     const baseText = item.rawPrompt.trim() || "Please inspect the attached file(s).";
+    const existingThread = threadsByIdRef.current[sessionId];
+    const isFirstUserTurn = !existingThread?.messages.some((m) => m.role === "user");
+    const projectsHint =
+      isFirstUserTurn && openProjectsRef.current.length > 1
+        ? `[Open workspace folders: ${openProjectsRef.current.join(", ")}]\n`
+        : "";
     const finalPrompt =
-      refPrefixes.length > 0 ? `${refPrefixes.join(" ")}\n${baseText}` : baseText;
+      projectsHint +
+      (refPrefixes.length > 0 ? `${refPrefixes.join(" ")}\n${baseText}` : baseText);
 
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1959,13 +2010,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   // Start a new parallel thread even while other threads are running
   const handleNewSession = async () => {
-    if (!workspaceDir || status !== "ready") return;
+    const targetDir = workspaceDir || activeThread?.workspaceDir || "";
+    if (!targetDir || status !== "ready") return;
     const ctxKey = activeContextKeyRef.current;
     const preferredModel =
       currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
     setHistoryOpen(false);
     try {
-      const info = await acpNewSession(workspaceDir, preferredModel || null);
+      let info;
+      if (activeThread?.workspaceDir && targetDir !== activeThread.workspaceDir) {
+        const started = await acpStart(
+          targetDir,
+          autoApprove,
+          provider,
+          false,
+          preferredModel || null
+        );
+        if (activeContextKeyRef.current !== ctxKey) return;
+        info = threadsByIdRef.current[started.sessionId]
+          ? await acpNewSession(targetDir, preferredModel || null)
+          : started;
+      } else {
+        info = await acpNewSession(targetDir, preferredModel || null);
+      }
       if (activeContextKeyRef.current !== ctxKey) return;
       if (info.models.length > 0) setModels(info.models);
       const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
@@ -1973,15 +2040,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         info.sessionId,
         nextModel,
         "New thread",
-        `Started new ${providerLabel} thread.`
+        `Started new ${providerLabel} thread • ${pathBasename(targetDir)}.`,
+        targetDir
       );
       setThreadsById((prev) => ({ ...prev, [info.sessionId]: newThread }));
       ensureOpenTab(info.sessionId);
       setCurrentSessionId(info.sessionId);
       activeSessionIdRef.current = info.sessionId;
-      setSavedThreadId(workspaceDir, provider, null);
+      setSavedThreadId(targetDir, provider, null);
       scheduleFocusTextarea();
-      void fetchSessions(workspaceDir, ctxKey);
+      void fetchSessions(targetDir, ctxKey);
     } catch (err) {
       if (activeContextKeyRef.current !== ctxKey) return;
       setGlobalError(String(err));
@@ -2034,18 +2102,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleToggleHistory = () => {
     if (status !== "ready") return;
+    const targetDir = activeThread?.workspaceDir || workspaceDir;
     setHistoryOpen((prev) => {
       const next = !prev;
-      if (next) {
+      if (next && targetDir) {
         setHistorySearch("");
-        void fetchSessions(workspaceDir);
+        void fetchSessions(targetDir);
       }
       return next;
     });
   };
 
   const handleSelectSession = async (sess: AcpSessionSummary) => {
-    if (!workspaceDir || status !== "ready") return;
+    const targetDir = sess.cwd || activeThread?.workspaceDir || workspaceDir;
+    if (!targetDir || status !== "ready") return;
     setHistoryOpen(false);
 
     // Already loaded in memory (or running in background) -> switch immediately without interrupting stream
@@ -2056,8 +2126,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return;
     }
 
-    setSavedThreadId(workspaceDir, provider, sess.sessionId);
-    await restoreSessionFromHistory(workspaceDir, sess, currentModelId || defaultModelId);
+    setSavedThreadId(targetDir, provider, sess.sessionId);
+    await restoreSessionFromHistory(targetDir, sess, currentModelId || defaultModelId);
   };
 
   const filteredSessions = historySearch.trim()
@@ -2427,7 +2497,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 key={tid}
                 className={`agent-thread-tab ${isActive ? "active" : ""} ${t.isStreaming ? "running" : ""}`}
                 onClick={() => handleSwitchThreadTab(tid)}
-                title={t.title}
+                title={`${t.title}${t.workspaceDir ? ` (${pathBasename(t.workspaceDir)})` : ""}`}
               >
                 {t.isStreaming ? (
                   <LogoLoading size={13} className="thread-tab-spinner" />
@@ -2555,7 +2625,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             <ChatMessageRow
               key={msg.id}
               msg={msg}
-              workspaceDir={workspaceDir}
+              workspaceDir={activeThread?.workspaceDir || workspaceDir}
               onOpenFile={onOpenFile}
               isThoughtOpen={!!expandedThoughts[msg.id]}
               isCurrentStreamingBubble={

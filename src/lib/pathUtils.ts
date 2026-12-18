@@ -97,3 +97,35 @@ export function pathToFileUrl(p: string): string {
   const encoded = encodeURI(forward).replace(/#/g, "%23");
   return forward.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
 }
+
+export function commonAncestorDir(paths: string[]): string {
+  const cleaned = paths.map((p) => stripTrailingSep(p)).filter(Boolean);
+  if (cleaned.length === 0) return "";
+  if (cleaned.length === 1) return cleaned[0];
+
+  const isWin = cleaned[0].includes("\\") || /^[a-zA-Z]:/.test(cleaned[0]);
+  const sep = isWin ? "\\" : "/";
+  const split = cleaned.map((p) => {
+    const norm = p.replace(/\\/g, "/");
+    return norm.split("/").filter((seg, i) => seg.length > 0 || i === 0);
+  });
+
+  const minLen = Math.min(...split.map((s) => s.length));
+  const common: string[] = [];
+  for (let i = 0; i < minLen; i++) {
+    const seg = split[0][i];
+    const match = split.every((s) =>
+      isWin ? s[i].toLowerCase() === seg.toLowerCase() : s[i] === seg
+    );
+    if (!match) break;
+    common.push(seg);
+  }
+
+  if (common.length === 0) return cleaned[0];
+  if (!isWin) {
+    if (common.length === 1 && common[0] === "") return cleaned[0];
+    return common.join("/");
+  }
+  if (common.length === 1 && /^[a-zA-Z]:$/.test(common[0])) return cleaned[0];
+  return common.join(sep);
+}
