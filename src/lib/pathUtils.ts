@@ -65,6 +65,11 @@ function normalizeForCompare(p: string): string {
   return /^[a-zA-Z]:/.test(unified) ? unified.toLowerCase() : unified;
 }
 
+export function isSamePath(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return normalizeForCompare(a) === normalizeForCompare(b);
+}
+
 export function isSubpathOf(child: string, parent: string): boolean {
   if (!child || !parent) return false;
   const c = normalizeForCompare(child);

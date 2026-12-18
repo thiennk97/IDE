@@ -18,6 +18,7 @@ import {
   FolderPlus,
   GitBranch,
   Link2,
+  MoreHorizontal,
   Palette,
   PanelLeft,
   PanelRight,
@@ -86,6 +87,7 @@ import {
   commonAncestorDir,
   isMac,
   isSameOrSubpathOf,
+  isSamePath,
   isSubpathOf,
   joinPath,
   pathBasename,
@@ -418,6 +420,13 @@ export default function App() {
     rootPath: string;
     isProjectRoot?: boolean;
   } | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    x: number;
+    y: number;
+    path: string;
+  } | null>(null);
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const [filePrompt, setFilePrompt] = useState<{
     mode: "new_file" | "new_folder" | "rename";
     targetDir: string;
@@ -841,12 +850,12 @@ export default function App() {
         switchActiveProject(ownerProject);
       }
 
-      const existing = tabsRef.current.find((t) => t.path === absPath);
+      const existing = tabsRef.current.find((t) => isSamePath(t.path, absPath));
       if (existing && !(forceText && (existing.isImageTab || existing.isMediaTab))) {
-        setActiveTabPath(absPath);
+        setActiveTabPath(existing.path);
         if (!existing.isImageTab && !existing.isMediaTab) {
           if (line) setJumpTarget({ line, seq: Date.now() });
-          void ensureLspForFile(absPath, existing.content, existing.docVersion);
+          void ensureLspForFile(existing.path, existing.content, existing.docVersion);
         }
         return;
       }
@@ -868,7 +877,7 @@ export default function App() {
             imageSizeBytes: meta.sizeBytes,
           };
           setTabs((prev) => {
-            const filtered = prev.filter((t) => t.path !== absPath);
+            const filtered = prev.filter((t) => !isSamePath(t.path, absPath));
             return [...filtered, newTab];
           });
           setActiveTabPath(absPath);
@@ -891,7 +900,7 @@ export default function App() {
             mediaSizeBytes: meta.sizeBytes,
           };
           setTabs((prev) => {
-            const filtered = prev.filter((t) => t.path !== absPath);
+            const filtered = prev.filter((t) => !isSamePath(t.path, absPath));
             return [...filtered, newTab];
           });
           setActiveTabPath(absPath);
@@ -912,7 +921,7 @@ export default function App() {
             docVersion: 1,
           };
           setTabs((prev) => {
-            const filtered = prev.filter((t) => t.path !== absPath);
+            const filtered = prev.filter((t) => !isSamePath(t.path, absPath));
             return [...filtered, newTab];
           });
           setActiveTabPath(absPath);
@@ -936,7 +945,7 @@ export default function App() {
               mediaSizeBytes: meta.sizeBytes,
             };
             setTabs((prev) => {
-              const filtered = prev.filter((t) => t.path !== absPath);
+              const filtered = prev.filter((t) => !isSamePath(t.path, absPath));
               return [...filtered, newTab];
             });
             setActiveTabPath(absPath);
@@ -969,6 +978,97 @@ export default function App() {
     },
     [prunePaths]
   );
+
+  const closeTabsWhere = useCallback(
+    (
+      shouldClose: (tab: OpenTab, index: number, all: OpenTab[]) => boolean,
+      preferredActivePath?: string | null
+    ) => {
+      const prev = tabsRef.current;
+      const toClose = prev.filter((t, i) => shouldClose(t, i, prev));
+      if (toClose.length === 0) return;
+      const closedSet = new Set(toClose.map((t) => t.path));
+      const remaining = prev.filter((t) => !closedSet.has(t.path));
+      const curActive = activeTabPathRef.current;
+      const oldActiveIdx = curActive ? prev.findIndex((t) => t.path === curActive) : -1;
+
+      setTabs(remaining);
+      if (preferredActivePath && remaining.some((t) => t.path === preferredActivePath)) {
+        setActiveTabPath(preferredActivePath);
+      } else if (curActive && closedSet.has(curActive)) {
+        const nextActive =
+          remaining.length === 0
+            ? null
+            : remaining[Math.min(Math.max(0, oldActiveIdx), remaining.length - 1)]?.path ??
+              remaining[0].path;
+        setActiveTabPath(nextActive);
+      }
+      prunePaths((p) => closedSet.has(p));
+    },
+    [prunePaths]
+  );
+
+  const closeOtherTabs = useCallback(
+    (path: string) => {
+      closeTabsWhere((t) => t.path !== path, path);
+    },
+    [closeTabsWhere]
+  );
+
+  const closeTabsToLeft = useCallback(
+    (path: string) => {
+      const idx = tabsRef.current.findIndex((t) => t.path === path);
+      if (idx <= 0) return;
+      closeTabsWhere((_t, i) => i < idx, activeTabPathRef.current && tabsRef.current.findIndex((t) => t.path === activeTabPathRef.current) < idx ? path : undefined);
+    },
+    [closeTabsWhere]
+  );
+
+  const closeTabsToRight = useCallback(
+    (path: string) => {
+      const idx = tabsRef.current.findIndex((t) => t.path === path);
+      if (idx < 0 || idx >= tabsRef.current.length - 1) return;
+      closeTabsWhere((_t, i) => i > idx, activeTabPathRef.current && tabsRef.current.findIndex((t) => t.path === activeTabPathRef.current) > idx ? path : undefined);
+    },
+    [closeTabsWhere]
+  );
+
+  const closeSavedTabs = useCallback(() => {
+    closeTabsWhere((t) => t.content === t.savedContent);
+  }, [closeTabsWhere]);
+
+  const closeAllTabs = useCallback(() => {
+    closeTabsWhere(() => true);
+  }, [closeTabsWhere]);
+
+  // Keep active tab scrolled into view whenever opening/switching tabs
+  useEffect(() => {
+    const container = tabsScrollRef.current;
+    if (!container) return;
+    if (diffView) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (showingFindResults) {
+        container.scrollLeft = 0;
+        return;
+      }
+      if (!activeTabPath) return;
+      const tabEl = tabElsRef.current.get(activeTabPath);
+      if (!tabEl) return;
+      const containerRect = container.getBoundingClientRect();
+      const tabRect = tabEl.getBoundingClientRect();
+      const tabLeft = tabRect.left - containerRect.left + container.scrollLeft;
+      const tabRight = tabLeft + tabRect.width;
+      const viewLeft = container.scrollLeft;
+      const viewRight = viewLeft + container.clientWidth;
+      const pad = 12;
+      if (tabLeft < viewLeft + pad) {
+        container.scrollLeft = Math.max(0, tabLeft - pad);
+      } else if (tabRight > viewRight - pad) {
+        container.scrollLeft = tabRight - container.clientWidth + pad;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTabPath, tabs.length, diffView, showingFindResults]);
 
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
   const activeIsBinary = !activeTab || !!activeTab.isImageTab || !!activeTab.isMediaTab;
@@ -1196,12 +1296,18 @@ export default function App() {
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [quotaPopoverOpen]);
 
-  // Dismiss sidebar context menu on outside click or Esc
+  // Dismiss sidebar & tab context menus on outside click or Esc
   useEffect(() => {
-    if (!contextMenu) return;
-    const onDismiss = () => setContextMenu(null);
+    if (!contextMenu && !tabContextMenu) return;
+    const onDismiss = () => {
+      setContextMenu(null);
+      setTabContextMenu(null);
+    };
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
+      if (e.key === "Escape") {
+        setContextMenu(null);
+        setTabContextMenu(null);
+      }
     };
     window.addEventListener("mousedown", onDismiss);
     window.addEventListener("keydown", onEsc);
@@ -1209,17 +1315,34 @@ export default function App() {
       window.removeEventListener("mousedown", onDismiss);
       window.removeEventListener("keydown", onEsc);
     };
-  }, [contextMenu]);
+  }, [contextMenu, tabContextMenu]);
 
   const openContextMenu = useCallback(
     (e: React.MouseEvent, entry: FileEntry, rootPath: string, isProjectRoot = false) => {
       e.preventDefault();
       e.stopPropagation();
+      setTabContextMenu(null);
       const menuW = 220;
       const menuH = 310;
       const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
       const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
       setContextMenu({ x: Math.max(8, x), y: Math.max(8, y), entry, rootPath, isProjectRoot });
+    },
+    []
+  );
+
+  const openTabContextMenu = useCallback(
+    (e: React.MouseEvent, path: string, anchorRect?: DOMRect) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu(null);
+      const menuW = 225;
+      const menuH = 310;
+      const rawX = anchorRect ? anchorRect.right - menuW : e.clientX;
+      const rawY = anchorRect ? anchorRect.bottom + 4 : e.clientY;
+      const x = Math.min(rawX, window.innerWidth - menuW - 8);
+      const y = Math.min(rawY, window.innerHeight - menuH - 8);
+      setTabContextMenu({ x: Math.max(8, x), y: Math.max(8, y), path });
     },
     []
   );
@@ -1923,6 +2046,47 @@ export default function App() {
         action: () => void saveActiveFile(),
       },
       {
+        id: "close-other-tabs",
+        category: "Tab",
+        label: "Close Other Tabs",
+        keywords: "tab close others",
+        action: () => {
+          if (activeTabPathRef.current) closeOtherTabs(activeTabPathRef.current);
+        },
+      },
+      {
+        id: "close-tabs-left",
+        category: "Tab",
+        label: "Close Tabs to the Left",
+        keywords: "tab close left",
+        action: () => {
+          if (activeTabPathRef.current) closeTabsToLeft(activeTabPathRef.current);
+        },
+      },
+      {
+        id: "close-tabs-right",
+        category: "Tab",
+        label: "Close Tabs to the Right",
+        keywords: "tab close right",
+        action: () => {
+          if (activeTabPathRef.current) closeTabsToRight(activeTabPathRef.current);
+        },
+      },
+      {
+        id: "close-saved-tabs",
+        category: "Tab",
+        label: "Close Saved Tabs",
+        keywords: "tab close clean saved",
+        action: () => closeSavedTabs(),
+      },
+      {
+        id: "close-all-tabs",
+        category: "Tab",
+        label: "Close All Tabs",
+        keywords: "tab close all clear",
+        action: () => closeAllTabs(),
+      },
+      {
         id: "toggle-terminal",
         category: "View",
         label: showTerminal ? "Hide Integrated Terminal" : "Show Integrated Terminal",
@@ -2106,6 +2270,11 @@ export default function App() {
     workspaceDir,
     showTerminal,
     splitTabPath,
+    closeOtherTabs,
+    closeTabsToLeft,
+    closeTabsToRight,
+    closeSavedTabs,
+    closeAllTabs,
     extraSettings.wordWrap,
     showLeft,
     showRight,
@@ -2421,66 +2590,87 @@ export default function App() {
 
         <section className="center-pane">
           <div className="tabs-bar">
-            {findResultsTab && (
-              <div
-                className={`editor-tab find-results-tab ${showingFindResults && !diffView ? "active" : ""}`}
-                onClick={() => {
-                  setDiffView(null);
-                  setShowingFindResults(true);
-                }}
-                title={`Find Results: ${findResultsTab.response.query}`}
-              >
-                <Search size={12} className="accent-icon" />
-                <span className="tab-name">Find Results</span>
-                <button
-                  className="tab-close"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setFindResultsTab(null);
-                    setShowingFindResults(false);
-                  }}
-                  title="Close Find Results"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            )}
-            {tabs.map((tab) => {
-              const isDirty = tab.content !== tab.savedContent;
-              const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
-              const tabGitStatus = gitFileMap[tab.path];
-              return (
+            <div
+              className="tabs-scroll"
+              ref={tabsScrollRef}
+              onWheel={(e) => {
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && tabsScrollRef.current) {
+                  tabsScrollRef.current.scrollLeft += e.deltaY;
+                }
+              }}
+            >
+              {findResultsTab && (
                 <div
-                  key={tab.path}
-                  className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""}`}
+                  className={`editor-tab find-results-tab ${showingFindResults && !diffView ? "active" : ""}`}
                   onClick={() => {
-                    if (activeTabPath && activeTabPath !== tab.path) {
-                      autoSaveActiveFile();
-                    }
                     setDiffView(null);
-                    setShowingFindResults(false);
-                    setActiveTabPath(tab.path);
+                    setShowingFindResults(true);
                   }}
-                  title={tab.path}
+                  title={`Find Results: ${findResultsTab.response.query}`}
                 >
-                  <FileIcon name={tab.name} size={15} />
-                  <span className={`tab-name ${tabGitStatus ? `git-${tabGitStatus}` : ""}`}>
-                    {tab.name}
-                  </span>
+                  <Search size={12} className="accent-icon" />
+                  <span className="tab-name">Find Results</span>
                   <button
                     className="tab-close"
-                    onClick={(e) => closeTab(tab.path, e)}
-                    title={isDirty ? "Unsaved changes (click to close)" : `Close (${MOD_LABEL}+W)`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFindResultsTab(null);
+                      setShowingFindResults(false);
+                    }}
+                    title="Close Find Results"
                   >
-                    {isDirty && <span className="dirty-dot" />}
-                    <X size={11} className="tab-close-x" />
+                    <X size={12} />
                   </button>
                 </div>
-              );
-            })}
-            {activeTab && !diffView && !showingFindResults && (
+              )}
+              {tabs.map((tab) => {
+                const isDirty = tab.content !== tab.savedContent;
+                const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
+                const tabGitStatus = gitFileMap[tab.path];
+                return (
+                  <div
+                    key={tab.path}
+                    ref={(el) => {
+                      if (el) tabElsRef.current.set(tab.path, el);
+                      else tabElsRef.current.delete(tab.path);
+                    }}
+                    className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""}`}
+                    onClick={() => {
+                      if (activeTabPath && activeTabPath !== tab.path) {
+                        autoSaveActiveFile();
+                      }
+                      setDiffView(null);
+                      setShowingFindResults(false);
+                      setActiveTabPath(tab.path);
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        closeTab(tab.path, e);
+                      }
+                    }}
+                    onContextMenu={(e) => openTabContextMenu(e, tab.path)}
+                    title={tab.path}
+                  >
+                    <FileIcon name={tab.name} size={15} />
+                    <span className={`tab-name ${tabGitStatus ? `git-${tabGitStatus}` : ""}`}>
+                      {tab.name}
+                    </span>
+                    <button
+                      className="tab-close"
+                      onClick={(e) => closeTab(tab.path, e)}
+                      title={isDirty ? "Unsaved changes (click to close)" : `Close (${MOD_LABEL}+W)`}
+                    >
+                      {isDirty && <span className="dirty-dot" />}
+                      <X size={11} className="tab-close-x" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            {tabs.length > 0 && (
               <div className="tabbar-actions">
-                {(activeIsMarkdown || activeIsCsv) && (
+                {activeTab && !diffView && !showingFindResults && (activeIsMarkdown || activeIsCsv) && (
                   <button
                     type="button"
                     className={`tabbar-action-btn ${activePreviewOn ? "active" : ""}`}
@@ -2516,7 +2706,7 @@ export default function App() {
                     )}
                   </button>
                 )}
-                {!activeTab.isImageTab && !activeTab.isMediaTab && (
+                {activeTab && !diffView && !showingFindResults && !activeTab.isImageTab && !activeTab.isMediaTab && (
                   <button
                     type="button"
                     className={`tabbar-action-btn ${splitTabPath ? "active" : ""}`}
@@ -2527,6 +2717,23 @@ export default function App() {
                     <span>{splitTabPath ? "1 Pane" : "Split"}</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="tabbar-action-btn tabbar-menu-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    const targetPath = activeTab?.path || tabs[tabs.length - 1]?.path;
+                    if (!targetPath) return;
+                    if (tabContextMenu) {
+                      setTabContextMenu(null);
+                      return;
+                    }
+                    openTabContextMenu(e, targetPath, e.currentTarget.getBoundingClientRect());
+                  }}
+                  title="Quản lý tab (Đóng các tab khác, bên trái, bên phải, tất cả...)"
+                >
+                  <MoreHorizontal size={13} />
+                </button>
               </div>
             )}
           </div>
@@ -3231,6 +3438,126 @@ export default function App() {
                 <span>Attach to Antigravity</span>
               </button>
             )}
+          </div>
+        );
+      })()}
+
+      {tabContextMenu && (() => {
+        const targetIdx = tabs.findIndex((t) => t.path === tabContextMenu.path);
+        const targetTab = targetIdx >= 0 ? tabs[targetIdx] : null;
+        if (!targetTab) return null;
+        const hasOthers = tabs.length > 1;
+        const hasLeft = targetIdx > 0;
+        const hasRight = targetIdx < tabs.length - 1;
+        const hasSaved = tabs.some((t) => t.content === t.savedContent);
+        const ownerRoot =
+          projects.find((p) => isSubpathOf(targetTab.path, p)) || workspaceDir || "";
+        const relPath = ownerRoot ? relativePathFrom(targetTab.path, ownerRoot) : targetTab.path;
+
+        return (
+          <div
+            className="context-menu"
+            style={{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              className="context-menu-item"
+              onClick={() => {
+                setTabContextMenu(null);
+                closeTab(targetTab.path);
+              }}
+            >
+              <X size={13} />
+              <span>Close</span>
+              <span className="context-menu-shortcut">{MOD_SYMBOL}W</span>
+            </button>
+            <button
+              className="context-menu-item"
+              disabled={!hasOthers}
+              onClick={() => {
+                setTabContextMenu(null);
+                closeOtherTabs(targetTab.path);
+              }}
+            >
+              <X size={13} />
+              <span>Close Others</span>
+            </button>
+            <button
+              className="context-menu-item"
+              disabled={!hasLeft}
+              onClick={() => {
+                setTabContextMenu(null);
+                closeTabsToLeft(targetTab.path);
+              }}
+            >
+              <X size={13} />
+              <span>Close to the Left</span>
+            </button>
+            <button
+              className="context-menu-item"
+              disabled={!hasRight}
+              onClick={() => {
+                setTabContextMenu(null);
+                closeTabsToRight(targetTab.path);
+              }}
+            >
+              <X size={13} />
+              <span>Close to the Right</span>
+            </button>
+            <button
+              className="context-menu-item"
+              disabled={!hasSaved}
+              onClick={() => {
+                setTabContextMenu(null);
+                closeSavedTabs();
+              }}
+            >
+              <Check size={13} />
+              <span>Close Saved</span>
+            </button>
+            <button
+              className="context-menu-item danger"
+              onClick={() => {
+                setTabContextMenu(null);
+                closeAllTabs();
+              }}
+            >
+              <Trash2 size={13} />
+              <span>Close All</span>
+            </button>
+
+            <div className="context-menu-sep" />
+
+            <button
+              className="context-menu-item"
+              onClick={() => {
+                setTabContextMenu(null);
+                void copyToClipboard(targetTab.path, "path");
+              }}
+            >
+              <Copy size={13} />
+              <span>Copy Path</span>
+            </button>
+            <button
+              className="context-menu-item"
+              onClick={() => {
+                setTabContextMenu(null);
+                void copyToClipboard(relPath, "relative path");
+              }}
+            >
+              <Link2 size={13} />
+              <span>Copy Relative Path</span>
+            </button>
+            <button
+              className="context-menu-item"
+              onClick={() => {
+                setTabContextMenu(null);
+                void revealInFinder(targetTab.path);
+              }}
+            >
+              <FolderOpen size={13} />
+              <span>{REVEAL_IN_OS_LABEL}</span>
+            </button>
           </div>
         );
       })()}

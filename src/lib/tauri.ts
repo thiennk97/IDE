@@ -417,9 +417,15 @@ export const acpStart = (
 export const acpNewSession = (workspaceDir: string, modelId?: string | null) =>
   invoke<AcpSessionInfo>("acp_new_session", { workspaceDir, modelId: modelId || null });
 
-export const acpListSessions = (workspaceDir?: string) =>
+export const acpListSessions = (
+  workspaceDir?: string,
+  openProjects?: string[],
+  includeAll?: boolean
+) =>
   invoke<AcpSessionSummary[]>("acp_list_sessions", {
     workspaceDir: workspaceDir || null,
+    openProjects: openProjects && openProjects.length > 0 ? openProjects : null,
+    includeAll: !!includeAll,
   });
 
 export const acpLoadSession = (

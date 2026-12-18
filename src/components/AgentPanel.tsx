@@ -13,6 +13,7 @@ import {
   Clock,
   Copy,
   CornerDownLeft,
+  Eraser,
   History,
   Image as ImageIcon,
   MessageSquare,
@@ -563,6 +564,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historySearch, setHistorySearch] = useState("");
+  const [historyScope, setHistoryScope] = useState<"workspace" | "all">("workspace");
+  const historyScopeRef = useRef<"workspace" | "all">("workspace");
+  historyScopeRef.current = historyScope;
 
   // Per-composer draft state
   const [input, setInput] = useState("");
@@ -901,18 +905,39 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const fetchSessions = async (
     dir: string,
-    expectedCtxKey?: string
+    expectedCtxKey?: string,
+    overrideScope?: "workspace" | "all"
   ): Promise<AcpSessionSummary[]> => {
     const ctxKey = expectedCtxKey ?? activeContextKeyRef.current;
-    if (!dir) {
+    const scope = overrideScope ?? historyScopeRef.current;
+    if (!dir && scope !== "all") {
       if (activeContextKeyRef.current === ctxKey) setSessions([]);
       return [];
     }
     setHistoryLoading(true);
     try {
-      const list = await acpListSessions(dir);
+      const list = await acpListSessions(dir, openProjectsRef.current, scope === "all");
       if (activeContextKeyRef.current !== ctxKey) return [];
-      const sorted = sortSessionsNewest(list);
+      // Merge active/in-memory non-empty threads so newly created or running threads always appear immediately
+      const byId = new Map<string, AcpSessionSummary>();
+      for (const s of list) {
+        byId.set(s.sessionId, s);
+      }
+      const curOpenIds = new Set(openThreadIds);
+      for (const [sid, t] of Object.entries(threadsByIdRef.current)) {
+        if (!curOpenIds.has(sid)) continue;
+        const hasRealMessages = t.messages.some((m) => m.role === "user" || m.role === "assistant");
+        if (!hasRealMessages && !t.isStreaming) continue;
+        if (!byId.has(sid)) {
+          byId.set(sid, {
+            sessionId: sid,
+            cwd: t.workspaceDir || dir,
+            title: t.title || "Untitled thread",
+            updatedAt: new Date(t.lastAccessedAt || Date.now()).toISOString(),
+          });
+        }
+      }
+      const sorted = sortSessionsNewest(Array.from(byId.values()));
       setSessions(sorted);
       // Sync official titles from ACP back into open thread tabs
       setThreadsById((prev) => {
@@ -2056,6 +2081,116 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
+  // Clear current chat tab in-place: close old session and start a brand-new clean session on the same tab (Cmd+K / Ctrl+K)
+  const clearingSessionRef = useRef(false);
+  const handleClearCurrentSession = async () => {
+    if (clearingSessionRef.current) return;
+    const targetDir = workspaceDir || activeThread?.workspaceDir || "";
+    if (!targetDir || status !== "ready") return;
+    const oldSessionId = activeSessionIdRef.current;
+    const oldThread = oldSessionId ? threadsByIdRef.current[oldSessionId] : undefined;
+    const ctxKey = activeContextKeyRef.current;
+    const preferredModel =
+      currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
+
+    clearingSessionRef.current = true;
+    setHistoryOpen(false);
+    try {
+      if (oldSessionId && oldThread?.isStreaming) {
+        await acpCancel(oldSessionId).catch(() => {});
+      }
+
+      let info;
+      if (oldThread?.workspaceDir && targetDir !== oldThread.workspaceDir) {
+        const started = await acpStart(
+          targetDir,
+          autoApprove,
+          provider,
+          false,
+          preferredModel || null
+        );
+        if (activeContextKeyRef.current !== ctxKey) return;
+        info = threadsByIdRef.current[started.sessionId]
+          ? await acpNewSession(targetDir, preferredModel || null)
+          : started;
+      } else {
+        info = await acpNewSession(targetDir, preferredModel || null);
+      }
+      if (activeContextKeyRef.current !== ctxKey) return;
+
+      if (info.models.length > 0) setModels(info.models);
+      const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
+      const newThread = createEmptyThread(
+        info.sessionId,
+        nextModel,
+        "New thread",
+        `Cleared chat • Started fresh ${providerLabel} session (${pathBasename(targetDir)}).`,
+        targetDir
+      );
+
+      // Clean up old session completely so nothing from the old context remains
+      if (oldSessionId && oldSessionId !== info.sessionId) {
+        void acpCloseSession(oldSessionId).catch(() => {});
+        const oldMsgIds = oldThread ? oldThread.messages.map((m) => m.id) : [];
+        delete queueBySessionRef.current[oldSessionId];
+        delete replayMsgCountBySessionRef.current[oldSessionId];
+        delete activeAssistantBySessionRef.current[oldSessionId];
+        delete replayAssistantBySessionRef.current[oldSessionId];
+        delete pendingDeltasRef.current[oldSessionId];
+        replayingSessionsRef.current.delete(oldSessionId);
+        pruneExpandedThoughts(oldMsgIds);
+      }
+
+      setThreadsById((prev) => {
+        const next = { ...prev };
+        if (oldSessionId && oldSessionId !== info.sessionId) {
+          delete next[oldSessionId];
+        }
+        next[info.sessionId] = newThread;
+        return next;
+      });
+      setOpenThreadIds((prev) => {
+        if (oldSessionId && prev.includes(oldSessionId)) {
+          return prev.map((id) => (id === oldSessionId ? info.sessionId : id));
+        }
+        return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
+      });
+      setCurrentSessionId(info.sessionId);
+      activeSessionIdRef.current = info.sessionId;
+      setSavedThreadId(targetDir, provider, null);
+      setInput("");
+      setLineRefs([]);
+      setAttachedPaths([]);
+      setPastedImages([]);
+      setEditingQueueId(null);
+      scheduleFocusTextarea();
+      void fetchSessions(targetDir, ctxKey);
+    } catch (err) {
+      if (activeContextKeyRef.current !== ctxKey) return;
+      setGlobalError(String(err));
+    } finally {
+      clearingSessionRef.current = false;
+    }
+  };
+
+  const handleClearCurrentSessionRef = useRef(handleClearCurrentSession);
+  handleClearCurrentSessionRef.current = handleClearCurrentSession;
+
+  // Cmd+K / Ctrl+K: clear active chat tab in-place and start a fresh session (skip if focused in Terminal)
+  useEffect(() => {
+    if (!isVisible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
+      if (e.key.toLowerCase() !== "k") return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".terminal-panel, .xterm")) return;
+      e.preventDefault();
+      void handleClearCurrentSessionRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isVisible]);
+
   const handleSwitchThreadTab = (sessionId: string) => {
     if (!threadsById[sessionId]) return;
     setCurrentSessionId(sessionId);
@@ -2374,10 +2509,36 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                     Threads ({sessions.length})
                   </span>
                   <div className="history-popover-actions">
+                    <div className="history-scope-toggle" role="group" aria-label="History scope">
+                      <button
+                        type="button"
+                        className={`history-scope-btn ${historyScope === "workspace" ? "active" : ""}`}
+                        onClick={() => {
+                          setHistoryScope("workspace");
+                          historyScopeRef.current = "workspace";
+                          void fetchSessions(activeThread?.workspaceDir || workspaceDir, undefined, "workspace");
+                        }}
+                        title="Chỉ hiện threads thuộc workspace / các dự án đang mở"
+                      >
+                        Workspace
+                      </button>
+                      <button
+                        type="button"
+                        className={`history-scope-btn ${historyScope === "all" ? "active" : ""}`}
+                        onClick={() => {
+                          setHistoryScope("all");
+                          historyScopeRef.current = "all";
+                          void fetchSessions(activeThread?.workspaceDir || workspaceDir, undefined, "all");
+                        }}
+                        title="Hiện tất cả threads trên máy"
+                      >
+                        All
+                      </button>
+                    </div>
                     <button
                       type="button"
                       className="icon-btn"
-                      onClick={() => void fetchSessions(workspaceDir)}
+                      onClick={() => void fetchSessions(activeThread?.workspaceDir || workspaceDir)}
                       title="Refresh threads"
                       disabled={historyLoading}
                     >
@@ -2446,6 +2607,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             <div className="history-item-meta">
                               <Clock size={10} />
                               <span>{formatThreadTime(sess.updatedAt)}</span>
+                              {sess.cwd && (historyScope === "all" || sess.cwd !== workspaceDir) && (
+                                <span className="history-cwd-tag" title={sess.cwd}>
+                                  {pathBasename(sess.cwd)}
+                                </span>
+                              )}
                               {isRunning && <span className="history-running-tag">Running</span>}
                               {!isRunning && memThread?.hasUnreadDone && (
                                 <span className="history-done-tag">Done</span>
@@ -2461,6 +2627,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               </div>
             )}
           </div>
+          <button
+            className="icon-btn"
+            onClick={() => void handleClearCurrentSession()}
+            title={`Clear tab hiện tại & tạo session mới (${MOD_SYMBOL}K)`}
+            disabled={status !== "ready"}
+          >
+            <Eraser size={14} />
+          </button>
           <button
             className="icon-btn"
             onClick={handleNewSession}

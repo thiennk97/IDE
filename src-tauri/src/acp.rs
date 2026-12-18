@@ -1081,8 +1081,145 @@ async fn run_cmd_output_timeout(
     }
 }
 
-fn list_claude_sessions(workspace_dir: Option<&str>) -> Vec<AcpSessionSummary> {
-    let dirs = find_claude_project_dirs(workspace_dir);
+fn normalize_path_for_scope(p: &str) -> String {
+    let trimmed = p.trim().replace('\\', "/");
+    let stripped = trimmed.trim_end_matches('/');
+    if cfg!(windows) {
+        stripped.to_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn is_non_root_path(norm: &str) -> bool {
+    if norm.is_empty() || norm == "/" {
+        return false;
+    }
+    // Exclude bare Windows drive root like "c:"
+    !(norm.len() == 2 && norm.as_bytes()[1] == b':')
+}
+
+fn session_matches_workspace(
+    session_cwd: &str,
+    workspace_dir: Option<&str>,
+    open_projects: &[String],
+) -> bool {
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(ws) = workspace_dir {
+        let n = normalize_path_for_scope(ws);
+        if is_non_root_path(&n) {
+            roots.push(n);
+        }
+    }
+    for proj in open_projects {
+        let n = normalize_path_for_scope(proj);
+        if is_non_root_path(&n) && !roots.contains(&n) {
+            roots.push(n);
+        }
+    }
+    if roots.is_empty() {
+        return true;
+    }
+    let cwd = normalize_path_for_scope(session_cwd);
+    if cwd.is_empty() {
+        return true;
+    }
+    for r in &roots {
+        if cwd == *r {
+            return true;
+        }
+        // Session inside an open workspace/project (e.g., workspace is common parent)
+        if cwd.starts_with(r) && cwd.as_bytes().get(r.len()) == Some(&b'/') {
+            return true;
+        }
+        // Session created in a common ancestor directory of the open project(s)
+        if is_non_root_path(&cwd)
+            && r.starts_with(&cwd)
+            && r.as_bytes().get(cwd.len()) == Some(&b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_claude_project_dirs_for_scope(
+    workspace_dir: Option<&str>,
+    open_projects: &[String],
+    include_all: bool,
+) -> Vec<PathBuf> {
+    let Some(root) = claude_projects_root() else {
+        return Vec::new();
+    };
+    if include_all {
+        return find_claude_project_dirs(None);
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(ws) = workspace_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        targets.push(ws.to_string());
+        if let Some(parent) = std::path::Path::new(ws).parent().and_then(|p| p.to_str()) {
+            let norm_p = normalize_path_for_scope(parent);
+            if is_non_root_path(&norm_p) {
+                targets.push(parent.to_string());
+            }
+        }
+    }
+    for proj in open_projects {
+        let p = proj.trim();
+        if !p.is_empty() && !targets.iter().any(|t| t == p) {
+            targets.push(p.to_string());
+        }
+    }
+    if targets.is_empty() {
+        return find_claude_project_dirs(None);
+    }
+
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for target in &targets {
+        for d in find_claude_project_dirs(Some(target)) {
+            if seen.insert(d.clone()) {
+                dirs.push(d);
+            }
+        }
+    }
+    // Also include child project dirs encoded under any target slug
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        let slugs: Vec<String> = targets
+            .iter()
+            .map(|t| {
+                encode_claude_project_slug(t.trim_end_matches(&['/', '\\'][..]))
+                    .trim_start_matches('-')
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() || seen.contains(&p) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let trimmed = name.trim_start_matches('-');
+            if slugs.iter().any(|s| {
+                trimmed == s
+                    || (trimmed.starts_with(s) && trimmed.as_bytes().get(s.len()) == Some(&b'-'))
+            }) {
+                seen.insert(p.clone());
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn list_claude_sessions(
+    workspace_dir: Option<&str>,
+    open_projects: &[String],
+    include_all: bool,
+) -> Vec<AcpSessionSummary> {
+    let dirs = find_claude_project_dirs_for_scope(workspace_dir, open_projects, include_all);
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
 
@@ -2701,7 +2838,11 @@ pub async fn acp_list_sessions(
     app: AppHandle,
     state: State<'_, AcpState>,
     workspace_dir: Option<String>,
+    open_projects: Option<Vec<String>>,
+    include_all: Option<bool>,
 ) -> Result<Vec<AcpSessionSummary>, String> {
+    let projects_list = open_projects.unwrap_or_default();
+    let show_all = include_all.unwrap_or(false);
     let (provider, stdin, pending, id, default_ws, auto_approve, agy_workers, agy_control_worker) = {
         let active_prov = *state.active_provider.lock().await;
         let ws_key = workspace_dir
@@ -2729,10 +2870,9 @@ pub async fn acp_list_sessions(
 
     match provider {
         AgentProvider::Antigravity => {
-            let params = match workspace_dir.as_deref().filter(|d| !d.trim().is_empty()) {
-                Some(cwd) => json!({ "cwd": cwd }),
-                None => json!({}),
-            };
+            // Query without exact cwd filter so multi-project common-ancestor and sibling-project
+            // threads are never dropped by agy acp's exact-string cwd matching; filter below.
+            let params = json!({});
 
             // Pick an idle worker so listing history never blocks on streaming threads
             let idle_worker = {
@@ -2774,6 +2914,15 @@ pub async fn acp_list_sessions(
                         .filter_map(|item| {
                             let session_id = item["sessionId"].as_str()?.to_string();
                             let cwd = item["cwd"].as_str().unwrap_or("").to_string();
+                            if !show_all
+                                && !session_matches_workspace(
+                                    &cwd,
+                                    workspace_dir.as_deref(),
+                                    &projects_list,
+                                )
+                            {
+                                return None;
+                            }
                             let title = item["title"]
                                 .as_str()
                                 .filter(|s| !s.trim().is_empty())
@@ -2796,14 +2945,11 @@ pub async fn acp_list_sessions(
         }
         AgentProvider::Codex => {
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
-            let mut params = json!({
+            let params = json!({
                 "limit": 50,
                 "sortKey": "updated_at",
                 "sortDirection": "desc"
             });
-            if let Some(cwd) = workspace_dir.filter(|d| !d.trim().is_empty()) {
-                params["cwd"] = json!(cwd);
-            }
 
             let res = send_request(&stdin, &pending, id, "thread/list", params).await?;
 
@@ -2814,6 +2960,15 @@ pub async fn acp_list_sessions(
                         .filter_map(|item| {
                             let session_id = item["id"].as_str()?.to_string();
                             let cwd = item["cwd"].as_str().unwrap_or("").to_string();
+                            if !show_all
+                                && !session_matches_workspace(
+                                    &cwd,
+                                    workspace_dir.as_deref(),
+                                    &projects_list,
+                                )
+                            {
+                                return None;
+                            }
                             let raw_title = item["name"]
                                 .as_str()
                                 .filter(|s| !s.trim().is_empty())
@@ -2844,9 +2999,11 @@ pub async fn acp_list_sessions(
         }
         AgentProvider::Claude => {
             let ws = workspace_dir;
-            tokio::task::spawn_blocking(move || list_claude_sessions(ws.as_deref()))
-                .await
-                .map_err(|e| format!("Failed listing Claude sessions: {}", e))
+            tokio::task::spawn_blocking(move || {
+                list_claude_sessions(ws.as_deref(), &projects_list, show_all)
+            })
+            .await
+            .map_err(|e| format!("Failed listing Claude sessions: {}", e))
         }
     }
 }
@@ -2880,11 +3037,14 @@ pub async fn acp_load_session(
         let active_prov = *state.active_provider.lock().await;
         let owner_key = state.resolve_key(Some(&session_id)).await;
         let ws_key = make_context_key(active_prov, &workspace_dir);
+        let fallback_key = state.resolve_key(None).await;
         let map = state.contexts.lock().await;
         let key = if let Some(k) = owner_key.filter(|k| map.contains_key(k)) {
             k
         } else if map.contains_key(&ws_key) {
             ws_key
+        } else if let Some(k) = fallback_key.filter(|k| map.contains_key(k)) {
+            k
         } else {
             return Err("Agent not started".to_string());
         };

@@ -3297,7 +3297,31 @@ body,
 /* Never squish tab filenames — clean horizontal scroll like Sublime */
 .tabs-bar {
   height: 33px !important;
-  padding: 4px 6px 0 6px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  align-items: stretch !important;
+}
+
+.tabs-scroll {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  padding: 4px 6px 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.tabs-scroll::-webkit-scrollbar {
+  height: 2px;
+}
+
+.tabs-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 2px;
 }
 
 .editor-tab {
@@ -3503,6 +3527,19 @@ body,
 .context-menu-item:hover {
   background: var(--bg-active);
   color: #ffffff;
+}
+
+.context-menu-item:disabled {
+  opacity: 0.38;
+  cursor: default;
+  pointer-events: none;
+}
+
+.context-menu-shortcut {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.8;
 }
 
 .context-menu-item.danger {
@@ -3957,6 +3994,49 @@ body,
   color: var(--accent);
   font-weight: 600;
   font-size: 9.5px;
+}
+
+.history-scope-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px;
+  gap: 1px;
+}
+
+.history-scope-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.history-scope-btn:hover {
+  color: var(--text);
+}
+
+.history-scope-btn.active {
+  background: var(--bg-active);
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.history-cwd-tag {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+  font-size: 10px;
 }
 
 .history-done-tag {
@@ -4995,9 +5075,7 @@ body,
 
 /* Tabbar Right Actions + Split Editor + Markdown & CSV Previews */
 .tabbar-actions {
-  margin-left: auto;
-  position: sticky;
-  right: 0;
+  height: 100%;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -5005,6 +5083,10 @@ body,
   background: var(--bg-tabbar);
   border-left: 1px solid var(--border);
   flex-shrink: 0;
+}
+
+.tabbar-menu-btn {
+  padding: 0 5px;
 }
 
 .tabbar-action-btn {
