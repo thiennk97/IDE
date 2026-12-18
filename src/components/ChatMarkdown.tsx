@@ -301,6 +301,30 @@ function isGfmTableSeparator(line: string): boolean {
   return /^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed);
 }
 
+interface FenceInfo {
+  char: "`" | "~";
+  len: number;
+  lang: string;
+}
+
+function parseOpeningFence(line: string): FenceInfo | null {
+  const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const ch = m[1][0] as "`" | "~";
+  const info = m[2].trim();
+  if (ch === "`" && info.includes("`")) return null;
+  return { char: ch, len: m[1].length, lang: info };
+}
+
+function isClosingFence(line: string, fence: FenceInfo): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < fence.len) return false;
+  for (let idx = 0; idx < trimmed.length; idx++) {
+    if (trimmed[idx] !== fence.char) return false;
+  }
+  return true;
+}
+
 const MarkdownBlock: React.FC<{
   raw: string;
   workspaceDir: string;
@@ -314,17 +338,17 @@ const MarkdownBlock: React.FC<{
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block ```lang
-    if (line.trimStart().startsWith("```")) {
-      const lang = line.trimStart().slice(3).trim();
+    // Fenced code block (supports 3+ backticks/tildes and nested fences per CommonMark)
+    const openFence = parseOpeningFence(line);
+    if (openFence) {
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+      while (i < lines.length && !isClosingFence(lines[i], openFence)) {
         codeLines.push(lines[i]);
         i++;
       }
       if (i < lines.length) i++;
-      blocks.push(<CodeBlock key={blockKey++} lang={lang} code={codeLines.join("\n")} />);
+      blocks.push(<CodeBlock key={blockKey++} lang={openFence.lang} code={codeLines.join("\n")} />);
       continue;
     }
 
@@ -449,7 +473,7 @@ const MarkdownBlock: React.FC<{
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !lines[i].trimStart().startsWith("```") &&
+      !parseOpeningFence(lines[i]) &&
       !lines[i].trimStart().startsWith(">") &&
       !/^#{1,6}\s+/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
@@ -487,31 +511,37 @@ function splitMarkdownChunks(text: string): string[] {
   const lines = normalized.split("\n");
   const chunks: string[] = [];
   let cur: string[] = [];
-  let inFence = false;
+  let activeFence: FenceInfo | null = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.trimStart().startsWith("```")) {
-      if (!inFence && cur.length > 0) {
-        chunks.push(cur.join("\n"));
-        cur = [];
+    if (!activeFence) {
+      const opened = parseOpeningFence(line);
+      if (opened) {
+        if (cur.length > 0) {
+          chunks.push(cur.join("\n"));
+          cur = [];
+        }
+        activeFence = opened;
+        cur.push(line);
+        continue;
       }
-      inFence = !inFence;
+      if (line.trim() === "") {
+        if (cur.length > 0) {
+          chunks.push(cur.join("\n"));
+          cur = [];
+        }
+        continue;
+      }
       cur.push(line);
-      if (!inFence) {
+    } else {
+      cur.push(line);
+      if (isClosingFence(line, activeFence)) {
         chunks.push(cur.join("\n"));
         cur = [];
+        activeFence = null;
       }
-      continue;
     }
-    if (!inFence && line.trim() === "") {
-      if (cur.length > 0) {
-        chunks.push(cur.join("\n"));
-        cur = [];
-      }
-      continue;
-    }
-    cur.push(line);
   }
   if (cur.length > 0) {
     chunks.push(cur.join("\n"));
