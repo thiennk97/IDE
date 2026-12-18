@@ -330,24 +330,23 @@ interface ChatMessageRowProps {
 const LogoLoading: React.FC<{ size?: number; className?: string }> = ({
   size = 14,
   className = "",
-}) => {
-  const ringSize = size + 4;
-  return (
-    <span
-      className={`mb-loader ${className}`.trim()}
-      style={{ width: ringSize, height: ringSize }}
-      aria-hidden="true"
+}) => (
+  <span
+    className={`mb-loader ${className}`.trim()}
+    style={{ width: size, height: size }}
+    aria-hidden="true"
+  >
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      className="mb-sparkle-svg"
     >
-      <span className="mb-loader-ring" />
-      <img
-        src="/mb-logo-app.png"
-        alt=""
-        className="mb-loader-img"
-        style={{ width: size, height: size }}
-      />
-    </span>
-  );
-};
+      <path d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z" />
+    </svg>
+  </span>
+);
 
 function formatElapsedSec(sec: number): string {
   if (sec < 60) return `${sec}s`;
