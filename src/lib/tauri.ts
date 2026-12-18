@@ -549,7 +549,7 @@ export interface PluginInfo {
   id: string;
   name: string;
   description: string;
-  scope: "global" | "workspace";
+  scope: "global" | "workspace" | "packages";
   path: string;
   enabled: boolean;
   hasMcp: boolean;
@@ -565,6 +565,56 @@ export const mcpSaveAndSync = (servers: UnifiedMcpServer[]) =>
 
 export const pluginsList = (workspaceDir?: string) =>
   invoke<PluginInfo[]>("plugins_list", { workspaceDir: workspaceDir || null });
+
+// Sublime-style Packages (Custom Themes, Icon Packs, User CSS)
+export interface CustomPackageFile {
+  id: string;
+  fileName: string;
+  path: string;
+  rawJson: string;
+}
+
+export interface PackagesBundle {
+  packagesDir: string;
+  themesDir: string;
+  iconsDir: string;
+  userCssPath: string;
+  themes: CustomPackageFile[];
+  iconPacks: CustomPackageFile[];
+  userCss: string;
+}
+
+export const packagesList = () => invoke<PackagesBundle>("packages_list");
+
+export const packagesImportTheme = (sourcePath: string) =>
+  invoke<PackagesBundle>("packages_import_theme", { sourcePath });
+
+export const packagesImportIconPack = (sourcePath: string) =>
+  invoke<PackagesBundle>("packages_import_icon_pack", { sourcePath });
+
+export const packagesCreateSampleTheme = () =>
+  invoke<string>("packages_create_sample_theme");
+
+export const packagesCreateSampleIconPack = () =>
+  invoke<string>("packages_create_sample_icon_pack");
+
+export const packagesDelete = (kind: "theme" | "icon_pack", fileName: string) =>
+  invoke<PackagesBundle>("packages_delete", { kind, fileName });
+
+export const packagesOpenDir = () => invoke<string>("packages_open_dir");
+
+export const pickPackageFile = async (
+  title: string,
+  extensions: string[]
+): Promise<string | null> => {
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title,
+    filters: [{ name: "Package JSON", extensions }],
+  });
+  return typeof selected === "string" ? selected : null;
+};
 
 export const pluginSetEnabled = (pluginId: string, enabled: boolean, workspaceDir?: string) =>
   invoke<PluginInfo[]>("plugin_set_enabled", {

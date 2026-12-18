@@ -6228,3 +6228,71 @@ body,
   background: var(--bg-elevated);
   border: 1px solid var(--border);
 }
+
+/* Sublime-style Packages (Themes & Icon Packs) */
+.file-icon-mono {
+  align-items: center;
+  justify-content: center;
+  filter: grayscale(1) brightness(1.08) contrast(0.92);
+  opacity: 0.88;
+}
+
+.theme-custom-tag {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  color: var(--accent);
+  border: 1px solid var(--border-light);
+  margin-left: auto;
+}
+
+.pkg-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  margin-bottom: 10px;
+}
+
+.pkg-toolbar-path {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.pkg-toolbar-path code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.pkg-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pkg-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.pkg-active-card {
+  border-color: var(--accent) !important;
+}

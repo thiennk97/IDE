@@ -4,6 +4,7 @@ mod fs_ops;
 mod git_ops;
 mod lsp;
 mod mcp_config;
+mod packages;
 mod terminal;
 
 use acp::AcpState;
@@ -84,6 +85,13 @@ pub fn run() {
             mcp_config::plugins_list,
             mcp_config::plugin_set_enabled,
             mcp_config::plugin_install,
+            packages::packages_list,
+            packages::packages_import_theme,
+            packages::packages_import_icon_pack,
+            packages::packages_create_sample_theme,
+            packages::packages_create_sample_icon_pack,
+            packages::packages_delete,
+            packages::packages_open_dir,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MatchBoxIDE")

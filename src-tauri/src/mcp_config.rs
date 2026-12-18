@@ -162,6 +162,67 @@ fn codex_config_path() -> PathBuf {
     home_path().join(".codex").join("config.toml")
 }
 
+fn packages_mcp_dir() -> PathBuf {
+    home_path().join(".matchbox-ide").join("packages").join("mcp")
+}
+
+fn packages_plugins_dir() -> PathBuf {
+    home_path()
+        .join(".matchbox-ide")
+        .join("packages")
+        .join("plugins")
+}
+
+fn read_mcp_from_packages_dir(dir: &Path) -> Vec<UnifiedMcpServer> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.to_ascii_lowercase().ends_with(".json") {
+            continue;
+        }
+        let obj = read_json_object(&path);
+        if let Some(servers_map) = obj.get("mcpServers").and_then(|v| v.as_object()) {
+            for (raw_id, val) in servers_map {
+                let id = sanitize_server_id(raw_id);
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(mut srv) = parse_mcp_entry(&id, val, "antigravity") {
+                    srv.targets = McpTargets::default();
+                    out.push(srv);
+                }
+            }
+        } else {
+            let fallback_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mcp-server");
+            let raw_id = obj
+                .get("id")
+                .or_else(|| obj.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(fallback_stem);
+            let id = sanitize_server_id(raw_id);
+            if !id.is_empty() {
+                if let Some(mut srv) = parse_mcp_entry(&id, &Value::Object(obj.clone()), "antigravity") {
+                    if obj.get("targets").is_none() {
+                        srv.targets = McpTargets::default();
+                    }
+                    out.push(srv);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -720,8 +781,12 @@ pub async fn mcp_list_servers() -> Result<Vec<UnifiedMcpServer>, String> {
             }
         }
 
-        // Merge servers discovered from native CLI configs that aren't in unified store yet
+        // Merge servers discovered from native CLI configs & drop-in packages/mcp/*.json
         let discovered: Vec<(&str, Vec<UnifiedMcpServer>)> = vec![
+            (
+                "packages",
+                read_mcp_from_packages_dir(&packages_mcp_dir()),
+            ),
             (
                 "antigravity",
                 read_mcp_from_json_file(&antigravity_mcp_path(), "antigravity"),
@@ -975,6 +1040,14 @@ fn collect_plugins(workspace_dir: Option<&str>) -> Vec<PluginInfo> {
             scan_plugins_dir(&ws_path.join(rel), "workspace", &overrides, &mut out, &mut seen);
         }
     }
+
+    scan_plugins_dir(
+        &packages_plugins_dir(),
+        "packages",
+        &overrides,
+        &mut out,
+        &mut seen,
+    );
 
     scan_plugins_dir(
         &antigravity_plugins_dir(),

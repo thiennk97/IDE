@@ -56,6 +56,7 @@ import {
   lspStopAll,
   onDepsInstallLog,
   onLspDiagnostics,
+  packagesList,
   pickWorkspaceFolder,
   readFileText,
   renamePath,
@@ -63,6 +64,7 @@ import {
   searchWorkspace,
   writeFileText,
   type AccountQuotaResponse,
+  type PackagesBundle,
   type AgentProvider,
   type DepStatus,
   type FileEntry,
@@ -92,12 +94,24 @@ import {
   stripTrailingSep,
 } from "./lib/pathUtils";
 import {
-  EDITOR_THEMES,
   detectLanguageLabel,
   detectLspLanguage,
+  getAllEditorThemes,
+  getCustomThemeById,
   isEditorThemeName,
+  registerCustomThemes,
   type EditorThemeName,
 } from "./lib/languages";
+import {
+  applyCustomThemeCssVars,
+  applyUserCustomCss,
+  parseCustomThemePackage,
+  type ParsedCustomTheme,
+} from "./lib/customThemes";
+import {
+  registerCustomIconPacks,
+  setActiveIconPackId,
+} from "./lib/iconPacks";
 import { FileTree, type GitDecorStatus } from "./components/FileTree";
 import { FileIcon } from "./components/FileIcon";
 import { SearchPanel } from "./components/SearchPanel";
@@ -293,6 +307,15 @@ export default function App() {
     const saved = safeGetStorage(THEME_STORAGE_KEY);
     return isEditorThemeName(saved) ? saved : "mariana";
   });
+  const [iconPackId, setIconPackId] = useState<string>(() => {
+    const saved = safeGetStorage("matchbox_ide_icon_pack");
+    setActiveIconPackId(saved || "default");
+    return saved || "default";
+  });
+  const [packagesBundle, setPackagesBundle] = useState<PackagesBundle | null>(null);
+  const [packagesRevision, setPackagesRevision] = useState(0);
+  const packagesDirRef = useRef<string>("");
+  const ideShellRef = useRef<HTMLDivElement>(null);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
   const [fontSize, setFontSize] = useState<number>(() => {
@@ -1322,6 +1345,9 @@ export default function App() {
         );
         if (!silent) showToast(`Saved ${tab.name}`);
         setGitRefreshSeq((n) => n + 1);
+        if (packagesDirRef.current && isSubpathOf(tab.path, packagesDirRef.current)) {
+          void reloadPackages();
+        }
 
         const lspLang = detectLspLanguage(tab.path);
         if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
@@ -1788,17 +1814,63 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [closeTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
 
+  const applyPackagesBundle = useCallback((bundle: PackagesBundle) => {
+    packagesDirRef.current = bundle.packagesDir;
+    setPackagesBundle(bundle);
+    const parsedThemes: ParsedCustomTheme[] = [];
+    for (const pkg of bundle.themes) {
+      const parsed = parseCustomThemePackage(pkg);
+      if (parsed) parsedThemes.push(parsed);
+    }
+    registerCustomThemes(parsedThemes);
+    registerCustomIconPacks(bundle.iconPacks);
+    applyUserCustomCss(bundle.userCss);
+    setPackagesRevision((n) => n + 1);
+  }, []);
+
+  const reloadPackages = useCallback(async () => {
+    try {
+      const bundle = await packagesList();
+      applyPackagesBundle(bundle);
+      return bundle;
+    } catch {
+      return null;
+    }
+  }, [applyPackagesBundle]);
+
+  useEffect(() => {
+    void reloadPackages();
+  }, [reloadPackages]);
+
+  useEffect(() => {
+    safeSetStorage("matchbox_ide_icon_pack", iconPackId);
+    setActiveIconPackId(iconPackId);
+  }, [iconPackId]);
+
+  useEffect(() => {
+    const custom = getCustomThemeById(themeName);
+    applyCustomThemeCssVars(ideShellRef.current, custom);
+    applyCustomThemeCssVars(document.documentElement, custom);
+  }, [themeName, packagesRevision]);
+
+  const allThemes = useMemo(() => {
+    void packagesRevision;
+    return getAllEditorThemes();
+  }, [packagesRevision]);
+
   const ideSettings: IdeSettings = useMemo(
     () => ({
       themeName,
+      iconPackId,
       editorFontSize: fontSize,
       ...extraSettings,
     }),
-    [themeName, fontSize, extraSettings]
+    [themeName, iconPackId, fontSize, extraSettings]
   );
 
   const handleIdeSettingsChange = useCallback((next: IdeSettings) => {
     setThemeName(next.themeName);
+    setIconPackId(next.iconPackId || "default");
     setFontSize(next.editorFontSize);
     setExtraSettings({
       chatFontSize: next.chatFontSize,
@@ -2018,7 +2090,7 @@ export default function App() {
       });
     }
 
-    for (const t of EDITOR_THEMES) {
+    for (const t of allThemes) {
       base.push({
         id: `theme-${t.id}`,
         category: "Theme",
@@ -2056,6 +2128,7 @@ export default function App() {
 
   return (
     <div
+      ref={ideShellRef}
       className="ide-shell"
       data-theme={themeName}
       style={{ "--chat-font-size": `${extraSettings.chatFontSize}px` } as React.CSSProperties}
@@ -2522,6 +2595,7 @@ export default function App() {
                       content={activeTab.content}
                       version={activeTab.version}
                       themeName={themeName}
+                      themeRevision={packagesRevision}
                       fontSize={fontSize}
                       tabSize={extraSettings.tabSize}
                       wordWrap={extraSettings.wordWrap}
@@ -2572,6 +2646,7 @@ export default function App() {
                           content={splitTab.content}
                           version={splitTab.version}
                           themeName={themeName}
+                          themeRevision={packagesRevision}
                           fontSize={fontSize}
                           tabSize={extraSettings.tabSize}
                           wordWrap={extraSettings.wordWrap}
@@ -2891,14 +2966,14 @@ export default function App() {
               title="Switch Color Theme"
             >
               <Palette size={11} />
-              <span>{EDITOR_THEMES.find((t) => t.id === themeName)?.label || "Mariana"}</span>
+              <span>{allThemes.find((t) => t.id === themeName)?.label || "Mariana"}</span>
             </button>
 
             {themeMenuOpen && (
               <div className="theme-popover">
                 <div className="theme-popover-header">Color Theme</div>
                 <div className="theme-popover-list">
-                  {EDITOR_THEMES.map((opt) => {
+                  {allThemes.map((opt) => {
                     const isSelected = opt.id === themeName;
                     return (
                       <button
@@ -2920,6 +2995,7 @@ export default function App() {
                           ))}
                         </span>
                         <span className="theme-option-name">{opt.label}</span>
+                        {opt.custom && <span className="theme-custom-tag">PKG</span>}
                         {isSelected && <Check size={12} className="theme-option-check" />}
                       </button>
                     );
@@ -2955,6 +3031,14 @@ export default function App() {
           open={settingsModalOpen}
           settings={ideSettings}
           workspaceDir={workspaceDir}
+          packagesBundle={packagesBundle}
+          packagesRevision={packagesRevision}
+          onPackagesUpdated={applyPackagesBundle}
+          onReloadPackages={reloadPackages}
+          onOpenFile={(p) => {
+            setSettingsModalOpen(false);
+            void openFile(p);
+          }}
           onChange={handleIdeSettingsChange}
           onReset={handleResetSettings}
           onRestartAgent={() => setAcpReconnectSeq((n) => n + 1)}

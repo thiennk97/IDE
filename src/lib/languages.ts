@@ -1,6 +1,7 @@
 import { type Extension } from "@codemirror/state";
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
+import type { ParsedCustomTheme } from "./customThemes";
 import { EditorView } from "@codemirror/view";
 import { javascript } from "@codemirror/lang-javascript";
 import { html } from "@codemirror/lang-html";
@@ -26,17 +27,22 @@ import { nginx } from "@codemirror/legacy-modes/mode/nginx";
 import { lua } from "@codemirror/legacy-modes/mode/lua";
 import { perl } from "@codemirror/legacy-modes/mode/perl";
 
-export type EditorThemeName =
+export type BuiltinThemeName =
   | "mariana"
   | "monokai"
   | "one-dark"
   | "tokyo-night"
   | "dracula";
 
+export type EditorThemeName = BuiltinThemeName | (string & {});
+
 export interface EditorThemeOption {
   id: EditorThemeName;
   label: string;
   swatches: [string, string, string];
+  custom?: boolean;
+  fileName?: string;
+  path?: string;
 }
 
 export const EDITOR_THEMES: EditorThemeOption[] = [
@@ -47,8 +53,43 @@ export const EDITOR_THEMES: EditorThemeOption[] = [
   { id: "dracula", label: "Dracula", swatches: ["#282a36", "#ff79c6", "#50fa7b"] },
 ];
 
+const customThemeRegistry = new Map<string, ParsedCustomTheme>();
+const customThemeExtensionCache = new Map<string, [Extension, Extension]>();
+
+export function registerCustomThemes(themes: ParsedCustomTheme[]): void {
+  customThemeRegistry.clear();
+  customThemeExtensionCache.clear();
+  for (const theme of themes) {
+    customThemeRegistry.set(theme.id, theme);
+  }
+}
+
+export function getCustomThemeById(id: string): ParsedCustomTheme | null {
+  return customThemeRegistry.get(id) ?? null;
+}
+
+export function getAllEditorThemes(): EditorThemeOption[] {
+  const customOpts: EditorThemeOption[] = [];
+  for (const theme of customThemeRegistry.values()) {
+    customOpts.push({
+      id: theme.id,
+      label: theme.label,
+      swatches: theme.swatches,
+      custom: true,
+      fileName: theme.fileName,
+      path: theme.path,
+    });
+  }
+  return [...EDITOR_THEMES, ...customOpts];
+}
+
+export function isBuiltinThemeName(value: string | null): value is BuiltinThemeName {
+  return !!value && EDITOR_THEMES.some((t) => t.id === value);
+}
+
 export function isEditorThemeName(value: string | null): value is EditorThemeName {
-  return EDITOR_THEMES.some((t) => t.id === value);
+  if (!value) return false;
+  return isBuiltinThemeName(value) || value.startsWith("custom:");
 }
 
 export interface LspLanguageInfo {
@@ -402,20 +443,23 @@ export function detectLanguageLabel(filePath: string): string {
   return "Plain Text";
 }
 
-function createSublimeEditorTheme(palette: {
-  bg: string;
-  fg: string;
-  activeLine: string;
-  selection: string;
-  caret: string;
-  gutterFg: string;
-  gutterActiveFg: string;
-  panelBg: string;
-  border: string;
-  tooltipBg: string;
-  indentGuide: string;
-  indentGuideActive: string;
-}): Extension {
+function createSublimeEditorTheme(
+  palette: {
+    bg: string;
+    fg: string;
+    activeLine: string;
+    selection: string;
+    caret: string;
+    gutterFg: string;
+    gutterActiveFg: string;
+    panelBg: string;
+    border: string;
+    tooltipBg: string;
+    indentGuide: string;
+    indentGuideActive: string;
+  },
+  dark = true
+): Extension {
   return EditorView.theme(
     {
       "&": {
@@ -601,7 +645,7 @@ function createSublimeEditorTheme(palette: {
         borderTop: `1px solid ${palette.border}`,
       },
     },
-    { dark: true }
+    { dark }
   );
 }
 
@@ -831,13 +875,66 @@ const marianaEditorTheme = createSublimeEditorTheme({
   indentGuideActive: "rgba(216, 222, 233, 0.28)",
 });
 
-const THEME_SINGLETONS: Record<EditorThemeName, [Extension, Extension]> = {
+const THEME_SINGLETONS: Record<BuiltinThemeName, [Extension, Extension]> = {
   monokai: [monokaiEditorTheme, monokaiHighlight],
   "one-dark": [oneDarkEditorTheme, oneDarkHighlight],
   "tokyo-night": [tokyoNightEditorTheme, tokyoNightHighlight],
   dracula: [draculaEditorTheme, draculaHighlight],
   mariana: [marianaEditorTheme, marianaHighlight],
 };
+
+function getOrBuildCustomThemePair(theme: ParsedCustomTheme): [Extension, Extension] {
+  const cached = customThemeExtensionCache.get(theme.id);
+  if (cached) return cached;
+  const s = theme.syntax;
+  const editorExt = createSublimeEditorTheme(theme.editor, theme.dark);
+  const highlightExt = syntaxHighlighting(
+    HighlightStyle.define([
+      { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: s.keyword },
+      {
+        tag: [
+          t.function(t.variableName),
+          t.function(t.propertyName),
+          t.definition(t.variableName),
+          t.definition(t.propertyName),
+        ],
+        color: s.function,
+      },
+      { tag: [t.typeName, t.className, t.namespace, t.annotation], color: s.type },
+      { tag: [t.propertyName], color: s.property },
+      { tag: [t.variableName, t.local(t.variableName)], color: s.variable },
+      { tag: [t.special(t.variableName), t.self], color: s.self, fontStyle: "italic" },
+      { tag: [t.atom], color: s.atom },
+      { tag: [t.number, t.integer, t.float, t.color, t.constant(t.name)], color: s.number },
+      { tag: [t.bool, t.null], color: s.bool },
+      { tag: [t.string, t.special(t.string), t.inserted], color: s.string },
+      { tag: [t.regexp, t.escape], color: s.regexp },
+      {
+        tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator],
+        color: s.operator,
+      },
+      {
+        tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket],
+        color: s.punctuation,
+      },
+      { tag: [t.comment, t.lineComment, t.blockComment], color: s.comment, fontStyle: "italic" },
+      { tag: [t.meta, t.processingInstruction], color: s.meta },
+      { tag: [t.tagName], color: s.tag },
+      { tag: [t.attributeName], color: s.attribute },
+      { tag: [t.attributeValue], color: s.string },
+      { tag: [t.labelName], color: s.label },
+      { tag: t.heading, fontWeight: "bold", color: s.function },
+      { tag: t.strong, fontWeight: "bold", color: theme.editor.fg },
+      { tag: t.emphasis, fontStyle: "italic" },
+      { tag: t.link, color: s.function, textDecoration: "underline" },
+      { tag: t.deleted, color: s.deleted },
+      { tag: t.invalid, color: s.invalid },
+    ])
+  );
+  const pair: [Extension, Extension] = [editorExt, highlightExt];
+  customThemeExtensionCache.set(theme.id, pair);
+  return pair;
+}
 
 const fontSizeThemeCache = new Map<number, Extension>();
 
@@ -861,6 +958,12 @@ export function getSublimeThemeExtensions(
   themeName: EditorThemeName,
   fontSize: number
 ): Extension[] {
-  const [baseTheme, highlight] = THEME_SINGLETONS[themeName] ?? THEME_SINGLETONS.mariana;
+  const custom = customThemeRegistry.get(themeName);
+  if (custom) {
+    const [baseTheme, highlight] = getOrBuildCustomThemePair(custom);
+    return [baseTheme, highlight, getFontSizeTheme(fontSize)];
+  }
+  const builtinKey = (isBuiltinThemeName(themeName) ? themeName : "mariana") as BuiltinThemeName;
+  const [baseTheme, highlight] = THEME_SINGLETONS[builtinKey];
   return [baseTheme, highlight, getFontSizeTheme(fontSize)];
 }

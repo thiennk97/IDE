@@ -5,6 +5,8 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  FolderOpen,
+  Palette,
   Plug,
   Plus,
   Puzzle,
@@ -12,22 +14,34 @@ import {
   RotateCcw,
   Save,
   Settings,
+  Sparkles,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
-import { EDITOR_THEMES, type EditorThemeName } from "../lib/languages";
+import { getAllEditorThemes, type EditorThemeName } from "../lib/languages";
+import { getAllIconPacks } from "../lib/iconPacks";
 import {
   mcpListServers,
   mcpSaveAndSync,
+  packagesCreateSampleIconPack,
+  packagesCreateSampleTheme,
+  packagesDelete,
+  packagesImportIconPack,
+  packagesImportTheme,
+  packagesOpenDir,
+  pickPackageFile,
   pluginInstall,
   pluginSetEnabled,
   pluginsList,
+  type PackagesBundle,
   type PluginInfo,
   type UnifiedMcpServer,
 } from "../lib/tauri";
 
 export interface IdeSettings {
   themeName: EditorThemeName;
+  iconPackId: string;
   editorFontSize: number;
   chatFontSize: number;
   terminalFontSize: number;
@@ -39,6 +53,7 @@ export interface IdeSettings {
 
 export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   themeName: "mariana",
+  iconPackId: "default",
   editorFontSize: 14,
   chatFontSize: 14.5,
   terminalFontSize: 13,
@@ -48,7 +63,7 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   autoApproveAgent: true,
 };
 
-type SettingsTab = "general" | "mcp" | "plugins";
+type SettingsTab = "general" | "packages" | "mcp" | "plugins";
 
 interface McpPreset {
   key: string;
@@ -295,6 +310,11 @@ interface SettingsModalProps {
   open: boolean;
   settings: IdeSettings;
   workspaceDir?: string;
+  packagesBundle?: PackagesBundle | null;
+  packagesRevision?: number;
+  onPackagesUpdated?: (bundle: PackagesBundle) => void;
+  onReloadPackages?: () => Promise<PackagesBundle | null>;
+  onOpenFile?: (absPath: string) => void;
   onChange: (next: IdeSettings) => void;
   onReset: () => void;
   onRestartAgent?: () => void;
@@ -306,6 +326,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
   workspaceDir,
+  packagesBundle,
+  packagesRevision = 0,
+  onPackagesUpdated,
+  onReloadPackages,
+  onOpenFile,
   onChange,
   onReset,
   onRestartAgent,
@@ -313,6 +338,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [pkgBusy, setPkgBusy] = useState(false);
+  const [pkgMsg, setPkgMsg] = useState<string | null>(null);
+  const [pkgError, setPkgError] = useState<string | null>(null);
+
+  void packagesRevision;
+  const allThemes = getAllEditorThemes();
+  const allIconPacks = getAllIconPacks();
+  const customThemes = allThemes.filter((t) => t.custom);
+  const customIconPacks = allIconPacks.filter((p) => !p.builtin);
 
   // MCP state
   const [mcpServers, setMcpServers] = useState<UnifiedMcpServer[]>([]);
@@ -564,6 +598,110 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onNotify?.("Đang khởi động lại Agent để nạp cấu hình MCP/Plugin mới...");
   };
 
+  const handleImportTheme = async () => {
+    setPkgError(null);
+    setPkgMsg(null);
+    try {
+      const picked = await pickPackageFile("Chọn file Theme (.json hoặc .sublime-color-scheme)", [
+        "json",
+        "sublime-color-scheme",
+      ]);
+      if (!picked) return;
+      setPkgBusy(true);
+      const updated = await packagesImportTheme(picked);
+      onPackagesUpdated?.(updated);
+      setPkgMsg("Đã import theme thành công!");
+      onNotify?.("Đã import theme mới");
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleImportIconPack = async () => {
+    setPkgError(null);
+    setPkgMsg(null);
+    try {
+      const picked = await pickPackageFile("Chọn file Icon Pack (.json)", ["json"]);
+      if (!picked) return;
+      setPkgBusy(true);
+      const updated = await packagesImportIconPack(picked);
+      onPackagesUpdated?.(updated);
+      setPkgMsg("Đã import Icon Pack thành công!");
+      onNotify?.("Đã import Icon Pack mới");
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleCreateSampleTheme = async () => {
+    setPkgError(null);
+    setPkgMsg(null);
+    setPkgBusy(true);
+    try {
+      const filePath = await packagesCreateSampleTheme();
+      await onReloadPackages?.();
+      patch("themeName", "custom:catppuccin-mocha");
+      onNotify?.("Đã tạo & áp dụng theme mẫu Catppuccin Mocha");
+      onOpenFile?.(filePath);
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleCreateSampleIconPack = async () => {
+    setPkgError(null);
+    setPkgMsg(null);
+    setPkgBusy(true);
+    try {
+      const filePath = await packagesCreateSampleIconPack();
+      await onReloadPackages?.();
+      patch("iconPackId", "custom:sublime-custom-icons");
+      onNotify?.("Đã tạo & áp dụng Icon Pack mẫu");
+      onOpenFile?.(filePath);
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleDeletePackage = async (kind: "theme" | "icon_pack", id: string, fileName?: string) => {
+    if (!fileName) return;
+    if (!window.confirm(`Xóa file package "${fileName}"?`)) return;
+    setPkgError(null);
+    setPkgMsg(null);
+    setPkgBusy(true);
+    try {
+      const updated = await packagesDelete(kind, fileName);
+      onPackagesUpdated?.(updated);
+      if (kind === "theme" && settings.themeName === id) {
+        patch("themeName", "mariana");
+      }
+      if (kind === "icon_pack" && settings.iconPackId === id) {
+        patch("iconPackId", "default");
+      }
+      setPkgMsg(`Đã xóa ${fileName}`);
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleOpenPackagesDir = async () => {
+    try {
+      await packagesOpenDir();
+    } catch (err) {
+      setPkgError(String(err));
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="settings-modal wide" onClick={(e) => e.stopPropagation()}>
@@ -597,6 +735,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           >
             <Settings size={13} />
             <span>Chung & Editor</span>
+          </button>
+          <button
+            type="button"
+            className={`settings-tab-btn ${activeTab === "packages" ? "active" : ""}`}
+            onClick={() => setActiveTab("packages")}
+          >
+            <Palette size={13} />
+            <span>Themes & Icons</span>
+            {customThemes.length + customIconPacks.length > 0 && (
+              <span className="settings-tab-badge">
+                {customThemes.length + customIconPacks.length}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -656,9 +807,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     value={settings.themeName}
                     onChange={(e) => patch("themeName", e.target.value as EditorThemeName)}
                   >
-                    {EDITOR_THEMES.map((t) => (
+                    {allThemes.map((t) => (
                       <option key={t.id} value={t.id}>
-                        {t.label}
+                        {t.custom ? `${t.label} (Custom)` : t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">Bộ Icon (File & Folder Icons)</div>
+                    <div className="settings-desc">Đổi icon cây thư mục & tab (hỗ trợ cài thêm ở tab Themes & Icons)</div>
+                  </div>
+                  <select
+                    className="settings-select"
+                    value={settings.iconPackId || "default"}
+                    onChange={(e) => patch("iconPackId", e.target.value)}
+                  >
+                    {allIconPacks.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.builtin ? p.name : `${p.name} (Custom)`}
                       </option>
                     ))}
                   </select>
@@ -787,6 +956,232 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
               </section>
             </>
+          )}
+
+          {activeTab === "packages" && (
+            <div className="mcp-tab-content">
+              <div className="pkg-toolbar">
+                <div className="pkg-toolbar-path" title={packagesBundle?.packagesDir || "~/.matchbox-ide/packages"}>
+                  <FolderOpen size={13} />
+                  <code>{packagesBundle?.packagesDir || "~/.matchbox-ide/packages"}</code>
+                </div>
+                <div className="pkg-toolbar-actions">
+                  <button
+                    type="button"
+                    className="mcp-btn secondary"
+                    onClick={() => void handleOpenPackagesDir()}
+                    title="Mở thư mục Packages trong Finder / Explorer"
+                  >
+                    <FolderOpen size={12} />
+                    <span>Mở thư mục</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mcp-btn secondary"
+                    disabled={pkgBusy}
+                    onClick={async () => {
+                      setPkgBusy(true);
+                      await onReloadPackages?.();
+                      setPkgBusy(false);
+                      setPkgMsg("Đã quét lại Packages!");
+                    }}
+                    title="Quét lại thư mục Packages"
+                  >
+                    <RefreshCw size={12} className={pkgBusy ? "spin" : ""} />
+                    <span>Tải lại</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-desc" style={{ marginBottom: 8 }}>
+                Phong cách Sublime Packages: chỉ cần thả hoặc bảo Agent tạo file vào{" "}
+                <code>themes/</code>, <code>icons/</code>, <code>mcp/</code>, <code>plugins/</code> hoặc{" "}
+                <code>user.css</code> (lưu file là áp dụng ngay, không cần build lại app).
+              </div>
+
+              {pkgError && <div className="mcp-alert error">{pkgError}</div>}
+              {pkgMsg && <div className="mcp-alert success">{pkgMsg}</div>}
+
+              <section className="settings-section">
+                <div className="pkg-section-head">
+                  <div className="settings-section-title" style={{ marginBottom: 0 }}>
+                    Color Themes ({allThemes.length})
+                  </div>
+                  <div className="pkg-toolbar-actions">
+                    <button
+                      type="button"
+                      className="mcp-btn secondary"
+                      disabled={pkgBusy}
+                      onClick={() => void handleCreateSampleTheme()}
+                    >
+                      <Sparkles size={12} />
+                      <span>Tạo Theme mẫu</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mcp-btn primary"
+                      disabled={pkgBusy}
+                      onClick={() => void handleImportTheme()}
+                    >
+                      <Upload size={12} />
+                      <span>Import Theme (.json / .sublime-color-scheme)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mcp-server-list">
+                  {allThemes.map((t) => {
+                    const isActive = settings.themeName === t.id;
+                    return (
+                      <div key={t.id} className={`mcp-server-card ${isActive ? "pkg-active-card" : ""}`}>
+                        <div className="mcp-server-head">
+                          <div className="mcp-server-title-row">
+                            <span className="theme-swatches" aria-hidden="true">
+                              {t.swatches.map((hex, i) => (
+                                <span
+                                  key={i}
+                                  className="theme-swatch-dot"
+                                  style={{ backgroundColor: hex }}
+                                />
+                              ))}
+                            </span>
+                            <span className="mcp-server-id">{t.label}</span>
+                            <span className="mcp-transport-pill">
+                              {t.custom ? "Package" : "Built-in"}
+                            </span>
+                          </div>
+                          <div className="pkg-toolbar-actions">
+                            {t.custom && t.path && (
+                              <button
+                                type="button"
+                                className="mcp-btn secondary"
+                                onClick={() => onOpenFile?.(t.path!)}
+                                title="Mở file JSON để chỉnh màu trực tiếp"
+                              >
+                                <Edit3 size={11} />
+                                <span>Sửa</span>
+                              </button>
+                            )}
+                            {t.custom && (
+                              <button
+                                type="button"
+                                className="mcp-btn danger"
+                                onClick={() => void handleDeletePackage("theme", t.id, t.fileName)}
+                                title="Xóa theme này"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={`mcp-btn ${isActive ? "secondary" : "primary"}`}
+                              disabled={isActive}
+                              onClick={() => patch("themeName", t.id)}
+                            >
+                              {isActive ? (
+                                <>
+                                  <Check size={11} />
+                                  <span>Đang dùng</span>
+                                </>
+                              ) : (
+                                <span>Áp dụng</span>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="settings-section">
+                <div className="pkg-section-head">
+                  <div className="settings-section-title" style={{ marginBottom: 0 }}>
+                    File & Folder Icon Packs ({allIconPacks.length})
+                  </div>
+                  <div className="pkg-toolbar-actions">
+                    <button
+                      type="button"
+                      className="mcp-btn secondary"
+                      disabled={pkgBusy}
+                      onClick={() => void handleCreateSampleIconPack()}
+                    >
+                      <Sparkles size={12} />
+                      <span>Tạo Icon Pack mẫu</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mcp-btn primary"
+                      disabled={pkgBusy}
+                      onClick={() => void handleImportIconPack()}
+                    >
+                      <Upload size={12} />
+                      <span>Import Icon Pack (.json)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mcp-server-list">
+                  {allIconPacks.map((pack) => {
+                    const isActive = (settings.iconPackId || "default") === pack.id;
+                    return (
+                      <div key={pack.id} className={`mcp-server-card ${isActive ? "pkg-active-card" : ""}`}>
+                        <div className="mcp-server-head">
+                          <div className="mcp-server-title-row">
+                            <span className="mcp-server-id">{pack.name}</span>
+                            <span className="mcp-transport-pill">
+                              {pack.builtin ? "Built-in" : "Package"}
+                            </span>
+                          </div>
+                          <div className="pkg-toolbar-actions">
+                            {!pack.builtin && pack.path && (
+                              <button
+                                type="button"
+                                className="mcp-btn secondary"
+                                onClick={() => onOpenFile?.(pack.path!)}
+                                title="Mở file JSON để chỉnh icon trực tiếp"
+                              >
+                                <Edit3 size={11} />
+                                <span>Sửa</span>
+                              </button>
+                            )}
+                            {!pack.builtin && (
+                              <button
+                                type="button"
+                                className="mcp-btn danger"
+                                onClick={() =>
+                                  void handleDeletePackage("icon_pack", pack.id, pack.fileName)
+                                }
+                                title="Xóa icon pack này"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={`mcp-btn ${isActive ? "secondary" : "primary"}`}
+                              disabled={isActive}
+                              onClick={() => patch("iconPackId", pack.id)}
+                            >
+                              {isActive ? (
+                                <>
+                                  <Check size={11} />
+                                  <span>Đang dùng</span>
+                                </>
+                              ) : (
+                                <span>Áp dụng</span>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="settings-desc">{pack.description}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
           )}
 
           {activeTab === "mcp" && (
@@ -1305,7 +1700,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             />
                             <span className="mcp-server-id">{p.name}</span>
                             <span className="mcp-transport-pill">
-                              {p.scope === "workspace" ? "Workspace" : "Global"}
+                              {p.scope === "workspace"
+                                ? "Workspace"
+                                : p.scope === "packages"
+                                  ? "Packages"
+                                  : "Global"}
                             </span>
                           </label>
                           <div className="mcp-env-tags">

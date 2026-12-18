@@ -135,6 +135,7 @@ interface EditorPaneProps {
   content: string;
   version: number;
   themeName: EditorThemeName;
+  themeRevision?: number;
   fontSize: number;
   tabSize?: number;
   wordWrap?: boolean;
@@ -158,6 +159,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   content,
   version,
   themeName,
+  themeRevision = 0,
   fontSize,
   tabSize = 2,
   wordWrap = false,
@@ -594,7 +596,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     view.dispatch({
       effects: themeCompartment.reconfigure(getSublimeThemeExtensions(themeName, fontSize)),
     });
-  }, [themeName, fontSize]);
+  }, [themeName, fontSize, themeRevision]);
 
   // Reconfigure tab size & indent unit without recreating EditorView
   useEffect(() => {

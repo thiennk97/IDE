@@ -1,4 +1,5 @@
 import React from "react";
+import { useActiveIconPack, type IconOverrideSpec } from "../lib/iconPacks";
 
 interface FileIconProps {
   name: string;
@@ -66,16 +67,16 @@ const FOLDER_PALETTE_MAP: Record<string, FolderPalette> = Object.assign(Object.c
   log: { tab: "#4d5664", body: "#6f7b8c" },
 });
 
-function getFolderPalette(folderName: string, dirty?: boolean): FolderPalette {
-  if (dirty) {
-    return DIRTY_FOLDER_PALETTE;
-  }
-  return FOLDER_PALETTE_MAP[folderName.toLowerCase()] ?? DEFAULT_FOLDER_PALETTE;
-}
-
 export const FolderIcon: React.FC<FolderIconProps> = React.memo(
   ({ name, open = false, dirty = false, size = 16 }) => {
-    const { tab, body } = getFolderPalette(name, dirty);
+    const pack = useActiveIconPack();
+    const lower = name.toLowerCase();
+    const { tab, body } = dirty
+      ? pack.dirtyFolder ?? DIRTY_FOLDER_PALETTE
+      : pack.folders[lower] ??
+        (pack.monochrome
+          ? pack.defaultFolder ?? DEFAULT_FOLDER_PALETTE
+          : FOLDER_PALETTE_MAP[lower] ?? pack.defaultFolder ?? DEFAULT_FOLDER_PALETTE);
 
     if (open) {
       return (
@@ -991,7 +992,71 @@ function renderIconByKey(key: FileIconKey, size: number): React.ReactElement {
   }
 }
 
+function renderCustomOverride(spec: IconOverrideSpec, size: number): React.ReactElement {
+  if (spec.kind === "alias") {
+    return renderIconByKey(spec.key as FileIconKey, size);
+  }
+  if (spec.kind === "image") {
+    return (
+      <img
+        src={spec.dataUrl}
+        width={size}
+        height={size}
+        className="file-type-svg"
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+      />
+    );
+  }
+  const { label, bg = "#334155", fg = "#e2e8f0", border } = spec.badge;
+  const fontSize = label.length >= 3 ? 5.6 : 6.8;
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" className="file-type-svg" aria-hidden="true">
+      <rect
+        x="1.2"
+        y="2.2"
+        width="13.6"
+        height="11.6"
+        rx="2.4"
+        fill={bg}
+        stroke={border || "none"}
+        strokeWidth={border ? "0.9" : "0"}
+      />
+      <text
+        x="8"
+        y="10.4"
+        textAnchor="middle"
+        fill={fg}
+        fontSize={fontSize}
+        fontWeight="700"
+        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+      >
+        {label}
+      </text>
+    </svg>
+  );
+}
+
 export const FileIcon: React.FC<FileIconProps> = React.memo(({ name, size = 16 }) => {
+  const pack = useActiveIconPack();
+  const lower = name.toLowerCase();
+  const dotIdx = lower.lastIndexOf(".");
+  const ext = dotIdx > 0 ? lower.slice(dotIdx + 1) : "";
+
+  const override = pack.files[lower] ?? (ext ? pack.extensions[ext] : undefined);
+  if (override) {
+    return renderCustomOverride(override, size);
+  }
+
+  if (pack.monochrome) {
+    return (
+      <span className="file-icon-mono" style={{ display: "inline-flex", width: size, height: size }}>
+        {renderIconByKey(resolveFileIconKey(name), size)}
+      </span>
+    );
+  }
+
   const key = resolveFileIconKey(name);
   return renderIconByKey(key, size);
 });
