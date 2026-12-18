@@ -207,17 +207,55 @@ pub async fn list_workspace_files(
 
         let walker = WalkBuilder::new(root_path)
             .hidden(false)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
             .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 let name = e.file_name().to_string_lossy();
-                name != ".git"
-                    && name != "node_modules"
-                    && name != "target"
-                    && name != "vendor"
-                    && name != "tmp"
-                    && name != "log"
+                if is_dir {
+                    if matches!(name.as_ref(), "assets" | "packs")
+                        && e.path()
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            == Some("public")
+                    {
+                        return false;
+                    }
+                    return !matches!(
+                        name.as_ref(),
+                        ".git"
+                            | "node_modules"
+                            | "target"
+                            | "vendor"
+                            | "tmp"
+                            | "log"
+                            | "dist"
+                            | "build"
+                            | ".next"
+                            | ".nuxt"
+                            | ".output"
+                            | ".cache"
+                            | ".parcel-cache"
+                            | ".turbo"
+                            | ".svelte-kit"
+                            | "coverage"
+                            | "__pycache__"
+                            | ".pytest_cache"
+                            | ".venv"
+                            | "venv"
+                            | ".bundle"
+                            | ".ruby-lsp"
+                            | ".idea"
+                            | "storage"
+                    );
+                }
+                name != ".DS_Store"
             })
             .build();
 
