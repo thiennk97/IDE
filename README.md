@@ -16,6 +16,27 @@ npm run release:mac
 ```
 Output: `MatchBoxIDE_0.1.0_aarch64.dmg` (and `src-tauri/target/release/bundle/dmg/`).
 
+#### Troubleshooting macOS install / permission errors
+Because the `.dmg` is not Apple-notarized yet, macOS may block installation or opening:
+
+- **"MatchBoxIDE is damaged and can't be opened"** or **"cannot be verified" (Gatekeeper):**
+  ```bash
+  # Remove macOS quarantine attribute
+  xattr -cr /Applications/MatchBoxIDE.app
+  # Or with sudo if /Applications requires admin permission
+  sudo xattr -cr /Applications/MatchBoxIDE.app
+  ```
+  You can also allow it via **System Settings → Privacy & Security → Open Anyway** (or right-click `MatchBoxIDE.app` → **Open**).
+
+- **No admin permission to install into `/Applications`:**
+  Copy the app to your user `~/Applications` folder instead:
+  ```bash
+  mkdir -p ~/Applications
+  cp -R /Volumes/MatchBoxIDE/MatchBoxIDE.app ~/Applications/
+  xattr -cr ~/Applications/MatchBoxIDE.app
+  open ~/Applications/MatchBoxIDE.app
+  ```
+
 ### Windows (`.exe` NSIS Installer)
 ```bash
 npm run release:win
