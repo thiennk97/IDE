@@ -101,6 +101,14 @@ export interface GitChangedFile {
 export interface GitLineHunk {
   line: number;
   kind: "added" | "modified" | "deleted";
+  hunkStart: number;
+  hunkEnd: number;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  oldLines?: string[];
+  newLines?: string[];
 }
 
 export interface GitBlameInfo {

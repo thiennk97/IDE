@@ -6296,3 +6296,218 @@ body,
 .pkg-active-card {
   border-color: var(--accent) !important;
 }
+
+/* Inline Git Gutter Diff Peek */
+.cm-git-gutter .cm-gutterElement {
+  cursor: pointer;
+}
+
+.cm-git-peek {
+  margin: 4px 12px 6px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  overflow: hidden;
+  font-family: var(--font-mono);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.cm-git-peek-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--bg-tabbar);
+  border-bottom: 1px solid var(--border);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 11px;
+}
+
+.cm-git-peek-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cm-git-peek-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.cm-git-peek-badge.added {
+  background: rgba(139, 224, 126, 0.16);
+  color: #8be07e;
+}
+
+.cm-git-peek-badge.modified {
+  background: rgba(255, 184, 92, 0.18);
+  color: #ffb85c;
+}
+
+.cm-git-peek-badge.deleted {
+  background: rgba(255, 107, 114, 0.18);
+  color: #ff6b72;
+}
+
+.cm-git-peek-range {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.cm-git-peek-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cm-git-peek-btn {
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cm-git-peek-btn:hover {
+  background: var(--bg-hover);
+}
+
+.cm-git-peek-btn.revert {
+  border-color: rgba(255, 107, 114, 0.45);
+  color: #ff8c94;
+}
+
+.cm-git-peek-btn.revert:hover {
+  background: rgba(255, 107, 114, 0.16);
+}
+
+.cm-git-peek-btn.close {
+  padding: 1px 6px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.cm-git-peek-body {
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cm-git-peek-line {
+  display: flex;
+  padding: 0 10px;
+  white-space: pre;
+}
+
+.cm-git-peek-line.del {
+  background: rgba(255, 107, 114, 0.14);
+  color: #ffb3b8;
+}
+
+.cm-git-peek-line.add {
+  background: rgba(139, 224, 126, 0.12);
+  color: #b7f0ad;
+}
+
+.cm-git-peek-line.empty {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.cm-git-peek-sign {
+  width: 16px;
+  flex-shrink: 0;
+  user-select: none;
+  opacity: 0.8;
+}
+
+.cm-git-peek-code {
+  flex: 1;
+}
+
+/* Git Merge Conflict Inline Actions & Highlights */
+.cm-conflict-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 3px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-top: 1px solid var(--border-light);
+  border-left: 3px solid var(--accent);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 11px;
+}
+
+.cm-conflict-btn {
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cm-conflict-btn.current {
+  color: #5eead4;
+}
+
+.cm-conflict-btn.incoming {
+  color: #93c5fd;
+}
+
+.cm-conflict-btn.both {
+  color: #fcd34d;
+}
+
+.cm-conflict-btn.base {
+  color: #fdba74;
+}
+
+.cm-conflict-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  text-decoration: underline;
+}
+
+.cm-conflict-sep {
+  color: var(--text-muted);
+  opacity: 0.5;
+  user-select: none;
+}
+
+.cm-conflict-marker-current {
+  background: rgba(45, 212, 191, 0.22) !important;
+}
+
+.cm-conflict-current {
+  background: rgba(45, 212, 191, 0.10) !important;
+}
+
+.cm-conflict-marker-base {
+  background: rgba(251, 146, 60, 0.22) !important;
+}
+
+.cm-conflict-base {
+  background: rgba(251, 146, 60, 0.10) !important;
+}
+
+.cm-conflict-marker-sep {
+  background: rgba(148, 163, 184, 0.20) !important;
+}
+
+.cm-conflict-incoming {
+  background: rgba(96, 165, 250, 0.11) !important;
+}
+
+.cm-conflict-marker-incoming {
+  background: rgba(96, 165, 250, 0.24) !important;
+}

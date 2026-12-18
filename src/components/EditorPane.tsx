@@ -8,8 +8,11 @@ import {
   StateField,
 } from "@codemirror/state";
 import {
+  Decoration,
+  type DecorationSet,
   EditorView,
   GutterMarker,
+  WidgetType,
   crosshairCursor,
   drawSelection,
   dropCursor,
@@ -57,6 +60,7 @@ import {
   type EditorThemeName,
 } from "../lib/languages";
 import { createIndentGuidesExtension } from "../lib/indentGuides";
+import { mergeConflictsExtension } from "../lib/mergeConflicts";
 import { renderLspHoverDom } from "../lib/hoverMarkdown";
 import { isMac, pathBasename } from "../lib/pathUtils";
 import {
@@ -84,11 +88,25 @@ class GitGutterMarker extends GutterMarker {
   toDOM() {
     const el = document.createElement("div");
     el.className = `cm-git-marker ${this.kind}`;
+    el.title = "Bấm để xem diff / Revert thay đổi";
     return el;
   }
 }
 
 const setGitHunksEffect = StateEffect.define<GitLineHunk[]>();
+const setGitPeekEffect = StateEffect.define<GitLineHunk | null>();
+
+const gitHunksDataField = StateField.define<GitLineHunk[]>({
+  create() {
+    return [];
+  },
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setGitHunksEffect)) return e.value;
+    }
+    return value;
+  },
+});
 
 const gitGutterField = StateField.define<RangeSet<GutterMarker>>({
   create() {
@@ -113,11 +131,278 @@ const gitGutterField = StateField.define<RangeSet<GutterMarker>>({
   },
 });
 
+function findAnchorHunkForLine(hunks: GitLineHunk[], lineNo: number): GitLineHunk | null {
+  const hit = hunks.find((h) => h.line === lineNo);
+  if (!hit) return null;
+  if (hit.oldLines !== undefined || hit.newLines !== undefined) return hit;
+  return (
+    hunks.find(
+      (h) =>
+        h.hunkStart === hit.hunkStart &&
+        h.newCount === hit.newCount &&
+        (h.oldLines !== undefined || h.newLines !== undefined)
+    ) ?? hit
+  );
+}
+
+function revertGitHunk(view: EditorView, hunk: GitLineHunk) {
+  const doc = view.state.doc;
+  const oldLines = hunk.oldLines ?? [];
+  const oldText = oldLines.join("\n");
+
+  if (hunk.newCount === 0) {
+    // Pure deletion: re-insert deleted lines
+    if (oldLines.length === 0) {
+      view.dispatch({ effects: setGitPeekEffect.of(null) });
+      return;
+    }
+    if (hunk.newStart === 0) {
+      view.dispatch({
+        changes: { from: 0, to: 0, insert: doc.length > 0 ? `${oldText}\n` : oldText },
+        effects: setGitPeekEffect.of(null),
+      });
+    } else {
+      const anchor = doc.line(Math.max(1, Math.min(hunk.newStart, doc.lines)));
+      view.dispatch({
+        changes: { from: anchor.to, to: anchor.to, insert: `\n${oldText}` },
+        effects: setGitPeekEffect.of(null),
+      });
+    }
+    view.focus();
+    return;
+  }
+
+  const startNo = Math.max(1, Math.min(hunk.hunkStart, doc.lines));
+  const endNo = Math.max(startNo, Math.min(hunk.hunkEnd, doc.lines));
+  const startLine = doc.line(startNo);
+  const endLine = doc.line(endNo);
+
+  if (hunk.oldCount === 0) {
+    // Pure addition: remove added lines
+    if (endLine.number < doc.lines) {
+      view.dispatch({
+        changes: { from: startLine.from, to: endLine.to + 1, insert: "" },
+        effects: setGitPeekEffect.of(null),
+      });
+    } else if (startLine.number > 1) {
+      view.dispatch({
+        changes: { from: startLine.from - 1, to: endLine.to, insert: "" },
+        effects: setGitPeekEffect.of(null),
+      });
+    } else {
+      view.dispatch({
+        changes: { from: 0, to: doc.length, insert: "" },
+        effects: setGitPeekEffect.of(null),
+      });
+    }
+  } else {
+    // Modified lines: restore old lines
+    view.dispatch({
+      changes: { from: startLine.from, to: endLine.to, insert: oldText },
+      effects: setGitPeekEffect.of(null),
+    });
+  }
+  view.focus();
+}
+
+class GitHunkPeekWidget extends WidgetType {
+  constructor(private readonly hunk: GitLineHunk) {
+    super();
+  }
+
+  eq(other: GitHunkPeekWidget): boolean {
+    return (
+      this.hunk.hunkStart === other.hunk.hunkStart &&
+      this.hunk.hunkEnd === other.hunk.hunkEnd &&
+      this.hunk.kind === other.hunk.kind &&
+      this.hunk.oldCount === other.hunk.oldCount &&
+      this.hunk.newCount === other.hunk.newCount
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "cm-git-peek";
+
+    const header = document.createElement("div");
+    header.className = "cm-git-peek-header";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "cm-git-peek-title";
+
+    const badge = document.createElement("span");
+    const kindLabel =
+      this.hunk.newCount === 0
+        ? "Deleted"
+        : this.hunk.oldCount === 0
+          ? "Added"
+          : "Modified";
+    badge.className = `cm-git-peek-badge ${kindLabel.toLowerCase()}`;
+    badge.textContent = kindLabel;
+
+    const rangeSpan = document.createElement("span");
+    rangeSpan.className = "cm-git-peek-range";
+    rangeSpan.textContent =
+      this.hunk.hunkStart === this.hunk.hunkEnd
+        ? `L${this.hunk.hunkStart} (-${this.hunk.oldCount} / +${this.hunk.newCount})`
+        : `L${this.hunk.hunkStart}-L${this.hunk.hunkEnd} (-${this.hunk.oldCount} / +${this.hunk.newCount})`;
+
+    titleWrap.appendChild(badge);
+    titleWrap.appendChild(rangeSpan);
+
+    const actions = document.createElement("div");
+    actions.className = "cm-git-peek-actions";
+
+    const oldLines = this.hunk.oldLines ?? [];
+    if (oldLines.length > 0) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "cm-git-peek-btn";
+      copyBtn.textContent = "Copy cũ";
+      copyBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void navigator.clipboard?.writeText(oldLines.join("\n"));
+        copyBtn.textContent = "Đã copy";
+        setTimeout(() => {
+          copyBtn.textContent = "Copy cũ";
+        }, 1200);
+      });
+      actions.appendChild(copyBtn);
+    }
+
+    const revertBtn = document.createElement("button");
+    revertBtn.type = "button";
+    revertBtn.className = "cm-git-peek-btn revert";
+    revertBtn.textContent = "Revert hunk";
+    revertBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      revertGitHunk(view, this.hunk);
+    });
+    actions.appendChild(revertBtn);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "cm-git-peek-btn close";
+    closeBtn.textContent = "×";
+    closeBtn.title = "Đóng (Esc)";
+    closeBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      view.dispatch({ effects: setGitPeekEffect.of(null) });
+    });
+    actions.appendChild(closeBtn);
+
+    header.appendChild(titleWrap);
+    header.appendChild(actions);
+    wrap.appendChild(header);
+
+    const body = document.createElement("div");
+    body.className = "cm-git-peek-body";
+
+    const newLines = this.hunk.newLines ?? [];
+    if (oldLines.length === 0 && newLines.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "cm-git-peek-line empty";
+      empty.textContent = "(Không có nội dung diff chi tiết)";
+      body.appendChild(empty);
+    } else {
+      for (const l of oldLines) {
+        const row = document.createElement("div");
+        row.className = "cm-git-peek-line del";
+        const sign = document.createElement("span");
+        sign.className = "cm-git-peek-sign";
+        sign.textContent = "-";
+        const code = document.createElement("span");
+        code.className = "cm-git-peek-code";
+        code.textContent = l || " ";
+        row.appendChild(sign);
+        row.appendChild(code);
+        body.appendChild(row);
+      }
+      for (const l of newLines) {
+        const row = document.createElement("div");
+        row.className = "cm-git-peek-line add";
+        const sign = document.createElement("span");
+        sign.className = "cm-git-peek-sign";
+        sign.textContent = "+";
+        const code = document.createElement("span");
+        code.className = "cm-git-peek-code";
+        code.textContent = l || " ";
+        row.appendChild(sign);
+        row.appendChild(code);
+        body.appendChild(row);
+      }
+    }
+
+    wrap.appendChild(body);
+    return wrap;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+const gitPeekField = StateField.define<{ hunk: GitLineHunk | null; deco: DecorationSet }>({
+  create() {
+    return { hunk: null, deco: Decoration.none };
+  },
+  update(value, tr) {
+    if (tr.docChanged) {
+      return { hunk: null, deco: Decoration.none };
+    }
+    for (const e of tr.effects) {
+      if (e.is(setGitPeekEffect)) {
+        const next = e.value;
+        if (!next || tr.state.doc.lines === 0) {
+          return { hunk: null, deco: Decoration.none };
+        }
+        const anchorLineNo = Math.max(1, Math.min(next.hunkStart, tr.state.doc.lines));
+        const pos = tr.state.doc.line(anchorLineNo).from;
+        const deco = Decoration.set([
+          Decoration.widget({
+            widget: new GitHunkPeekWidget(next),
+            block: true,
+            side: -1,
+          }).range(pos),
+        ]);
+        return { hunk: next, deco };
+      }
+    }
+    return value;
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
+});
+
+function toggleGitPeekAtPos(view: EditorView, pos: number): boolean {
+  const lineNo = view.state.doc.lineAt(Math.max(0, Math.min(pos, view.state.doc.length))).number;
+  const hunks = view.state.field(gitHunksDataField);
+  const anchor = findAnchorHunkForLine(hunks, lineNo);
+  if (!anchor) return false;
+  const current = view.state.field(gitPeekField).hunk;
+  const same =
+    current &&
+    current.hunkStart === anchor.hunkStart &&
+    current.hunkEnd === anchor.hunkEnd &&
+    current.newCount === anchor.newCount;
+  view.dispatch({ effects: setGitPeekEffect.of(same ? null : anchor) });
+  return true;
+}
+
 const gitGutterExtension = [
+  gitHunksDataField,
   gitGutterField,
+  gitPeekField,
   gutter({
     class: "cm-git-gutter",
     markers: (v) => v.state.field(gitGutterField),
+    domEventHandlers: {
+      mousedown(view, line) {
+        return toggleGitPeekAtPos(view, line.from);
+      },
+    },
   }),
 ];
 
@@ -472,6 +757,16 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           return true;
         },
       },
+      {
+        key: "Escape",
+        run: (targetView) => {
+          if (targetView.state.field(gitPeekField).hunk) {
+            targetView.dispatch({ effects: setGitPeekEffect.of(null) });
+            return true;
+          }
+          return false;
+        },
+      },
     ]);
 
     const updateListener = EditorView.updateListener.of((update) => {
@@ -518,8 +813,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       doc: content,
       extensions: [
         gitGutterExtension,
-        lineNumbers(),
+        lineNumbers({
+          domEventHandlers: {
+            mousedown(targetView, line) {
+              return toggleGitPeekAtPos(targetView, line.from);
+            },
+          },
+        }),
         highlightActiveLineGutter(),
+        mergeConflictsExtension,
         highlightSpecialChars(),
         history(),
         foldGutter(),

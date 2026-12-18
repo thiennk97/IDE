@@ -37,6 +37,16 @@ pub struct GitChangedFile {
 pub struct GitLineHunk {
     pub line: usize,
     pub kind: String, // "added" | "modified" | "deleted"
+    pub hunk_start: usize,
+    pub hunk_end: usize,
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_lines: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -310,12 +320,19 @@ fn parse_hunk_range(token: &str) -> (usize, usize) {
     }
 }
 
+const MAX_HUNK_PREVIEW_LINES: usize = 120;
+
 fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
     let mut hunks = Vec::new();
-    for line in stdout.lines() {
+    let lines: Vec<&str> = stdout.lines().collect();
+    let mut idx = 0;
+
+    while idx < lines.len() {
         if hunks.len() >= MAX_GUTTER_HUNKS {
             break;
         }
+        let line = lines[idx];
+        idx += 1;
         if !line.starts_with("@@ ") {
             continue;
         }
@@ -323,24 +340,66 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
         if parts.len() < 3 {
             continue;
         }
-        let (_, old_count) = parse_hunk_range(parts[1]);
+        let (old_start, old_count) = parse_hunk_range(parts[1]);
         let (new_start, new_count) = parse_hunk_range(parts[2]);
 
+        let mut old_lines: Vec<String> = Vec::new();
+        let mut new_lines: Vec<String> = Vec::new();
+        while idx < lines.len() {
+            let l = lines[idx];
+            if l.starts_with("@@ ") || l.starts_with("diff --git ") {
+                break;
+            }
+            if let Some(rest) = l.strip_prefix('-') {
+                if old_lines.len() < MAX_HUNK_PREVIEW_LINES {
+                    old_lines.push(rest.to_string());
+                }
+            } else if let Some(rest) = l.strip_prefix('+') {
+                if new_lines.len() < MAX_HUNK_PREVIEW_LINES {
+                    new_lines.push(rest.to_string());
+                }
+            }
+            idx += 1;
+        }
+
         if new_count == 0 {
+            let anchor = new_start.max(1);
             hunks.push(GitLineHunk {
-                line: new_start.max(1),
+                line: anchor,
                 kind: "deleted".to_string(),
+                hunk_start: anchor,
+                hunk_end: anchor,
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                old_lines: Some(old_lines),
+                new_lines: Some(new_lines),
             });
         } else if old_count == 0 {
             let cap = new_count.min(MAX_GUTTER_HUNKS.saturating_sub(hunks.len()));
+            let hunk_end = new_start.saturating_add(new_count.saturating_sub(1));
+            let mut old_opt = Some(old_lines);
+            let mut new_opt = Some(new_lines);
             for offset in 0..cap {
                 hunks.push(GitLineHunk {
                     line: new_start.saturating_add(offset),
                     kind: "added".to_string(),
+                    hunk_start: new_start,
+                    hunk_end,
+                    old_start,
+                    old_count,
+                    new_start,
+                    new_count,
+                    old_lines: old_opt.take(),
+                    new_lines: new_opt.take(),
                 });
             }
         } else {
             let cap = new_count.min(MAX_GUTTER_HUNKS.saturating_sub(hunks.len()));
+            let hunk_end = new_start.saturating_add(new_count.saturating_sub(1));
+            let mut old_opt = Some(old_lines);
+            let mut new_opt = Some(new_lines);
             for offset in 0..cap {
                 let kind = if offset < old_count {
                     "modified"
@@ -350,6 +409,14 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
                 hunks.push(GitLineHunk {
                     line: new_start.saturating_add(offset),
                     kind: kind.to_string(),
+                    hunk_start: new_start,
+                    hunk_end,
+                    old_start,
+                    old_count,
+                    new_start,
+                    new_count,
+                    old_lines: old_opt.take(),
+                    new_lines: new_opt.take(),
                 });
             }
         }
