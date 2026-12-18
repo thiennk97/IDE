@@ -187,6 +187,52 @@ function deriveShortTitle(prompt: string): string {
 }
 
 const ACTIVE_THREAD_STORAGE_KEY = "matchbox_active_thread_v1";
+const PREFERRED_MODEL_STORAGE_KEY = "matchbox_preferred_model_v1";
+
+function readSavedModelMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(PREFERRED_MODEL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getSavedModelId(provider: AgentProvider): string | null {
+  const map = readSavedModelMap();
+  const val = map[provider];
+  return typeof val === "string" && val.trim() ? val.trim() : null;
+}
+
+function setSavedModelId(provider: AgentProvider, modelId: string | null) {
+  try {
+    const map = readSavedModelMap();
+    if (modelId && modelId.trim()) {
+      map[provider] = modelId.trim();
+    } else {
+      delete map[provider];
+    }
+    localStorage.setItem(PREFERRED_MODEL_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function resolvePreferredModelId(
+  models: AcpModel[],
+  ...candidates: Array<string | null | undefined>
+): string {
+  for (const raw of candidates) {
+    const id = raw?.trim();
+    if (!id) continue;
+    if (models.length === 0 || models.some((m) => m.modelId === id)) {
+      return id;
+    }
+  }
+  return models[0]?.modelId || "";
+}
 
 function readSavedThreadMap(): Record<string, string> {
   try {
@@ -550,6 +596,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   // Refs for async concurrent ACP event routing without stale closures
   const activeSessionIdRef = useRef<string>("");
+  const defaultModelIdRef = useRef<string>("");
   const workspaceDirRef = useRef<string>(workspaceDir);
   const providerRef = useRef<AgentProvider>(provider);
   const streamingSessionsRef = useRef<Set<string>>(new Set());
@@ -942,7 +989,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     replayMsgCountBySessionRef.current[sess.sessionId] = 0;
 
     try {
-      const info = await acpLoadSession(dir, sess.sessionId);
+      const preferredModel =
+        fallbackModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
+      const info = await acpLoadSession(dir, sess.sessionId, preferredModel || null);
       flushPendingDeltas();
       const loadedCount = replayMsgCountBySessionRef.current[sess.sessionId] || 0;
       updateThread(sess.sessionId, (t) => ({
@@ -1021,6 +1070,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setIsAuthenticated(true);
       setModels([]);
       setDefaultModelId("");
+      defaultModelIdRef.current = "";
       setTierName("");
       setCurrentSessionId("");
       setOpenThreadIds([]);
@@ -1041,10 +1091,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
     // If we already have a live view cached for this (provider, workspace) and not forcing restart,
     // restore it instantaneously while keeping all other projects/providers running in background!
+    const savedModelId = getSavedModelId(targetProvider);
     const cached = !forceRestart ? contextViewsRef.current[ctxKey] : undefined;
     if (cached && cached.openThreadIds.length > 0) {
+      const effectiveDefault = resolvePreferredModelId(
+        cached.models,
+        savedModelId,
+        cached.defaultModelId
+      );
       setModels(cached.models);
-      setDefaultModelId(cached.defaultModelId);
+      setDefaultModelId(effectiveDefault);
+      defaultModelIdRef.current = effectiveDefault;
       setTierName(cached.tierName);
       setIsAuthenticated(cached.isAuthenticated);
       setOpenThreadIds(cached.openThreadIds);
@@ -1054,7 +1111,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setStatus("ready");
       onConnectionChange(cached.isAuthenticated, cached.connLabel);
       try {
-        await acpStart(dir, autoApprove, targetProvider, false);
+        await acpStart(dir, autoApprove, targetProvider, false, effectiveDefault || savedModelId);
         if (activeContextKeyRef.current !== ctxKey) return;
         void fetchSessions(dir, ctxKey);
         return;
@@ -1075,13 +1132,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           : "Connecting agy..."
     );
     try {
-      const info = await acpStart(dir, autoApprove, targetProvider, forceRestart);
+      const info = await acpStart(dir, autoApprove, targetProvider, forceRestart, savedModelId);
       // Guard against stale async completion if user switched away quickly
       if (activeContextKeyRef.current !== ctxKey) return;
 
-      const initModelId = info.currentModelId || info.models[0]?.modelId || "";
+      const initModelId = resolvePreferredModelId(
+        info.models,
+        info.currentModelId,
+        savedModelId,
+        info.models[0]?.modelId
+      );
       setModels(info.models);
       setDefaultModelId(initModelId);
+      defaultModelIdRef.current = initModelId;
       setTierName(info.tierName || "");
       setIsAuthenticated(info.authenticated);
       setStatus("ready");
@@ -1898,12 +1961,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const handleNewSession = async () => {
     if (!workspaceDir || status !== "ready") return;
     const ctxKey = activeContextKeyRef.current;
+    const preferredModel =
+      currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
     setHistoryOpen(false);
     try {
-      const info = await acpNewSession(workspaceDir);
+      const info = await acpNewSession(workspaceDir, preferredModel || null);
       if (activeContextKeyRef.current !== ctxKey) return;
       if (info.models.length > 0) setModels(info.models);
-      const nextModel = info.currentModelId || currentModelId || defaultModelId;
+      const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
       const newThread = createEmptyThread(
         info.sessionId,
         nextModel,
@@ -2037,13 +2102,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleModelChange = async (modelId: string) => {
     setModelMenuOpen(false);
+    const activeProv = providerRef.current;
+    const ctxKey = activeContextKeyRef.current;
+    const prevDefault = defaultModelIdRef.current;
+    const prevThreadModel = currentSessionId ? threadsById[currentSessionId]?.modelId : undefined;
     setDefaultModelId(modelId);
+    defaultModelIdRef.current = modelId;
+    setSavedModelId(activeProv, modelId);
+    if (ctxKey && contextViewsRef.current[ctxKey]) {
+      contextViewsRef.current[ctxKey].defaultModelId = modelId;
+    }
     if (!currentSessionId) return;
-    updateThread(currentSessionId, (t) => ({ ...t, modelId }));
+    updateThread(currentSessionId, (t) => ({ ...t, modelId, errorMsg: null }));
     try {
       await acpSetModel(modelId, currentSessionId);
     } catch (err) {
-      updateThread(currentSessionId, (t) => ({ ...t, errorMsg: String(err) }));
+      setDefaultModelId(prevDefault);
+      defaultModelIdRef.current = prevDefault;
+      setSavedModelId(activeProv, prevDefault || null);
+      if (ctxKey && contextViewsRef.current[ctxKey]) {
+        contextViewsRef.current[ctxKey].defaultModelId = prevDefault;
+      }
+      updateThread(currentSessionId, (t) => ({
+        ...t,
+        modelId: prevThreadModel || prevDefault || t.modelId,
+        errorMsg: String(err),
+      }));
     }
   };
 
@@ -2056,11 +2140,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
+  const handleNewSessionRef = useRef(handleNewSession);
+  handleNewSessionRef.current = handleNewSession;
+
   // Trigger new parallel thread from Command Palette
   useEffect(() => {
     if (newThreadTrigger !== lastNewThreadSeqRef.current) {
       lastNewThreadSeqRef.current = newThreadTrigger;
-      void handleNewSession();
+      void handleNewSessionRef.current();
     }
   }, [newThreadTrigger]);
 

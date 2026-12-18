@@ -395,25 +395,35 @@ export const acpStart = (
   workspaceDir: string,
   autoApprove = true,
   provider: AgentProvider = "antigravity",
-  forceRestart = false
+  forceRestart = false,
+  preferredModelId?: string | null
 ) =>
   invoke<AcpSessionInfo>("acp_start", {
     workspaceDir,
     autoApprove,
     provider,
     forceRestart,
+    preferredModelId: preferredModelId || null,
   });
 
-export const acpNewSession = (workspaceDir: string) =>
-  invoke<AcpSessionInfo>("acp_new_session", { workspaceDir });
+export const acpNewSession = (workspaceDir: string, modelId?: string | null) =>
+  invoke<AcpSessionInfo>("acp_new_session", { workspaceDir, modelId: modelId || null });
 
 export const acpListSessions = (workspaceDir?: string) =>
   invoke<AcpSessionSummary[]>("acp_list_sessions", {
     workspaceDir: workspaceDir || null,
   });
 
-export const acpLoadSession = (workspaceDir: string, sessionId: string) =>
-  invoke<AcpSessionInfo>("acp_load_session", { workspaceDir, sessionId });
+export const acpLoadSession = (
+  workspaceDir: string,
+  sessionId: string,
+  preferredModelId?: string | null
+) =>
+  invoke<AcpSessionInfo>("acp_load_session", {
+    workspaceDir,
+    sessionId,
+    preferredModelId: preferredModelId || null,
+  });
 
 export const acpPrompt = (
   prompt: string,

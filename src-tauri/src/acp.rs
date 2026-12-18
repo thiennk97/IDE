@@ -1480,6 +1480,43 @@ fn parse_session_info(result: &Value, agent_name: &str, agent_version: &str) -> 
     }
 }
 
+fn is_model_available(models: &[AcpModel], model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    models.is_empty() || models.iter().any(|m| m.model_id == trimmed)
+}
+
+async fn apply_agy_worker_model(
+    worker: &AgyWorker,
+    session_id: &str,
+    target_model_id: &str,
+    available_models: &[AcpModel],
+    current_model_id: &str,
+) -> Option<String> {
+    let trimmed = target_model_id.trim();
+    if session_id.is_empty() || !is_model_available(available_models, trimmed) {
+        return None;
+    }
+    if current_model_id == trimmed {
+        return Some(trimmed.to_string());
+    }
+    match worker
+        .request(
+            "session/set_model",
+            json!({
+                "sessionId": session_id,
+                "modelId": trimmed
+            }),
+        )
+        .await
+    {
+        Ok(_) => Some(trimmed.to_string()),
+        Err(_) => None,
+    }
+}
+
 fn parse_codex_account(account_res: &Value) -> (bool, String, String) {
     let requires_auth = account_res["requiresOpenaiAuth"].as_bool().unwrap_or(true);
     let acc = &account_res["account"];
@@ -2288,11 +2325,15 @@ pub async fn acp_start(
     auto_approve: Option<bool>,
     provider: Option<String>,
     force_restart: Option<bool>,
+    preferred_model_id: Option<String>,
 ) -> Result<AcpSessionInfo, String> {
     let target_provider = AgentProvider::parse(provider);
     let approve = auto_approve.unwrap_or(true);
     let key = make_context_key(target_provider, &workspace_dir);
     let force = force_restart.unwrap_or(false);
+    let normalized_pref = preferred_model_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     {
         let mut prov_guard = state.active_provider.lock().await;
@@ -2329,7 +2370,20 @@ pub async fn acp_start(
                     AgentProvider::Claude => true,
                 };
                 if child_alive && existing.auto_approve == approve {
-                    Some(existing.to_session_info())
+                    if let Some(ref pref) = normalized_pref {
+                        if is_model_available(&existing.models, pref) {
+                            existing.default_model_id = pref.clone();
+                        }
+                    }
+                    let mut info = existing.to_session_info();
+                    let active_thread_model = {
+                        let tmap = existing.thread_models.lock().await;
+                        tmap.get(&existing.session_id).cloned()
+                    };
+                    if let Some(m) = active_thread_model.filter(|s| !s.is_empty()) {
+                        info.current_model_id = m;
+                    }
+                    Some(info)
                 } else {
                     None
                 }
@@ -2347,6 +2401,10 @@ pub async fn acp_start(
         let mut map = state.contexts.lock().await;
         map.remove(&key)
     };
+    let prev_default_model = prev
+        .as_ref()
+        .map(|p| p.default_model_id.clone())
+        .filter(|s| !s.is_empty());
     if let Some(existing) = prev {
         existing.shutdown_async().await;
     }
@@ -2355,11 +2413,50 @@ pub async fn acp_start(
         owners.retain(|_, v| v != &key);
     }
 
-    let (proc, info) = match target_provider {
+    let (mut proc, mut info) = match target_provider {
         AgentProvider::Antigravity => start_antigravity_acp(app, workspace_dir, approve).await?,
         AgentProvider::Codex => start_codex_app_server(app, workspace_dir, approve).await?,
         AgentProvider::Claude => start_claude_session(workspace_dir, approve).await?,
     };
+
+    let desired_model = normalized_pref.or(prev_default_model);
+    if let Some(ref target) = desired_model {
+        if is_model_available(&info.models, target) {
+            match target_provider {
+                AgentProvider::Antigravity => {
+                    let worker = {
+                        let wmap = proc.agy_workers.lock().await;
+                        wmap.get(&info.session_id).cloned()
+                    };
+                    if let Some(w) = worker {
+                        if let Some(applied) = apply_agy_worker_model(
+                            &w,
+                            &info.session_id,
+                            target,
+                            &info.models,
+                            &info.current_model_id,
+                        )
+                        .await
+                        {
+                            info.current_model_id = applied.clone();
+                            proc.default_model_id = applied;
+                        }
+                    } else {
+                        info.current_model_id = target.clone();
+                        proc.default_model_id = target.clone();
+                    }
+                }
+                AgentProvider::Codex | AgentProvider::Claude => {
+                    info.current_model_id = target.clone();
+                    proc.default_model_id = target.clone();
+                }
+            }
+        }
+    }
+    if !info.session_id.is_empty() && !info.current_model_id.is_empty() {
+        let mut tmap = proc.thread_models.lock().await;
+        tmap.insert(info.session_id.clone(), info.current_model_id.clone());
+    }
 
     state.register_session(&info.session_id, &key).await;
     let displaced = {
@@ -2378,6 +2475,7 @@ pub async fn acp_new_session(
     app: AppHandle,
     state: State<'_, AcpState>,
     workspace_dir: String,
+    model_id: Option<String>,
 ) -> Result<AcpSessionInfo, String> {
     let (
         ctx_key,
@@ -2418,6 +2516,12 @@ pub async fn acp_new_session(
         )
     };
 
+    let target_model = model_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .filter(|s| is_model_available(&models, s))
+        .unwrap_or_else(|| default_model_id.clone());
+
     let info = match provider {
         AgentProvider::Antigravity => {
             // Spawn a dedicated agy acp worker process for every parallel thread so multiple
@@ -2440,12 +2544,29 @@ pub async fn acp_new_session(
                     return Err(e);
                 }
             };
-            let info = parse_session_info(
+            let mut info = parse_session_info(
                 &sess_res,
                 if w_name.is_empty() { &agent_name } else { &w_name },
                 if w_ver.is_empty() { &agent_version } else { &w_ver },
             );
             if !info.session_id.is_empty() {
+                if !target_model.is_empty() {
+                    if let Some(applied) = apply_agy_worker_model(
+                        &worker,
+                        &info.session_id,
+                        &target_model,
+                        &info.models,
+                        &info.current_model_id,
+                    )
+                    .await
+                    {
+                        info.current_model_id = applied;
+                    }
+                }
+                if !info.current_model_id.is_empty() {
+                    let mut map = thread_models.lock().await;
+                    map.insert(info.session_id.clone(), info.current_model_id.clone());
+                }
                 worker.set_session_tag(info.session_id.clone()).await;
                 insert_agy_worker_capped(&agy_workers, info.session_id.clone(), worker).await;
             } else {
@@ -2468,7 +2589,7 @@ pub async fn acp_new_session(
                 "thread/start",
                 json!({
                     "cwd": workspace_dir,
-                    "model": if default_model_id.is_empty() { Value::Null } else { json!(default_model_id) },
+                    "model": if target_model.is_empty() { Value::Null } else { json!(target_model) },
                     "approvalPolicy": approval_policy,
                     "sandbox": sandbox
                 }),
@@ -2478,11 +2599,15 @@ pub async fn acp_new_session(
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            let current_model_id = thread_res["model"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or(default_model_id);
+            let current_model_id = if !target_model.is_empty() {
+                target_model.clone()
+            } else {
+                thread_res["model"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or(default_model_id)
+            };
             if !session_id.is_empty() && !current_model_id.is_empty() {
                 let mut map = thread_models.lock().await;
                 map.insert(session_id.clone(), current_model_id.clone());
@@ -2501,10 +2626,10 @@ pub async fn acp_new_session(
         }
         AgentProvider::Claude => {
             let session_id = generate_uuid_v4();
-            let current_model_id = if default_model_id.is_empty() {
+            let current_model_id = if target_model.is_empty() {
                 "default".to_string()
             } else {
-                default_model_id
+                target_model.clone()
             };
             {
                 let mut map = thread_models.lock().await;
@@ -2529,6 +2654,12 @@ pub async fn acp_new_session(
         let mut map = state.contexts.lock().await;
         if let Some(proc) = map.get_mut(&ctx_key) {
             proc.session_id = info.session_id.clone();
+            if !info.models.is_empty() && proc.models.is_empty() {
+                proc.models = info.models.clone();
+            }
+            if !target_model.is_empty() && info.current_model_id == target_model {
+                proc.default_model_id = target_model;
+            }
         }
     }
 
@@ -2687,6 +2818,7 @@ pub async fn acp_load_session(
     state: State<'_, AcpState>,
     workspace_dir: String,
     session_id: String,
+    preferred_model_id: Option<String>,
 ) -> Result<AcpSessionInfo, String> {
     let (
         ctx_key,
@@ -2766,6 +2898,43 @@ pub async fn acp_load_session(
             if info.session_id.is_empty() {
                 info.session_id = session_id;
             }
+            let saved_thread_model = {
+                let map = thread_models.lock().await;
+                map.get(&info.session_id).cloned()
+            };
+            let target_model = saved_thread_model
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    preferred_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    if default_model_id.is_empty() {
+                        None
+                    } else {
+                        Some(default_model_id.clone())
+                    }
+                });
+            if let Some(ref target) = target_model {
+                if let Some(applied) = apply_agy_worker_model(
+                    &worker,
+                    &info.session_id,
+                    target,
+                    &info.models,
+                    &info.current_model_id,
+                )
+                .await
+                {
+                    info.current_model_id = applied;
+                }
+            }
+            if !info.session_id.is_empty() && !info.current_model_id.is_empty() {
+                let mut map = thread_models.lock().await;
+                map.insert(info.session_id.clone(), info.current_model_id.clone());
+            }
             info
         }
         AgentProvider::Codex => {
@@ -2823,10 +2992,32 @@ pub async fn acp_load_session(
 
             replay_codex_turns(&app, &session_id, &turns);
 
-            let current_model_id = res["model"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
+            let saved_thread_model = {
+                let map = thread_models.lock().await;
+                map.get(&session_id).cloned()
+            };
+            let current_model_id = saved_thread_model
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    preferred_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_model_available(&models, s))
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    if is_model_available(&models, &default_model_id) {
+                        Some(default_model_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    res["model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
                 .unwrap_or(default_model_id);
             if !current_model_id.is_empty() {
                 let mut map = thread_models.lock().await;
@@ -2862,10 +3053,23 @@ pub async fn acp_load_session(
             }
 
             let current_model_id = {
-                let map = thread_models.lock().await;
-                map.get(&session_id)
+                let mut map = thread_models.lock().await;
+                let resolved = map
+                    .get(&session_id)
                     .cloned()
-                    .unwrap_or_else(|| default_model_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        preferred_model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| is_model_available(&models, s))
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| default_model_id.clone());
+                if !resolved.is_empty() {
+                    map.insert(session_id.clone(), resolved.clone());
+                }
+                resolved
             };
 
             AcpSessionInfo {
@@ -3031,6 +3235,7 @@ pub async fn acp_prompt(
         claude_started_sessions,
         claude_active_pids,
         agy_workers,
+        default_model_id,
     ) = {
         let key = state
             .resolve_key(session_id.as_deref())
@@ -3055,6 +3260,7 @@ pub async fn acp_prompt(
             Arc::clone(&proc.claude_started_sessions),
             Arc::clone(&proc.claude_active_pids),
             Arc::clone(&proc.agy_workers),
+            proc.default_model_id.clone(),
         )
     };
 
@@ -3077,7 +3283,7 @@ pub async fn acp_prompt(
                     Some(target_session_id.clone()),
                 )
                 .await?;
-                let _ = w
+                let load_res = w
                     .request(
                         "session/load",
                         json!({
@@ -3087,6 +3293,27 @@ pub async fn acp_prompt(
                         }),
                     )
                     .await;
+                let loaded_model = load_res
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["models"]["currentModelId"].as_str())
+                    .unwrap_or("");
+                let target_model = {
+                    let map = thread_models.lock().await;
+                    map.get(&target_session_id).cloned()
+                }
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_model_id.clone());
+                if !target_model.is_empty() {
+                    let _ = apply_agy_worker_model(
+                        &w,
+                        &target_session_id,
+                        &target_model,
+                        &[],
+                        loaded_model,
+                    )
+                    .await;
+                }
                 insert_agy_worker_capped(&agy_workers, target_session_id.clone(), Arc::clone(&w))
                     .await;
                 w
@@ -3853,18 +4080,18 @@ pub async fn acp_set_model(
     session_id: Option<String>,
     model_id: String,
 ) -> Result<(), String> {
-    let (provider, stdin, pending, id, target_session_id, thread_models, agy_workers) = {
+    let (ctx_key, provider, stdin, pending, id, target_session_id, thread_models, agy_workers) = {
         let key = state
             .resolve_key(session_id.as_deref())
             .await
             .ok_or("Agent not started")?;
-        let mut map = state.contexts.lock().await;
-        let proc = map.get_mut(&key).ok_or("Agent not started")?;
-        proc.default_model_id = model_id.clone();
+        let map = state.contexts.lock().await;
+        let proc = map.get(&key).ok_or("Agent not started")?;
         let sid = session_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| proc.session_id.clone());
         (
+            key,
             proc.provider,
             proc.stdin.clone(),
             Arc::clone(&proc.pending),
@@ -3879,7 +4106,9 @@ pub async fn acp_set_model(
         AgentProvider::Antigravity => {
             let worker = {
                 let map = agy_workers.lock().await;
-                map.get(&target_session_id).cloned()
+                map.get(&target_session_id)
+                    .filter(|w| !w.closed.load(Ordering::SeqCst))
+                    .cloned()
             };
             if let Some(w) = worker {
                 let _ = w
@@ -3891,8 +4120,7 @@ pub async fn acp_set_model(
                         }),
                     )
                     .await?;
-            } else {
-                let stdin = stdin.ok_or("Agent stdin unavailable")?;
+            } else if let Some(stdin) = stdin {
                 let _ = send_request(
                     &stdin,
                     &pending,
@@ -3905,14 +4133,21 @@ pub async fn acp_set_model(
                 )
                 .await?;
             }
-            Ok(())
         }
-        AgentProvider::Codex | AgentProvider::Claude => {
-            let mut map = thread_models.lock().await;
-            map.insert(target_session_id, model_id);
-            Ok(())
+        AgentProvider::Codex | AgentProvider::Claude => {}
+    }
+
+    {
+        let mut map = state.contexts.lock().await;
+        if let Some(proc) = map.get_mut(&ctx_key) {
+            proc.default_model_id = model_id.clone();
         }
     }
+    if !target_session_id.is_empty() {
+        let mut map = thread_models.lock().await;
+        map.insert(target_session_id, model_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
