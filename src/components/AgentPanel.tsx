@@ -164,6 +164,53 @@ function sortSessionsNewest(list: AcpSessionSummary[]): AcpSessionSummary[] {
   });
 }
 
+interface ModelGroup {
+  baseName: string;
+  items: { model: AcpModel; variant: string }[];
+}
+
+const EFFORT_ORDER: Record<string, number> = {
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  med: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+};
+
+function groupModels(models: AcpModel[]): ModelGroup[] {
+  const map = new Map<string, ModelGroup>();
+  const order: string[] = [];
+  for (const m of models) {
+    const match = m.name.trim().match(/^(.+?)\s*\(([^()]+)\)$/);
+    const baseName = match ? match[1].trim() : m.name.trim();
+    const variant = match ? match[2].trim() : "";
+    let group = map.get(baseName);
+    if (!group) {
+      group = { baseName, items: [] };
+      map.set(baseName, group);
+      order.push(baseName);
+    }
+    group.items.push({ model: m, variant });
+  }
+  return order.map((key) => {
+    const g = map.get(key)!;
+    if (g.items.length > 1) {
+      g.items.sort((a, b) => {
+        const oa = EFFORT_ORDER[a.variant.toLowerCase()];
+        const ob = EFFORT_ORDER[b.variant.toLowerCase()];
+        if (oa !== undefined && ob !== undefined) return oa - ob;
+        if (oa !== undefined) return -1;
+        if (ob !== undefined) return 1;
+        return 0;
+      });
+    }
+    return g;
+  });
+}
+
 function formatThreadTime(iso: string): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";
@@ -555,6 +602,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [defaultModelId, setDefaultModelId] = useState<string>("");
   const [tierName, setTierName] = useState<string>("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [expandedModelGroup, setExpandedModelGroup] = useState<string | null>(null);
 
   // Multi-thread concurrent state
   const [threadsById, setThreadsById] = useState<Record<string, ThreadState>>({});
@@ -878,6 +926,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       return merged;
     });
   };
+
+  const modelGroups = useMemo(() => groupModels(models), [models]);
+
+  // Auto-expand the active model's group when opening the model picker
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const activeGroup = modelGroups.find((g) =>
+      g.items.some((item) => item.model.modelId === currentModelId)
+    );
+    setExpandedModelGroup(activeGroup && activeGroup.items.length > 1 ? activeGroup.baseName : null);
+  }, [modelMenuOpen, modelGroups, currentModelId]);
 
   // Close model popover when clicking outside
   useEffect(() => {
@@ -3067,18 +3126,73 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   <div className="model-popover">
                     <div className="model-popover-header">Model</div>
                     <div className="model-popover-list">
-                      {models.map((m) => {
-                        const isSelected = m.modelId === currentModelId;
+                      {modelGroups.map((group) => {
+                        if (group.items.length === 1) {
+                          const m = group.items[0].model;
+                          const isSelected = m.modelId === currentModelId;
+                          return (
+                            <button
+                              key={m.modelId}
+                              type="button"
+                              className={`model-option ${isSelected ? "selected" : ""}`}
+                              onClick={() => handleModelChange(m.modelId)}
+                            >
+                              <span className="model-option-name">{m.name}</span>
+                              {isSelected && <Check size={12} className="model-option-check" />}
+                            </button>
+                          );
+                        }
+                        const selectedItem = group.items.find(
+                          (it) => it.model.modelId === currentModelId
+                        );
+                        const isExpanded = expandedModelGroup === group.baseName;
                         return (
-                          <button
-                            key={m.modelId}
-                            type="button"
-                            className={`model-option ${isSelected ? "selected" : ""}`}
-                            onClick={() => handleModelChange(m.modelId)}
+                          <div
+                            key={group.baseName}
+                            className={`model-group ${selectedItem ? "has-selected" : ""} ${isExpanded ? "expanded" : ""}`}
                           >
-                            <span className="model-option-name">{m.name}</span>
-                            {isSelected && <Check size={12} className="model-option-check" />}
-                          </button>
+                            <button
+                              type="button"
+                              className={`model-option model-group-header ${selectedItem ? "selected" : ""}`}
+                              onClick={() =>
+                                setExpandedModelGroup((prev) =>
+                                  prev === group.baseName ? null : group.baseName
+                                )
+                              }
+                            >
+                              <span className="model-option-name">{group.baseName}</span>
+                              <span className="model-group-right">
+                                {selectedItem && (
+                                  <span className="model-variant-badge">
+                                    {selectedItem.variant}
+                                  </span>
+                                )}
+                                {isExpanded ? (
+                                  <ChevronDown size={12} className="model-group-chevron" />
+                                ) : (
+                                  <ChevronRight size={12} className="model-group-chevron" />
+                                )}
+                              </span>
+                            </button>
+                            {isExpanded && (
+                              <div className="model-sub-list">
+                                {group.items.map(({ model: m, variant }) => {
+                                  const isSelected = m.modelId === currentModelId;
+                                  return (
+                                    <button
+                                      key={m.modelId}
+                                      type="button"
+                                      className={`model-sub-pill ${isSelected ? "selected" : ""}`}
+                                      onClick={() => handleModelChange(m.modelId)}
+                                      title={m.name}
+                                    >
+                                      <span>{variant || m.name}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
                         );
                       })}
                     </div>

@@ -162,6 +162,18 @@ body,
   user-select: none;
 }
 
+.topbar.topbar-mac-overlay {
+  height: 38px;
+  padding-left: 78px;
+  padding-right: 10px;
+}
+
+.topbar-drag-spacer {
+  flex: 1;
+  height: 100%;
+  min-width: 12px;
+}
+
 .topbar-left,
 .topbar-right {
   display: flex;
@@ -417,14 +429,16 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   border: none;
-  border-radius: 3px;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-muted);
-  opacity: 0;
+  opacity: 0.45;
+  flex-shrink: 0;
   cursor: pointer;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
 }
 
 .project-header:hover .project-remove-btn {
@@ -432,7 +446,7 @@ body,
 }
 
 .project-remove-btn:hover {
-  background: var(--bg-active);
+  background: rgba(236, 95, 103, 0.18);
   color: var(--red);
 }
 
@@ -2319,6 +2333,71 @@ body,
 .model-option-check {
   color: var(--accent-strong);
   flex-shrink: 0;
+}
+
+.model-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 5px;
+}
+
+.model-group.expanded {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.model-group-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.model-variant-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 138, 76, 0.18);
+  color: var(--accent-strong);
+}
+
+.model-group-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.model-sub-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 8px 7px 14px;
+}
+
+.model-sub-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+}
+
+.model-sub-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.model-sub-pill.selected {
+  background: rgba(255, 138, 76, 0.2);
+  border-color: var(--accent-strong);
+  color: #ffffff;
+  font-weight: 600;
 }
 
 /* Sleek Sublime-style In-File Find & Replace Panel (Cmd+F) */

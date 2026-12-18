@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Code2,
   Columns2,
-  Command as CommandIcon,
   Copy,
   Cpu,
   Edit3,
@@ -2304,9 +2303,12 @@ export default function App() {
       data-theme={themeName}
       style={{ "--chat-font-size": `${extraSettings.chatFontSize}px` } as React.CSSProperties}
     >
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand">
+      <header
+        className={`topbar ${isMac ? "topbar-mac-overlay" : ""}`}
+        data-tauri-drag-region
+      >
+        <div className="topbar-left" data-tauri-drag-region>
+          <div className="brand" data-tauri-drag-region>
             <img src="/mb-logo-app.png" alt="MatchBoxIDE" className="brand-logo" />
             <span className="brand-name">MatchBoxIDE</span>
           </div>
@@ -2314,26 +2316,9 @@ export default function App() {
             <FolderPlus size={13} />
             <span>{workspaceDir ? workspaceName : "Add Project"}</span>
           </button>
-          <button
-            className="topbar-btn"
-            onClick={() => workspaceDir && setQuickOpenVisible(true)}
-            disabled={!workspaceDir}
-            title={`Goto Anything (${MOD_LABEL}+P)`}
-          >
-            <Search size={13} />
-            <span>Goto Anything</span>
-            <kbd>{MOD_SYMBOL}P</kbd>
-          </button>
-          <button
-            className="topbar-btn"
-            onClick={() => setCommandPaletteVisible(true)}
-            title={`Command Palette (${MOD_LABEL}+Shift+P)`}
-          >
-            <CommandIcon size={13} />
-            <span>Commands</span>
-            <kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}P</kbd>
-          </button>
         </div>
+
+        <div className="topbar-drag-spacer" data-tauri-drag-region />
 
         <div className="topbar-right">
           {activeTab && activeTab.content !== activeTab.savedContent && (
@@ -2529,7 +2514,7 @@ export default function App() {
                               onClick={(e) => removeProjectFolder(projDir, e)}
                               title="Remove folder from sidebar"
                             >
-                              <X size={12} />
+                              <X size={15} />
                             </button>
                           </div>
                           {!isCollapsed && (
