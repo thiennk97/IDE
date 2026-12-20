@@ -2636,6 +2636,7 @@ pub async fn acp_new_session(
     state: State<'_, AcpState>,
     workspace_dir: String,
     model_id: Option<String>,
+    reuse_session_id: Option<String>,
 ) -> Result<AcpSessionInfo, String> {
     let (
         ctx_key,
@@ -2689,28 +2690,91 @@ pub async fn acp_new_session(
         .filter(|s| is_model_available(&models, s))
         .unwrap_or_else(|| default_model_id.clone());
 
+    let reuse_sid = reuse_session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let info = match provider {
         AgentProvider::Antigravity => {
-            // Spawn a dedicated agy acp worker process for every parallel thread so multiple
-            // threads execute concurrently without blocking each other (just like Antigravity).
-            let (worker, w_name, w_ver) =
-                AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
-            let sess_res = match worker
-                .request(
-                    "session/new",
-                    json!({
-                        "cwd": workspace_dir,
-                        "mcpServers": []
-                    }),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    worker.kill_async().await;
-                    return Err(e);
+            // Fast path for in-place Clear Chat (Cmd+K / Eraser): reuse the idle worker process
+            // of the cleared session instead of spawning + initializing a brand-new OS process.
+            let recycled_worker = if let Some(ref old_sid) = reuse_sid {
+                let mut map = agy_workers.lock().await;
+                if map.get(old_sid).map(|w| w.is_idle()).unwrap_or(false) {
+                    map.remove(old_sid)
+                } else {
+                    None
                 }
+            } else {
+                None
             };
+
+            let (worker, w_name, w_ver, sess_res) = if let Some(w) = recycled_worker {
+                match w
+                    .request(
+                        "session/new",
+                        json!({
+                            "cwd": workspace_dir,
+                            "mcpServers": []
+                        }),
+                    )
+                    .await
+                {
+                    Ok(v) => (w, agent_name.clone(), agent_version.clone(), v),
+                    Err(_) => {
+                        w.kill_async().await;
+                        let (fresh, wn, wv) =
+                            AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
+                        let v = match fresh
+                            .request(
+                                "session/new",
+                                json!({
+                                    "cwd": workspace_dir,
+                                    "mcpServers": []
+                                }),
+                            )
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fresh.kill_async().await;
+                                return Err(e);
+                            }
+                        };
+                        (fresh, wn, wv, v)
+                    }
+                }
+            } else {
+                // Spawn a dedicated agy acp worker process for every parallel thread so multiple
+                // threads execute concurrently without blocking each other (just like Antigravity).
+                let (fresh, wn, wv) =
+                    AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
+                let v = match fresh
+                    .request(
+                        "session/new",
+                        json!({
+                            "cwd": workspace_dir,
+                            "mcpServers": []
+                        }),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fresh.kill_async().await;
+                        return Err(e);
+                    }
+                };
+                (fresh, wn, wv, v)
+            };
+
+            if let Some(ref old_sid) = reuse_sid {
+                let mut map = thread_models.lock().await;
+                map.remove(old_sid);
+                let mut owners = state.session_owners.lock().await;
+                owners.remove(old_sid);
+            }
+
             let mut info = parse_session_info(
                 &sess_res,
                 if w_name.is_empty() { &agent_name } else { &w_name },
@@ -4424,6 +4488,52 @@ pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> (bool, String, String) {
+    let raw = if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    let lower = raw.to_ascii_lowercase();
+    let logged_in = success && !lower.contains("not signed in") && !lower.contains("not logged in");
+
+    // Extract email from e.g. "Signed in as user@gmail.com (Google OAuth)."
+    let mut email = String::new();
+    for token in raw.split_whitespace() {
+        let cleaned = token
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '.' | ',' | ';' | '"' | '\'' | '<' | '>'));
+        if let Some((local, domain)) = cleaned.split_once('@') {
+            if !local.is_empty() && domain.contains('.') && !domain.ends_with('.') {
+                email = cleaned.to_string();
+                break;
+            }
+        }
+    }
+
+    (logged_in, email, raw.to_string())
+}
+
+async fn fetch_agy_login_status() -> Option<(bool, String, String)> {
+    let agy_bin = resolve_agy_bin();
+    let mut cmd = Command::new(&agy_bin);
+    crate::deps::configure_tokio_command(&mut cmd);
+    let fut = cmd
+        .args(["login", "--status"])
+        .env("PATH", build_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+
+    let output = tokio::time::timeout(Duration::from_secs(6), fut)
+        .await
+        .ok()?
+        .ok()?;
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    let err = String::from_utf8_lossy(&output.stderr).to_string();
+    Some(parse_agy_login_status(&out, &err, output.status.success()))
+}
+
 #[tauri::command]
 pub async fn acp_auth_status(
     state: State<'_, AcpState>,
@@ -4436,31 +4546,55 @@ pub async fn acp_auth_status(
 
     match target {
         AgentProvider::Antigravity => {
-            let map = state.contexts.lock().await;
-            if let Some(proc) = map
-                .values()
-                .find(|p| p.provider == AgentProvider::Antigravity)
-            {
+            let live_meta = {
+                let map = state.contexts.lock().await;
+                map.values()
+                    .find(|p| p.provider == AgentProvider::Antigravity)
+                    .map(|p| {
+                        (
+                            p.tier_name.clone(),
+                            p.agent_name.clone(),
+                            p.agent_version.clone(),
+                        )
+                    })
+            };
+
+            let cli_status = fetch_agy_login_status().await;
+            let (cli_logged_in, email, cli_detail) = cli_status.unwrap_or((false, String::new(), String::new()));
+
+            if let Some((tier_name, agent_name, agent_version)) = live_meta {
+                let agent_label = format!("{} {}", agent_name, agent_version).trim().to_string();
                 return Ok(AuthStatusInfo {
                     provider: "antigravity".to_string(),
                     authenticated: true,
-                    plan: if proc.tier_name.is_empty() {
+                    plan: if tier_name.is_empty() {
                         "Google Account".to_string()
                     } else {
-                        proc.tier_name.clone()
+                        tier_name
                     },
-                    email: String::new(),
-                    detail: format!("{} {}", proc.agent_name, proc.agent_version)
-                        .trim()
-                        .to_string(),
+                    email,
+                    detail: if !agent_label.is_empty() {
+                        agent_label
+                    } else {
+                        cli_detail
+                    },
                 });
             }
+
             Ok(AuthStatusInfo {
                 provider: "antigravity".to_string(),
-                authenticated: false,
-                plan: "Chưa kết nối".to_string(),
-                email: String::new(),
-                detail: "Antigravity ACP".to_string(),
+                authenticated: cli_logged_in,
+                plan: if cli_logged_in {
+                    "Google Account".to_string()
+                } else {
+                    "Chưa đăng nhập".to_string()
+                },
+                email,
+                detail: if !cli_detail.is_empty() {
+                    cli_detail
+                } else {
+                    "Antigravity ACP".to_string()
+                },
             })
         }
         AgentProvider::Codex => {

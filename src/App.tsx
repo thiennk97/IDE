@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertCircle,
   AlertTriangle,
@@ -111,6 +112,7 @@ import {
   type ParsedCustomTheme,
 } from "./lib/customThemes";
 import {
+  DEFAULT_ICON_PACK_ID,
   registerCustomIconPacks,
   setActiveIconPackId,
 } from "./lib/iconPacks";
@@ -311,8 +313,8 @@ export default function App() {
   });
   const [iconPackId, setIconPackId] = useState<string>(() => {
     const saved = safeGetStorage("matchbox_ide_icon_pack");
-    setActiveIconPackId(saved || "default");
-    return saved || "default";
+    setActiveIconPackId(saved || DEFAULT_ICON_PACK_ID);
+    return saved || DEFAULT_ICON_PACK_ID;
   });
   const [packagesBundle, setPackagesBundle] = useState<PackagesBundle | null>(null);
   const [packagesRevision, setPackagesRevision] = useState(0);
@@ -335,6 +337,34 @@ export default function App() {
   const [leftTab, setLeftTab] = useState<"files" | "search" | "git">("files");
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
+
+  useEffect(() => {
+    if (isMac) return;
+    let disposed = false;
+    let unlistenResize: (() => void) | null = null;
+    const win = getCurrentWindow();
+    const syncMax = () => {
+      void win
+        .isMaximized()
+        .then((v) => {
+          if (!disposed) setIsWindowMaximized(v);
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    void win
+      .onResized(() => syncMax())
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenResize = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlistenResize?.();
+    };
+  }, []);
   const [leftWidth, setLeftWidth] = useState<number>(() => {
     const saved = Number(safeGetStorage(LEFT_WIDTH_KEY));
     return Number.isFinite(saved) && saved >= 180 && saved <= 520 ? saved : 275;
@@ -1993,7 +2023,7 @@ export default function App() {
 
   const handleIdeSettingsChange = useCallback((next: IdeSettings) => {
     setThemeName(next.themeName);
-    setIconPackId(next.iconPackId || "default");
+    setIconPackId(next.iconPackId || DEFAULT_ICON_PACK_ID);
     setFontSize(next.editorFontSize);
     setExtraSettings({
       chatFontSize: next.chatFontSize,
@@ -2304,7 +2334,7 @@ export default function App() {
       style={{ "--chat-font-size": `${extraSettings.chatFontSize}px` } as React.CSSProperties}
     >
       <header
-        className={`topbar ${isMac ? "topbar-mac-overlay" : ""}`}
+        className={`topbar ${isMac ? "topbar-mac-overlay" : "topbar-win-frameless"}`}
         data-tauri-drag-region
       >
         <div className="topbar-left" data-tauri-drag-region>
@@ -2318,7 +2348,13 @@ export default function App() {
           </button>
         </div>
 
-        <div className="topbar-drag-spacer" data-tauri-drag-region />
+        <div
+          className="topbar-drag-spacer"
+          data-tauri-drag-region
+          onDoubleClick={() => {
+            if (!isMac) void getCurrentWindow().toggleMaximize().catch(() => {});
+          }}
+        />
 
         <div className="topbar-right">
           {activeTab && activeTab.content !== activeTab.savedContent && (
@@ -2405,6 +2441,67 @@ export default function App() {
           >
             <PanelRight size={15} />
           </button>
+          {!isMac && (
+            <div className="win-window-controls" aria-label="Window controls">
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                onClick={() => void getCurrentWindow().minimize().catch(() => {})}
+                title="Minimize"
+                aria-label="Minimize"
+              >
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path d="M1 5.5h8" stroke="currentColor" strokeWidth="1" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                onClick={() => void getCurrentWindow().toggleMaximize().catch(() => {})}
+                title={isWindowMaximized ? "Restore" : "Maximize"}
+                aria-label={isWindowMaximized ? "Restore" : "Maximize"}
+              >
+                {isWindowMaximized ? (
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                    <path
+                      d="M3 2.5V1.5h5.5V7H7.5M1.5 3.5h5.5V9H1.5z"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1"
+                    />
+                  </svg>
+                ) : (
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                    <rect
+                      x="1.5"
+                      y="1.5"
+                      width="7"
+                      height="7"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1"
+                    />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn close"
+                onClick={() => void getCurrentWindow().close().catch(() => {})}
+                title="Close"
+                aria-label="Close"
+              >
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path
+                    d="M1.5 1.5l7 7M8.5 1.5l-7 7"
+                    stroke="currentColor"
+                    strokeWidth="1.1"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          )}
         </div>
       </header>
 

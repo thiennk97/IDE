@@ -411,11 +411,20 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       ? authStatus?.plan || (tabConnected ? "Claude Account" : "Chưa đăng nhập")
       : (isTabActiveProvider ? modelQuota?.tierName : authStatus?.plan) ||
         (tabConnected ? "Google Account" : "Chưa kết nối");
+  const accountEmail = authStatus?.email?.trim() || "";
   const subLabel = isCodex
-    ? authStatus?.email || authStatus?.detail || (isTabActiveProvider ? acpStatusLabel : "OpenAI Codex CLI")
+    ? (authStatus?.detail && authStatus.detail !== accountEmail
+        ? authStatus.detail
+        : isTabActiveProvider
+          ? acpStatusLabel
+          : "OpenAI Codex CLI")
     : isClaude
-      ? authStatus?.email || authStatus?.detail || (isTabActiveProvider ? acpStatusLabel : "Anthropic Claude Code CLI")
-      : `${isTabActiveProvider ? acpStatusLabel : "Antigravity ACP"}${
+      ? (authStatus?.detail && authStatus.detail !== accountEmail
+          ? authStatus.detail
+          : isTabActiveProvider
+            ? acpStatusLabel
+            : "Anthropic Claude Code CLI")
+      : `${isTabActiveProvider ? acpStatusLabel : authStatus?.detail || "Antigravity ACP"}${
           isTabActiveProvider && modelQuota ? ` • ${modelQuota.modelName}` : ""
         }`;
 
@@ -481,6 +490,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                     {tabConnected ? "Connected" : "Offline"}
                   </span>
                 </div>
+                {accountEmail && (
+                  <div className="account-email" title={accountEmail}>
+                    {accountEmail}
+                  </div>
+                )}
                 <div className="account-sub">{subLabel}</div>
               </div>
             </div>

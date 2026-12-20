@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { getAllEditorThemes, type EditorThemeName } from "../lib/languages";
-import { getAllIconPacks } from "../lib/iconPacks";
+import { DEFAULT_ICON_PACK_ID, getAllIconPacks } from "../lib/iconPacks";
 import {
   mcpListServers,
   mcpSaveAndSync,
@@ -53,7 +53,7 @@ export interface IdeSettings {
 
 export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   themeName: "mariana",
-  iconPackId: "default",
+  iconPackId: DEFAULT_ICON_PACK_ID,
   editorFontSize: 14,
   chatFontSize: 14.5,
   terminalFontSize: 13,
@@ -684,7 +684,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         patch("themeName", "mariana");
       }
       if (kind === "icon_pack" && settings.iconPackId === id) {
-        patch("iconPackId", "default");
+        patch("iconPackId", DEFAULT_ICON_PACK_ID);
       }
       setPkgMsg(`Đã xóa ${fileName}`);
     } catch (err) {
@@ -822,7 +822,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <select
                     className="settings-select"
-                    value={settings.iconPackId || "default"}
+                    value={settings.iconPackId || DEFAULT_ICON_PACK_ID}
                     onChange={(e) => patch("iconPackId", e.target.value)}
                   >
                     {allIconPacks.map((p) => (
@@ -1124,7 +1124,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="mcp-server-list">
                   {allIconPacks.map((pack) => {
-                    const isActive = (settings.iconPackId || "default") === pack.id;
+                    const isActive = (settings.iconPackId || DEFAULT_ICON_PACK_ID) === pack.id;
                     return (
                       <div key={pack.id} className={`mcp-server-card ${isActive ? "pkg-active-card" : ""}`}>
                         <div className="mcp-server-head">

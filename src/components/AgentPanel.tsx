@@ -1922,6 +1922,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setLineRefs([]);
     setAttachedPaths([]);
     setPastedImages([]);
+
+    const pendingClear = pendingClearPromiseRef.current[currentSessionId];
+    if (pendingClear) {
+      void pendingClear.then((realSid) => {
+        if (realSid) {
+          enqueueOrSendPrompt(realSid, text, refsSnapshot, filesSnapshot, imgsSnapshot);
+        }
+      });
+      return;
+    }
+
     enqueueOrSendPrompt(currentSessionId, text, refsSnapshot, filesSnapshot, imgsSnapshot);
   };
 
@@ -2139,8 +2150,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
-  // Clear current chat tab in-place: close old session and start a brand-new clean session on the same tab (Cmd+K / Ctrl+K)
+  // Clear current chat tab in-place: instant optimistic UI reset + reuse idle worker in background (Cmd+K / Ctrl+K)
   const clearingSessionRef = useRef(false);
+  const pendingClearPromiseRef = useRef<Record<string, Promise<string | null>>>({});
   const handleClearCurrentSession = async () => {
     if (clearingSessionRef.current) return;
     const targetDir = workspaceDir || activeThread?.workspaceDir || "";
@@ -2150,85 +2162,129 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const ctxKey = activeContextKeyRef.current;
     const preferredModel =
       currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
+    const wasStreaming = !!oldThread?.isStreaming;
 
     clearingSessionRef.current = true;
     setHistoryOpen(false);
-    try {
-      if (oldSessionId && oldThread?.isStreaming) {
-        await acpCancel(oldSessionId).catch(() => {});
-      }
+    setGlobalError(null);
 
-      let info;
-      if (oldThread?.workspaceDir && targetDir !== oldThread.workspaceDir) {
-        const started = await acpStart(
-          targetDir,
-          autoApprove,
-          provider,
-          false,
-          preferredModel || null
-        );
-        if (activeContextKeyRef.current !== ctxKey) return;
-        info = threadsByIdRef.current[started.sessionId]
-          ? await acpNewSession(targetDir, preferredModel || null)
-          : started;
-      } else {
-        info = await acpNewSession(targetDir, preferredModel || null);
-      }
-      if (activeContextKeyRef.current !== ctxKey) return;
+    // 1) Instant optimistic UI clear (0ms perceived latency)
+    const tempId = `clearing-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticThread = createEmptyThread(
+      tempId,
+      preferredModel || defaultModelIdRef.current,
+      "New thread",
+      `Cleared chat • Started fresh ${providerLabel} session (${pathBasename(targetDir)}).`,
+      targetDir
+    );
 
-      if (info.models.length > 0) setModels(info.models);
-      const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
-      const newThread = createEmptyThread(
-        info.sessionId,
-        nextModel,
-        "New thread",
-        `Cleared chat • Started fresh ${providerLabel} session (${pathBasename(targetDir)}).`,
-        targetDir
-      );
-
-      // Clean up old session completely so nothing from the old context remains
-      if (oldSessionId && oldSessionId !== info.sessionId) {
-        void acpCloseSession(oldSessionId).catch(() => {});
-        const oldMsgIds = oldThread ? oldThread.messages.map((m) => m.id) : [];
-        delete queueBySessionRef.current[oldSessionId];
-        delete replayMsgCountBySessionRef.current[oldSessionId];
-        delete activeAssistantBySessionRef.current[oldSessionId];
-        delete replayAssistantBySessionRef.current[oldSessionId];
-        delete pendingDeltasRef.current[oldSessionId];
-        replayingSessionsRef.current.delete(oldSessionId);
-        pruneExpandedThoughts(oldMsgIds);
-      }
-
-      setThreadsById((prev) => {
-        const next = { ...prev };
-        if (oldSessionId && oldSessionId !== info.sessionId) {
-          delete next[oldSessionId];
-        }
-        next[info.sessionId] = newThread;
-        return next;
-      });
-      setOpenThreadIds((prev) => {
-        if (oldSessionId && prev.includes(oldSessionId)) {
-          return prev.map((id) => (id === oldSessionId ? info.sessionId : id));
-        }
-        return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
-      });
-      setCurrentSessionId(info.sessionId);
-      activeSessionIdRef.current = info.sessionId;
-      setSavedThreadId(targetDir, provider, null);
-      setInput("");
-      setLineRefs([]);
-      setAttachedPaths([]);
-      setPastedImages([]);
-      setEditingQueueId(null);
-      scheduleFocusTextarea();
-      void fetchSessions(targetDir, ctxKey);
-    } catch (err) {
-      if (activeContextKeyRef.current !== ctxKey) return;
-      setGlobalError(String(err));
-    } finally {
-      clearingSessionRef.current = false;
+    if (oldSessionId) {
+      const oldMsgIds = oldThread ? oldThread.messages.map((m) => m.id) : [];
+      delete queueBySessionRef.current[oldSessionId];
+      delete replayMsgCountBySessionRef.current[oldSessionId];
+      delete activeAssistantBySessionRef.current[oldSessionId];
+      delete replayAssistantBySessionRef.current[oldSessionId];
+      delete pendingDeltasRef.current[oldSessionId];
+      replayingSessionsRef.current.delete(oldSessionId);
+      streamingSessionsRef.current.delete(oldSessionId);
+      pruneExpandedThoughts(oldMsgIds);
     }
+
+    setThreadsById((prev) => {
+      const next = { ...prev };
+      if (oldSessionId) delete next[oldSessionId];
+      next[tempId] = optimisticThread;
+      return next;
+    });
+    setOpenThreadIds((prev) => {
+      if (oldSessionId && prev.includes(oldSessionId)) {
+        return prev.map((id) => (id === oldSessionId ? tempId : id));
+      }
+      return prev.includes(tempId) ? prev : [...prev, tempId];
+    });
+    setCurrentSessionId(tempId);
+    activeSessionIdRef.current = tempId;
+    setSavedThreadId(targetDir, provider, null);
+    setInput("");
+    setLineRefs([]);
+    setAttachedPaths([]);
+    setPastedImages([]);
+    setEditingQueueId(null);
+    scheduleFocusTextarea();
+
+    // 2) Provision fresh backend session in background (reusing idle worker when available)
+    const initPromise = (async (): Promise<string | null> => {
+      try {
+        if (oldSessionId && wasStreaming) {
+          void acpCancel(oldSessionId).catch(() => {});
+        }
+
+        const reuseId = !wasStreaming && oldSessionId && !oldSessionId.startsWith("clearing-")
+          ? oldSessionId
+          : null;
+
+        let info;
+        if (oldThread?.workspaceDir && targetDir !== oldThread.workspaceDir) {
+          const started = await acpStart(
+            targetDir,
+            autoApprove,
+            provider,
+            false,
+            preferredModel || null
+          );
+          if (activeContextKeyRef.current !== ctxKey) return null;
+          info = threadsByIdRef.current[started.sessionId]
+            ? await acpNewSession(targetDir, preferredModel || null, reuseId)
+            : started;
+        } else {
+          info = await acpNewSession(targetDir, preferredModel || null, reuseId);
+        }
+
+        if (wasStreaming && oldSessionId && oldSessionId !== info.sessionId) {
+          void acpCloseSession(oldSessionId).catch(() => {});
+        }
+
+        if (activeContextKeyRef.current !== ctxKey) return info.sessionId;
+
+        if (info.models.length > 0) setModels(info.models);
+        const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
+
+        setThreadsById((prev) => {
+          const next = { ...prev };
+          const curTemp = next[tempId] || optimisticThread;
+          delete next[tempId];
+          next[info.sessionId] = {
+            ...curTemp,
+            sessionId: info.sessionId,
+            modelId: nextModel,
+          };
+          return next;
+        });
+        setOpenThreadIds((prev) => {
+          if (prev.includes(tempId)) {
+            return prev.map((id) => (id === tempId ? info.sessionId : id));
+          }
+          return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
+        });
+        if (activeSessionIdRef.current === tempId) {
+          setCurrentSessionId(info.sessionId);
+          activeSessionIdRef.current = info.sessionId;
+        }
+        void fetchSessions(targetDir, ctxKey);
+        return info.sessionId;
+      } catch (err) {
+        if (activeContextKeyRef.current === ctxKey) {
+          setGlobalError(String(err));
+        }
+        return null;
+      } finally {
+        delete pendingClearPromiseRef.current[tempId];
+        clearingSessionRef.current = false;
+      }
+    })();
+
+    pendingClearPromiseRef.current[tempId] = initPromise;
+    await initPromise;
   };
 
   const handleClearCurrentSessionRef = useRef(handleClearCurrentSession);

@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from "react";
 import type { CustomPackageFile } from "./tauri";
+import aFileIconRaw from "./aFileIconData.json";
+
+export const DEFAULT_ICON_PACK_ID = "a-file-icon";
 
 export interface FolderColorSpec {
   tab: string;
@@ -33,7 +36,44 @@ export interface IconPackDefinition {
   extensions: Record<string, IconOverrideSpec>;
 }
 
+function buildAFileIconPack(): IconPackDefinition {
+  const data = aFileIconRaw as {
+    svgs: Record<string, string>;
+    files: Record<string, string>;
+    extensions: Record<string, string>;
+  };
+  const specByIconId: Record<string, IconOverrideSpec> = Object.create(null);
+  for (const [id, svg] of Object.entries(data.svgs)) {
+    const dataUrl = sanitizeSvgToDataUrl(svg);
+    if (dataUrl) {
+      specByIconId[id] = { kind: "image", dataUrl };
+    }
+  }
+  const files: Record<string, IconOverrideSpec> = Object.create(null);
+  for (const [fileName, iconId] of Object.entries(data.files)) {
+    const spec = specByIconId[iconId];
+    if (spec) files[fileName] = spec;
+  }
+  const extensions: Record<string, IconOverrideSpec> = Object.create(null);
+  for (const [ext, iconId] of Object.entries(data.extensions)) {
+    const spec = specByIconId[iconId];
+    if (spec) extensions[ext] = spec;
+  }
+  return {
+    id: DEFAULT_ICON_PACK_ID,
+    name: "A File Icon (Sublime)",
+    description: "Bộ icon mặc định từ Sublime Text A File Icon (249 SVG vector, 1.000+ đuôi file)",
+    builtin: true,
+    defaultFolder: { tab: "#5e6a78", body: "#8593a3" },
+    dirtyFolder: { tab: "#b0822d", body: "#e0b050" },
+    folders: {},
+    files,
+    extensions,
+  };
+}
+
 const BUILTIN_ICON_PACKS: IconPackDefinition[] = [
+  buildAFileIconPack(),
   {
     id: "default",
     name: "MatchBox Default",
@@ -175,7 +215,7 @@ export function parseCustomIconPackPackage(pkg: CustomPackageFile): IconPackDefi
 
 // Reactive store so FileIcon & FolderIcon update live across the entire IDE without prop drilling
 let customPacks: IconPackDefinition[] = [];
-let activePackId = "default";
+let activePackId = DEFAULT_ICON_PACK_ID;
 let cachedActivePack: IconPackDefinition = BUILTIN_ICON_PACKS[0];
 const listeners = new Set<() => void>();
 
@@ -197,7 +237,7 @@ export function registerCustomIconPacks(packages: CustomPackageFile[]): IconPack
 }
 
 export function setActiveIconPackId(id: string): void {
-  const next = id.trim() || "default";
+  const next = id.trim() || DEFAULT_ICON_PACK_ID;
   if (next === activePackId) return;
   activePackId = next;
   recomputeAndNotify();

@@ -18,6 +18,14 @@ use terminal::TerminalState;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            #[cfg(target_os = "windows")]
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_decorations(false);
+            }
+            let _ = app;
+            Ok(())
+        })
         .manage(AcpState::default())
         .manage(DepsState::default())
         .manage(LspState::default())

@@ -168,6 +168,44 @@ body,
   padding-right: 10px;
 }
 
+.topbar.topbar-win-frameless {
+  height: 36px;
+  padding-left: 10px;
+  padding-right: 0;
+}
+
+.win-window-controls {
+  display: inline-flex;
+  align-items: stretch;
+  height: 36px;
+  margin-left: 4px;
+  border-left: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.win-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.win-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.win-ctrl-btn.close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+
 .topbar-drag-spacer {
   flex: 1;
   height: 100%;
@@ -6716,4 +6754,14 @@ body,
 
 .cm-conflict-marker-incoming {
   background: rgba(96, 165, 250, 0.24) !important;
+}
+
+.account-email {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
