@@ -200,17 +200,17 @@ pub async fn list_workspace_files(
     root: String,
     max_files: Option<usize>,
 ) -> Result<Vec<String>, String> {
-    let limit = max_files.unwrap_or(15000);
+    let limit = max_files.unwrap_or(80000);
     tokio::task::spawn_blocking(move || {
         let root_path = Path::new(&root);
         let mut files = Vec::new();
 
         let walker = WalkBuilder::new(root_path)
             .hidden(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false)
-            .ignore(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .ignore(true)
             .filter_entry(|e| {
                 if e.depth() == 0 {
                     return true;

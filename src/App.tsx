@@ -122,7 +122,7 @@ import { SearchPanel } from "./components/SearchPanel";
 import { FindResultsView } from "./components/FindResultsView";
 import { GitPanel } from "./components/GitPanel";
 import { DiffViewer } from "./components/DiffViewer";
-import { QuickOpenModal } from "./components/QuickOpenModal";
+import { QuickOpenModal, type QuickOpenEntry } from "./components/QuickOpenModal";
 import { AccountModal } from "./components/AccountModal";
 import { SetupModal } from "./components/SetupModal";
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
@@ -327,7 +327,7 @@ export default function App() {
     return Number.isFinite(saved) && saved >= 10 && saved <= 22 ? saved : 14;
   });
 
-  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [workspaceFiles, setWorkspaceFiles] = useState<QuickOpenEntry[]>([]);
   const [gitStatus, setGitStatus] = useState<GitStatusSummary>({
     branch: "",
     changedCount: 0,
@@ -660,24 +660,51 @@ export default function App() {
   }, [projects, workspaceDir]);
 
   const filesReqSeqRef = useRef(0);
-  const refreshWorkspaceFiles = useCallback(async (dir: string) => {
+  const refreshWorkspaceFiles = useCallback(async (dirs: string[]) => {
     const seq = ++filesReqSeqRef.current;
-    if (!dir) {
+    const validDirs = dirs.filter(Boolean);
+    if (validDirs.length === 0) {
       setWorkspaceFiles([]);
       return;
     }
     try {
-      const files = await listWorkspaceFiles(dir);
+      const multi = validDirs.length > 1;
+      const results = await Promise.all(
+        validDirs.map(async (dir) => {
+          try {
+            const list = await listWorkspaceFiles(dir);
+            const projName = multi ? pathBasename(dir) : undefined;
+            return list.map<QuickOpenEntry>((relPath) => ({
+              absPath: joinPath(dir, relPath),
+              relPath,
+              projectName: projName,
+            }));
+          } catch {
+            return [] as QuickOpenEntry[];
+          }
+        })
+      );
       if (seq !== filesReqSeqRef.current) return;
-      setWorkspaceFiles(files);
+      const seen = new Set<string>();
+      const merged: QuickOpenEntry[] = [];
+      for (const batch of results) {
+        for (const item of batch) {
+          if (!seen.has(item.absPath)) {
+            seen.add(item.absPath);
+            merged.push(item);
+          }
+        }
+      }
+      setWorkspaceFiles(merged);
     } catch {
       // ignore transient errors
     }
   }, []);
 
   useEffect(() => {
-    void refreshWorkspaceFiles(workspaceDir);
-  }, [workspaceDir, filesRefreshSeq, refreshWorkspaceFiles]);
+    const targetDirs = projects.length > 0 ? projects : workspaceDir ? [workspaceDir] : [];
+    void refreshWorkspaceFiles(targetDirs);
+  }, [projects, workspaceDir, filesRefreshSeq, refreshWorkspaceFiles]);
 
   const gitMetaReqSeqRef = useRef(0);
   const refreshGitMeta = useCallback(async (dir: string) => {
@@ -3301,8 +3328,9 @@ export default function App() {
       {quickOpenVisible && (
         <QuickOpenModal
           open={quickOpenVisible}
-          files={workspaceFiles}
-          rootPath={workspaceDir}
+          entries={workspaceFiles}
+          openTabPaths={tabs.map((t) => t.path)}
+          activeTabPath={activeTabPath}
           gitFileMap={gitFileMap}
           onClose={() => setQuickOpenVisible(false)}
           onOpenFile={stableOpenFileFromAgent}

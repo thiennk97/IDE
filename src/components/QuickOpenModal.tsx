@@ -1,43 +1,292 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FileIcon } from "./FileIcon";
-import { joinPath, splitPathSegments } from "../lib/pathUtils";
+import { splitPathSegments } from "../lib/pathUtils";
 import type { GitDecorStatus } from "./FileTree";
+
+export interface QuickOpenEntry {
+  absPath: string;
+  relPath: string;
+  projectName?: string;
+}
 
 interface QuickOpenModalProps {
   open: boolean;
-  files: string[];
-  rootPath: string;
+  entries: QuickOpenEntry[];
+  openTabPaths: string[];
+  activeTabPath: string | null;
   gitFileMap: Record<string, GitDecorStatus>;
   onClose: () => void;
   onOpenFile: (absPath: string, line?: number) => void;
 }
 
-function fuzzyScoreLower(q: string, t: string): number {
-  if (!q) return 1;
-  let qi = 0;
+interface IndexedEntry {
+  entry: QuickOpenEntry;
+  base: string;
+  baseLower: string;
+  baseStemLower: string;
+  baseCompact: string;
+  dir: string;
+  fullText: string;
+  fullLower: string;
+  fullCompact: string;
+  baseOffset: number;
+  isOpen: boolean;
+  isActive: boolean;
+}
+
+function isWordBoundary(str: string, idx: number): boolean {
+  if (idx === 0) return true;
+  const prev = str[idx - 1];
+  const cur = str[idx];
+  if (prev === "/" || prev === "\\" || prev === "_" || prev === "-" || prev === "." || prev === " ") {
+    return true;
+  }
+  // camelCase transition: aB
+  if (prev >= "a" && prev <= "z" && cur >= "A" && cur <= "Z") {
+    return true;
+  }
+  return false;
+}
+
+function stripSeparators(s: string): string {
+  return s.replace(/[_\-.\\/ ]+/g, "");
+}
+
+/**
+ * Boundary-aware fuzzy match returning score + matched indices in `target`.
+ * Strongly prefers word boundaries (snake_case, kebab-case, CamelCase, path slashes)
+ * and contiguous runs, similar to VS Code / Sublime / RubyMine.
+ */
+function matchToken(
+  rawToken: string,
+  target: string,
+  targetLower: string
+): { score: number; indices: number[] } | null {
+  const qLower = rawToken.toLowerCase();
+  const qLen = qLower.length;
+  const tLen = targetLower.length;
+  if (qLen === 0) return { score: 1, indices: [] };
+  if (qLen > tLen) return null;
+
+  // Fast-path exact contiguous substring check — pick the best occurrence (preferring word boundary)
+  let bestSubIdx = -1;
+  let searchFrom = 0;
+  while (searchFrom <= tLen - qLen) {
+    const found = targetLower.indexOf(qLower, searchFrom);
+    if (found === -1) break;
+    if (bestSubIdx === -1 || isWordBoundary(target, found)) {
+      bestSubIdx = found;
+      if (isWordBoundary(target, found)) break;
+    }
+    searchFrom = found + 1;
+  }
+
+  if (bestSubIdx !== -1) {
+    const indices: number[] = [];
+    for (let i = 0; i < qLen; i++) indices.push(bestSubIdx + i);
+    let score = 140 + qLen * 18;
+    if (bestSubIdx === 0) score += 90;
+    else if (isWordBoundary(target, bestSubIdx)) score += 65;
+    if (qLen === tLen) score += 200;
+    score -= bestSubIdx * 0.4 + tLen * 0.15;
+    return { score, indices };
+  }
+
+  // Subsequence fuzzy match with lookahead for word boundaries (handles AuditLogTracker -> audit_log_tracker.rb, alt -> audit_log_tracker.rb)
+  const indices: number[] = [];
+  let ti = 0;
   let score = 0;
   let streak = 0;
 
-  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-    if (t[ti] === q[qi]) {
-      qi++;
-      streak++;
-      score += 10 + streak * 4;
-      if (ti === 0 || t[ti - 1] === "/" || t[ti - 1] === "_" || t[ti - 1] === "-") {
-        score += 15;
+  for (let qi = 0; qi < qLen; qi++) {
+    const qc = qLower[qi];
+    const isUpperHint = rawToken[qi] >= "A" && rawToken[qi] <= "Z";
+
+    // Look for a boundary match first if available within remaining string
+    let picked = -1;
+    let firstMatch = -1;
+    for (let j = ti; j < tLen; j++) {
+      if (targetLower[j] === qc) {
+        if (firstMatch === -1) firstMatch = j;
+        // Prefer consecutive match if already in a streak and not an uppercase CamelCase jump
+        if (streak > 0 && j === ti && !isUpperHint) {
+          picked = j;
+          break;
+        }
+        if (isWordBoundary(target, j)) {
+          // Verify remaining query can still match after j
+          let remQi = qi + 1;
+          for (let k = j + 1; k < tLen && remQi < qLen; k++) {
+            if (targetLower[k] === qLower[remQi]) remQi++;
+          }
+          if (remQi === qLen) {
+            picked = j;
+            break;
+          }
+        }
       }
+    }
+
+    if (picked === -1) picked = firstMatch;
+    if (picked === -1) return null;
+
+    const consecutive = indices.length > 0 && picked === indices[indices.length - 1] + 1;
+    if (consecutive) {
+      streak++;
+      score += 14 + Math.min(streak, 6) * 5;
     } else {
-      streak = 0;
+      streak = 1;
+      score += 8;
+      if (indices.length > 0) {
+        const gap = picked - indices[indices.length - 1] - 1;
+        score -= Math.min(gap * 0.6, 12);
+      }
+    }
+
+    if (isWordBoundary(target, picked)) {
+      score += isUpperHint ? 34 : 24;
+    }
+    if (picked === 0) {
+      score += 22;
+    }
+
+    indices.push(picked);
+    ti = picked + 1;
+  }
+
+  score -= tLen * 0.15;
+  return { score, indices };
+}
+
+function scoreEntry(
+  tokens: string[],
+  item: IndexedEntry
+): { score: number; baseHits: Set<number>; dirHits: Set<number> } | null {
+  let totalScore = 0;
+  const baseHits = new Set<number>();
+  const dirHits = new Set<number>();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const rawTok = tokens[i];
+    const tokLower = rawTok.toLowerCase();
+    const tokCompact = stripSeparators(tokLower);
+    const hasSlash = rawTok.includes("/") || rawTok.includes("\\");
+
+    let bestTokScore = -Infinity;
+    let tokBaseIndices: number[] | null = null;
+    let tokFullIndices: number[] | null = null;
+
+    // 1) Try matching basename directly (heavily prioritized!)
+    if (!hasSlash) {
+      const baseRes = matchToken(rawTok, item.base, item.baseLower);
+      if (baseRes) {
+        let s = baseRes.score * 2.1 + 120;
+        if (item.baseLower === tokLower) s += 900;
+        else if (item.baseStemLower === tokLower) s += 780;
+        else if (tokCompact.length >= 2 && item.baseCompact === tokCompact) s += 740;
+        else if (item.baseLower.startsWith(tokLower)) s += 260;
+        else if (tokCompact.length >= 2 && item.baseCompact.startsWith(tokCompact)) s += 220;
+        bestTokScore = s;
+        tokBaseIndices = baseRes.indices;
+      } else if (tokCompact.length >= 2) {
+        // Fallback: separator-insensitive match (e.g. "audit-log-tracker" or "AuditLog.rb" -> "audit_log_tracker.rb")
+        const compactRes = matchToken(tokCompact, item.base, item.baseLower);
+        if (compactRes) {
+          let s = compactRes.score * 1.9 + 95;
+          if (item.baseCompact === tokCompact) s += 720;
+          else if (item.baseCompact.startsWith(tokCompact)) s += 200;
+          bestTokScore = s;
+          tokBaseIndices = compactRes.indices;
+        }
+      }
+    }
+
+    // 2) Try matching full relative path (handles "db/schema", "admin audit", etc.)
+    const fullRes = matchToken(rawTok, item.fullText, item.fullLower);
+    if (fullRes) {
+      const s = fullRes.score + (hasSlash ? 160 : 20);
+      if (s > bestTokScore) {
+        bestTokScore = s;
+        tokBaseIndices = null;
+        tokFullIndices = fullRes.indices;
+      }
+    } else if (tokBaseIndices === null && tokCompact.length >= 2) {
+      const compactFull = matchToken(tokCompact, item.fullText, item.fullLower);
+      if (compactFull) {
+        bestTokScore = compactFull.score;
+        tokFullIndices = compactFull.indices;
+      }
+    }
+
+    if (bestTokScore === -Infinity) return null;
+
+    totalScore += bestTokScore;
+    if (tokBaseIndices) {
+      for (const idx of tokBaseIndices) baseHits.add(idx);
+    } else if (tokFullIndices) {
+      const dirLen = item.dir.length;
+      for (const idx of tokFullIndices) {
+        if (idx >= item.baseOffset) {
+          baseHits.add(idx - item.baseOffset);
+        } else if (idx < dirLen) {
+          dirHits.add(idx);
+        }
+      }
     }
   }
-  if (qi < q.length) return -1;
-  return score - t.length * 0.1;
+
+  // Tie-breakers: prefer open files and shallower paths
+  if (item.isActive) totalScore += 18;
+  else if (item.isOpen) totalScore += 32;
+  totalScore -= item.fullText.length * 0.12;
+
+  return { score: totalScore, baseHits, dirHits };
+}
+
+function renderHighlighted(text: string, hits?: Set<number>): React.ReactNode {
+  if (!hits || hits.size === 0) return text;
+  const parts: React.ReactNode[] = [];
+  let buf = "";
+  let inHit = false;
+  for (let i = 0; i < text.length; i++) {
+    const isHit = hits.has(i);
+    if (isHit !== inHit) {
+      if (buf) {
+        parts.push(
+          inHit ? (
+            <mark key={`h-${i}`} className="quick-open-hl">
+              {buf}
+            </mark>
+          ) : (
+            <React.Fragment key={`t-${i}`}>{buf}</React.Fragment>
+          )
+        );
+      }
+      buf = text[i];
+      inHit = isHit;
+    } else {
+      buf += text[i];
+    }
+  }
+  if (buf) {
+    parts.push(
+      inHit ? (
+        <mark key="h-end" className="quick-open-hl">
+          {buf}
+        </mark>
+      ) : (
+        <React.Fragment key="t-end">{buf}</React.Fragment>
+      )
+    );
+  }
+  return parts;
 }
 
 export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   open,
-  files,
-  rootPath,
+  entries,
+  openTabPaths,
+  activeTabPath,
   gitFileMap,
   onClose,
   onOpenFile,
@@ -45,6 +294,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   const [input, setInput] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<(HTMLDivElement | null)[]>([]);
 
   useEffect(() => {
     if (!open) return;
@@ -54,46 +304,103 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [open]);
 
-  const indexedFiles = useMemo(
-    () => files.map((f) => ({ f, lower: f.toLowerCase() })),
-    [files]
-  );
+  const indexedEntries = useMemo<IndexedEntry[]>(() => {
+    const openSet = new Set(openTabPaths);
+    return entries.map((entry) => {
+      const normalized = entry.relPath.replace(/\\/g, "/");
+      const parts = splitPathSegments(normalized);
+      const base = parts.pop() || normalized;
+      const dir = parts.join("/");
+      const fullText = entry.projectName ? `${entry.projectName}/${normalized}` : normalized;
+      const dirWithProj = entry.projectName
+        ? dir
+          ? `${entry.projectName}/${dir}`
+          : entry.projectName
+        : dir;
+      const baseLower = base.toLowerCase();
+      const dotIdx = baseLower.lastIndexOf(".");
+      const baseStemLower = dotIdx > 0 ? baseLower.slice(0, dotIdx) : baseLower;
+      const fullLower = fullText.toLowerCase();
+      return {
+        entry,
+        base,
+        baseLower,
+        baseStemLower,
+        baseCompact: stripSeparators(baseStemLower),
+        dir: dirWithProj,
+        fullText,
+        fullLower,
+        fullCompact: stripSeparators(fullLower),
+        baseOffset: dirWithProj ? dirWithProj.length + 1 : 0,
+        isOpen: openSet.has(entry.absPath),
+        isActive: entry.absPath === activeTabPath,
+      };
+    });
+  }, [entries, openTabPaths, activeTabPath]);
 
   const { fileQuery, targetLine } = useMemo(() => {
-    const parts = input.split(":");
-    const lineNum = parts.length > 1 ? parseInt(parts[1], 10) : NaN;
+    const lineMatch = input.match(/^(.*?)(?:[:#](\d+))?$/);
+    const rawFile = (lineMatch?.[1] ?? input).trim();
+    const lineNum = lineMatch?.[2] ? parseInt(lineMatch[2], 10) : NaN;
     return {
-      fileQuery: parts[0].trim(),
+      fileQuery: rawFile,
       targetLine: Number.isFinite(lineNum) && lineNum > 0 ? lineNum : undefined,
     };
   }, [input]);
 
-  const filtered = useMemo(() => {
+  const filtered = useMemo<
+    { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[]
+  >(() => {
     if (!open) return [];
-    if (!fileQuery) return files.slice(0, 40);
-    const qLower = fileQuery.toLowerCase();
-    const matches: { f: string; score: number }[] = [];
-    for (let i = 0; i < indexedFiles.length; i++) {
-      const item = indexedFiles[i];
-      const score = fuzzyScoreLower(qLower, item.lower);
-      if (score >= 0) {
-        matches.push({ f: item.f, score });
+    if (!fileQuery) {
+      // Show open tabs first, then remaining workspace files
+      const openFirst: { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[] = [];
+      const rest: { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[] = [];
+      for (let i = 0; i < indexedEntries.length; i++) {
+        const it = indexedEntries[i];
+        if (it.isOpen) openFirst.push({ item: it });
+        else if (rest.length < 50) rest.push({ item: it });
+      }
+      return [...openFirst, ...rest].slice(0, 50);
+    }
+
+    const tokens = fileQuery.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return indexedEntries.slice(0, 50).map((item) => ({ item }));
+
+    const matches: {
+      item: IndexedEntry;
+      score: number;
+      baseHits: Set<number>;
+      dirHits: Set<number>;
+    }[] = [];
+
+    for (let i = 0; i < indexedEntries.length; i++) {
+      const item = indexedEntries[i];
+      const res = scoreEntry(tokens, item);
+      if (res) {
+        matches.push({ item, score: res.score, baseHits: res.baseHits, dirHits: res.dirHits });
       }
     }
+
     matches.sort((a, b) => b.score - a.score);
-    return matches.slice(0, 40).map((x) => x.f);
-  }, [open, files, indexedFiles, fileQuery]);
+    return matches.slice(0, 50);
+  }, [open, indexedEntries, fileQuery]);
 
   useEffect(() => {
     setSelectedIdx(0);
   }, [fileQuery]);
 
+  useEffect(() => {
+    const el = itemRefs.current[selectedIdx];
+    if (el) {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [selectedIdx]);
+
   if (!open) return null;
 
-  const toAbs = (relPath: string) => joinPath(rootPath, relPath);
-
-  const choose = (relPath: string) => {
-    onOpenFile(toAbs(relPath), targetLine);
+  const choose = (entry: QuickOpenEntry) => {
+    onOpenFile(entry.absPath, targetLine);
     onClose();
   };
 
@@ -107,9 +414,15 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setSelectedIdx((i) => Math.max(i - 1, 0));
+    } else if (e.key === "PageDown") {
+      e.preventDefault();
+      setSelectedIdx((i) => Math.min(i + 8, Math.max(0, filtered.length - 1)));
+    } else if (e.key === "PageUp") {
+      e.preventDefault();
+      setSelectedIdx((i) => Math.max(i - 8, 0));
     } else if (e.key === "Enter" && filtered[selectedIdx]) {
       e.preventDefault();
-      choose(filtered[selectedIdx]);
+      choose(filtered[selectedIdx].item.entry);
     }
   };
 
@@ -122,33 +435,56 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Goto Anything... (file name, or file:line)"
+          placeholder="Goto Anything... (vd: schema.rb, AuditLogTracker, admin audit, file:line)"
         />
         <div className="quick-open-list">
-          {filtered.map((relPath, idx) => {
-            const parts = splitPathSegments(relPath);
-            const base = parts.pop() || relPath;
-            const dir = parts.join("/");
-            const gitSt = gitFileMap[toAbs(relPath)];
+          {filtered.map((match, idx) => {
+            const { item } = match;
+            const gitSt = gitFileMap[item.entry.absPath];
             return (
               <div
-                key={relPath}
+                key={item.entry.absPath}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
                 className={`quick-open-item ${idx === selectedIdx ? "selected" : ""}`}
                 onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={() => choose(relPath)}
+                onClick={() => choose(item.entry)}
               >
-                <FileIcon name={base} size={14} />
-                <span className={`quick-open-base ${gitSt ? `git-${gitSt}` : ""}`}>{base}</span>
-                {dir && <span className="quick-open-dir">{dir}</span>}
+                <FileIcon name={item.base} size={14} />
+                <span className={`quick-open-base ${gitSt ? `git-${gitSt}` : ""}`}>
+                  {renderHighlighted(item.base, match.baseHits)}
+                </span>
+                {item.dir && (
+                  <span className="quick-open-dir" title={item.fullText}>
+                    {renderHighlighted(item.dir, match.dirHits)}
+                  </span>
+                )}
+                {item.isOpen && <span className="quick-open-tag">Open</span>}
                 {gitSt && (
                   <span className={`tree-git-badge ${gitSt}`}>
-                    {gitSt === "staged" ? "S" : gitSt === "untracked" ? "U" : gitSt === "deleted" ? "D" : "M"}
+                    {gitSt === "staged"
+                      ? "S"
+                      : gitSt === "untracked"
+                        ? "U"
+                        : gitSt === "deleted"
+                          ? "D"
+                          : "M"}
                   </span>
                 )}
               </div>
             );
           })}
-          {filtered.length === 0 && <div className="quick-open-empty">No matching files</div>}
+          {filtered.length === 0 && (
+            <div className="quick-open-empty">No matching files</div>
+          )}
+        </div>
+        <div className="quick-open-footer">
+          <span>
+            {entries.length.toLocaleString()} files indexed
+            {targetLine ? ` • Jump to line ${targetLine}` : ""}
+          </span>
+          <span>↑↓ navigate • Enter open • :line</span>
         </div>
       </div>
     </div>
