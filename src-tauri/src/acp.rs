@@ -1887,13 +1887,38 @@ fn replay_codex_turns(app: &AppHandle, session_id: &str, turns: &[Value]) {
     }
 }
 
+fn prewarm_agy_control_worker(
+    app: AppHandle,
+    workspace_dir: String,
+    auto_approve: bool,
+    agy_control_worker: Arc<Mutex<Option<Arc<AgyWorker>>>>,
+) {
+    tokio::spawn(async move {
+        {
+            let guard = agy_control_worker.lock().await;
+            if guard.as_ref().map(|w| !w.closed.load(Ordering::SeqCst)).unwrap_or(false) {
+                return;
+            }
+        }
+        if let Ok((w, _, _)) = AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await {
+            let mut guard = agy_control_worker.lock().await;
+            if guard.as_ref().map(|existing| !existing.closed.load(Ordering::SeqCst)).unwrap_or(false) {
+                drop(guard);
+                w.kill_async().await;
+            } else {
+                *guard = Some(w);
+            }
+        }
+    });
+}
+
 async fn start_antigravity_acp(
     app: AppHandle,
     workspace_dir: String,
     auto_approve: bool,
 ) -> Result<(AcpProcess, AcpSessionInfo), String> {
     let (worker, agent_name, agent_version) =
-        AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
+        AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None).await?;
 
     let sess_res = match worker
         .request(
@@ -1919,6 +1944,14 @@ async fn start_antigravity_acp(
         worker.set_session_tag(info.session_id.clone()).await;
         let mut map = agy_workers.lock().await;
         map.insert(info.session_id.clone(), worker);
+        drop(map);
+        // Pre-warm 1 spare worker in background so clicking '+' (New Thread) is instant (~15ms)
+        prewarm_agy_control_worker(
+            app,
+            workspace_dir.clone(),
+            auto_approve,
+            Arc::clone(&agy_control_worker),
+        );
     } else {
         let mut ctrl = agy_control_worker.lock().await;
         *ctrl = Some(worker);
@@ -2654,6 +2687,7 @@ pub async fn acp_new_session(
         account_email,
         thread_models,
         agy_workers,
+        agy_control_worker,
     ) = {
         let active_prov = *state.active_provider.lock().await;
         let ws_key = make_context_key(active_prov, &workspace_dir);
@@ -2681,6 +2715,7 @@ pub async fn acp_new_session(
             proc.account_email.clone(),
             Arc::clone(&proc.thread_models),
             Arc::clone(&proc.agy_workers),
+            Arc::clone(&proc.agy_control_worker),
         )
     };
 
@@ -2696,8 +2731,9 @@ pub async fn acp_new_session(
 
     let info = match provider {
         AgentProvider::Antigravity => {
-            // Fast path for in-place Clear Chat (Cmd+K / Eraser): reuse the idle worker process
-            // of the cleared session instead of spawning + initializing a brand-new OS process.
+            // Fast path 1 (Clear Chat): reuse the idle worker of the cleared session.
+            // Fast path 2 (New Parallel Thread): take the pre-warmed spare worker from agy_control_worker (~15ms vs ~1500ms cold spawn).
+            let mut took_spare = false;
             let recycled_worker = if let Some(ref old_sid) = reuse_sid {
                 let mut map = agy_workers.lock().await;
                 if map.get(old_sid).map(|w| w.is_idle()).unwrap_or(false) {
@@ -2706,7 +2742,13 @@ pub async fn acp_new_session(
                     None
                 }
             } else {
-                None
+                let mut ctrl = agy_control_worker.lock().await;
+                if ctrl.as_ref().map(|w| w.is_idle()).unwrap_or(false) {
+                    took_spare = true;
+                    ctrl.take()
+                } else {
+                    None
+                }
             };
 
             let (worker, w_name, w_ver, sess_res) = if let Some(w) = recycled_worker {
@@ -2724,7 +2766,7 @@ pub async fn acp_new_session(
                     Err(_) => {
                         w.kill_async().await;
                         let (fresh, wn, wv) =
-                            AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
+                            AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None).await?;
                         let v = match fresh
                             .request(
                                 "session/new",
@@ -2748,7 +2790,7 @@ pub async fn acp_new_session(
                 // Spawn a dedicated agy acp worker process for every parallel thread so multiple
                 // threads execute concurrently without blocking each other (just like Antigravity).
                 let (fresh, wn, wv) =
-                    AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await?;
+                    AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None).await?;
                 let v = match fresh
                     .request(
                         "session/new",
@@ -2767,6 +2809,15 @@ pub async fn acp_new_session(
                 };
                 (fresh, wn, wv, v)
             };
+
+            if took_spare {
+                prewarm_agy_control_worker(
+                    app.clone(),
+                    workspace_dir.clone(),
+                    auto_approve,
+                    Arc::clone(&agy_control_worker),
+                );
+            }
 
             if let Some(ref old_sid) = reuse_sid {
                 let mut map = thread_models.lock().await;

@@ -2353,17 +2353,20 @@ body,
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
-  width: 265px;
+  width: 288px;
   background: var(--bg-sidebar);
   border: 1px solid var(--border-light);
-  border-radius: 8px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56);
   overflow: hidden;
   z-index: 60;
 }
 
 .model-popover-header {
-  padding: 7px 10px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 11px 6px;
   font-size: 10.5px;
   font-weight: 700;
   text-transform: uppercase;
@@ -2372,10 +2375,18 @@ body,
   border-bottom: 1px solid var(--border);
 }
 
+.model-popover-hint {
+  font-weight: 500;
+  font-size: 10px;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.7;
+}
+
 .model-popover-list {
-  max-height: 260px;
+  max-height: 300px;
   overflow-y: auto;
-  padding: 4px;
+  padding: 5px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -2389,12 +2400,13 @@ body,
   width: 100%;
   padding: 6px 8px;
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text);
   font-size: 12px;
   text-align: left;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .model-option:hover {
@@ -2402,9 +2414,30 @@ body,
 }
 
 .model-option.selected {
-  background: var(--bg-active);
+  background: rgba(255, 255, 255, 0.07);
   color: #ffffff;
   font-weight: 500;
+}
+
+.model-option-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.model-active-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.model-active-dot.on {
+  background: var(--accent-strong);
+  box-shadow: 0 0 6px rgba(255, 138, 76, 0.75);
 }
 
 .model-option-name {
@@ -2421,11 +2454,19 @@ body,
 .model-group {
   display: flex;
   flex-direction: column;
-  border-radius: 5px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .model-group.expanded {
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(255, 255, 255, 0.035);
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.model-group-header.is-active-group {
+  color: #ffffff;
+  font-weight: 500;
 }
 
 .model-group-right {
@@ -2438,49 +2479,62 @@ body,
 .model-variant-badge {
   font-size: 10px;
   font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 138, 76, 0.18);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 138, 76, 0.16);
   color: var(--accent-strong);
 }
 
 .model-group-chevron {
   color: var(--text-muted);
   flex-shrink: 0;
+  opacity: 0.75;
 }
 
-.model-sub-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 3px 8px 7px 14px;
+.model-seg-wrap {
+  padding: 2px 8px 8px 18px;
 }
 
-.model-sub-pill {
+.model-seg-track {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.model-seg-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 22px;
-  padding: 0 8px;
-  border-radius: 4px;
-  border: 1px solid var(--border-light);
-  background: var(--bg-elevated);
+  padding: 0 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
   color: var(--text-muted);
   font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
-  transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
 }
 
-.model-sub-pill:hover {
-  background: var(--bg-hover);
+.model-seg-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
   color: var(--text);
 }
 
-.model-sub-pill.selected {
-  background: rgba(255, 138, 76, 0.2);
-  border-color: var(--accent-strong);
-  color: #ffffff;
-  font-weight: 600;
+.model-seg-btn.selected {
+  background: var(--accent-strong);
+  color: #16181d;
+  font-weight: 700;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
 /* Sleek Sublime-style In-File Find & Replace Panel (Cmd+F) */

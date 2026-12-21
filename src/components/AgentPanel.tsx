@@ -2102,7 +2102,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   };
 
-  // Start a new parallel thread even while other threads are running
+  // Start a new parallel thread even while other threads are running (0ms optimistic tab + warm backend worker)
   const handleNewSession = async () => {
     const targetDir = workspaceDir || activeThread?.workspaceDir || "";
     if (!targetDir || status !== "ready") return;
@@ -2110,44 +2110,82 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const preferredModel =
       currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
     setHistoryOpen(false);
-    try {
-      let info;
-      if (activeThread?.workspaceDir && targetDir !== activeThread.workspaceDir) {
-        const started = await acpStart(
-          targetDir,
-          autoApprove,
-          provider,
-          false,
-          preferredModel || null
-        );
-        if (activeContextKeyRef.current !== ctxKey) return;
-        info = threadsByIdRef.current[started.sessionId]
-          ? await acpNewSession(targetDir, preferredModel || null)
-          : started;
-      } else {
-        info = await acpNewSession(targetDir, preferredModel || null);
+    setGlobalError(null);
+
+    // 1) Instant optimistic tab creation (0ms perceived latency)
+    const tempId = `new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticThread = createEmptyThread(
+      tempId,
+      preferredModel || defaultModelIdRef.current,
+      "New thread",
+      `Started new ${providerLabel} thread • ${pathBasename(targetDir)}.`,
+      targetDir
+    );
+    setThreadsById((prev) => ({ ...prev, [tempId]: optimisticThread }));
+    ensureOpenTab(tempId);
+    setCurrentSessionId(tempId);
+    activeSessionIdRef.current = tempId;
+    setSavedThreadId(targetDir, provider, null);
+    scheduleFocusTextarea();
+
+    // 2) Provision backend session asynchronously (fast ~15ms via pre-warmed spare worker)
+    const initPromise = (async (): Promise<string | null> => {
+      try {
+        let info;
+        if (activeThread?.workspaceDir && targetDir !== activeThread.workspaceDir) {
+          const started = await acpStart(
+            targetDir,
+            autoApprove,
+            provider,
+            false,
+            preferredModel || null
+          );
+          if (activeContextKeyRef.current !== ctxKey) return null;
+          info = threadsByIdRef.current[started.sessionId]
+            ? await acpNewSession(targetDir, preferredModel || null)
+            : started;
+        } else {
+          info = await acpNewSession(targetDir, preferredModel || null);
+        }
+        if (activeContextKeyRef.current !== ctxKey) return info.sessionId;
+        if (info.models.length > 0) setModels(info.models);
+        const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
+
+        setThreadsById((prev) => {
+          const next = { ...prev };
+          const curTemp = next[tempId] || optimisticThread;
+          delete next[tempId];
+          next[info.sessionId] = {
+            ...curTemp,
+            sessionId: info.sessionId,
+            modelId: nextModel,
+          };
+          return next;
+        });
+        setOpenThreadIds((prev) => {
+          if (prev.includes(tempId)) {
+            return prev.map((id) => (id === tempId ? info.sessionId : id));
+          }
+          return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
+        });
+        if (activeSessionIdRef.current === tempId) {
+          setCurrentSessionId(info.sessionId);
+          activeSessionIdRef.current = info.sessionId;
+        }
+        void fetchSessions(targetDir, ctxKey);
+        return info.sessionId;
+      } catch (err) {
+        if (activeContextKeyRef.current === ctxKey) {
+          setGlobalError(String(err));
+        }
+        return null;
+      } finally {
+        delete pendingClearPromiseRef.current[tempId];
       }
-      if (activeContextKeyRef.current !== ctxKey) return;
-      if (info.models.length > 0) setModels(info.models);
-      const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
-      const newThread = createEmptyThread(
-        info.sessionId,
-        nextModel,
-        "New thread",
-        `Started new ${providerLabel} thread • ${pathBasename(targetDir)}.`,
-        targetDir
-      );
-      setThreadsById((prev) => ({ ...prev, [info.sessionId]: newThread }));
-      ensureOpenTab(info.sessionId);
-      setCurrentSessionId(info.sessionId);
-      activeSessionIdRef.current = info.sessionId;
-      setSavedThreadId(targetDir, provider, null);
-      scheduleFocusTextarea();
-      void fetchSessions(targetDir, ctxKey);
-    } catch (err) {
-      if (activeContextKeyRef.current !== ctxKey) return;
-      setGlobalError(String(err));
-    }
+    })();
+
+    pendingClearPromiseRef.current[tempId] = initPromise;
+    await initPromise;
   };
 
   // Clear current chat tab in-place: instant optimistic UI reset + reuse idle worker in background (Cmd+K / Ctrl+K)
@@ -2219,9 +2257,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           void acpCancel(oldSessionId).catch(() => {});
         }
 
-        const reuseId = !wasStreaming && oldSessionId && !oldSessionId.startsWith("clearing-")
-          ? oldSessionId
-          : null;
+        const reuseId =
+          !wasStreaming &&
+          oldSessionId &&
+          !oldSessionId.startsWith("clearing-") &&
+          !oldSessionId.startsWith("new-")
+            ? oldSessionId
+            : null;
 
         let info;
         if (oldThread?.workspaceDir && targetDir !== oldThread.workspaceDir) {
@@ -3179,7 +3221,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
                 {modelMenuOpen && models.length > 0 && (
                   <div className="model-popover">
-                    <div className="model-popover-header">Model</div>
+                    <div className="model-popover-header">
+                      <span>Model</span>
+                      <span className="model-popover-hint">Thinking level</span>
+                    </div>
                     <div className="model-popover-list">
                       {modelGroups.map((group) => {
                         if (group.items.length === 1) {
@@ -3192,7 +3237,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               className={`model-option ${isSelected ? "selected" : ""}`}
                               onClick={() => handleModelChange(m.modelId)}
                             >
-                              <span className="model-option-name">{m.name}</span>
+                              <span className="model-option-left">
+                                <span className={`model-active-dot ${isSelected ? "on" : ""}`} />
+                                <span className="model-option-name">{m.name}</span>
+                              </span>
                               {isSelected && <Check size={12} className="model-option-check" />}
                             </button>
                           );
@@ -3208,14 +3256,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                           >
                             <button
                               type="button"
-                              className={`model-option model-group-header ${selectedItem ? "selected" : ""}`}
+                              className={`model-option model-group-header ${selectedItem ? "is-active-group" : ""}`}
                               onClick={() =>
                                 setExpandedModelGroup((prev) =>
                                   prev === group.baseName ? null : group.baseName
                                 )
                               }
                             >
-                              <span className="model-option-name">{group.baseName}</span>
+                              <span className="model-option-left">
+                                <span className={`model-active-dot ${selectedItem ? "on" : ""}`} />
+                                <span className="model-option-name">{group.baseName}</span>
+                              </span>
                               <span className="model-group-right">
                                 {selectedItem && (
                                   <span className="model-variant-badge">
@@ -3230,21 +3281,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               </span>
                             </button>
                             {isExpanded && (
-                              <div className="model-sub-list">
-                                {group.items.map(({ model: m, variant }) => {
-                                  const isSelected = m.modelId === currentModelId;
-                                  return (
-                                    <button
-                                      key={m.modelId}
-                                      type="button"
-                                      className={`model-sub-pill ${isSelected ? "selected" : ""}`}
-                                      onClick={() => handleModelChange(m.modelId)}
-                                      title={m.name}
-                                    >
-                                      <span>{variant || m.name}</span>
-                                    </button>
-                                  );
-                                })}
+                              <div className="model-seg-wrap">
+                                <div className="model-seg-track">
+                                  {group.items.map(({ model: m, variant }) => {
+                                    const isSelected = m.modelId === currentModelId;
+                                    const shortLabel =
+                                      variant.toLowerCase() === "medium"
+                                        ? "Med"
+                                        : variant || m.name;
+                                    return (
+                                      <button
+                                        key={m.modelId}
+                                        type="button"
+                                        className={`model-seg-btn ${isSelected ? "selected" : ""}`}
+                                        onClick={() => handleModelChange(m.modelId)}
+                                        title={m.name}
+                                      >
+                                        {shortLabel}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                               </div>
                             )}
                           </div>
