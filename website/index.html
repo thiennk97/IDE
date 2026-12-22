@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MatchBoxIDE — I have a Sublime. I have an Antigravity.</title>
-  <meta name="description" content="MatchBoxIDE kết hợp tốc độ siêu nhẹ 19MB của Sublime Text với sức mạnh đa AI Agent (Antigravity, Codex, Claude). Build bằng Rust + Tauri 2 + CodeMirror 6." />
-  <meta property="og:title" content="MatchBoxIDE — Sublime Speed × Antigravity AI" />
-  <meta property="og:description" content="19 MB app. 0.4s khởi động. RAM nhẹ hơn 5×. Chạy song song Antigravity, Codex & Claude ngay trong IDE." />
+  <title>MatchBoxIDE — I have a Sublime, I have an Antigravity... Uh! MatchBoxIDE!</title>
+  <meta name="description" content="I have a Sublime (19MB, 0.4s). I have an Antigravity (AGY + Codex + Claude chạy đa luồng song song). Uh! MatchBoxIDE!" />
+  <meta property="og:title" content="MatchBoxIDE — Sublime + Antigravity = 🔥" />
+  <meta property="og:description" content="19 MB app. 0.4s khởi động. Chạy đa tab, đa AI Agent (Antigravity, Codex, Claude) song song không giật lag." />
   <meta property="og:image" content="/mb-logo-app.png" />
   <link rel="icon" type="image/png" href="/mb-logo-app.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -15,13 +15,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="ambient-bg" aria-hidden="true">
-    <div class="orb orb-1"></div>
-    <div class="orb orb-2"></div>
-    <div class="grid-overlay"></div>
-  </div>
-
-  <!-- Navbar -->
+  <!-- Navbar (solid opaque, zero backdrop-filter jank) -->
   <header class="nav-wrap">
     <nav class="nav container">
       <a href="#" class="nav-brand">
@@ -30,6 +24,7 @@
         <span class="nav-ver" id="nav-version">v0.1.0</span>
       </a>
       <div class="nav-links">
+        <a href="#multi-agent">Đa Agent &amp; Đa Tab</a>
         <a href="#benchmarks">Hiệu năng</a>
         <a href="#features">Tính năng</a>
         <a href="#download">Tải về</a>
@@ -43,169 +38,201 @@
   </header>
 
   <main>
-    <!-- Hero Section: PPAP Fusion Concept -->
-    <section class="hero container">
-      <div class="release-pill" id="release-pill">
-        <span class="pulse-dot"></span>
-        <span id="release-pill-text">Tauri 2 + Rust + Native Multi-Agent • Auto-Update Ready</span>
-      </div>
+    <!-- Hero Section: PIKOTARO PPAP Style -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <div class="release-pill">
+          <span class="pulse-dot"></span>
+          <span id="release-pill-text">Rust + Tauri 2 • 19 MB • Multi-Agent Parallel • Auto-Update</span>
+        </div>
 
-      <!-- Iconic "I have a Sublime, I have an Antigravity" Equation -->
-      <div class="fusion-strip" aria-label="Sublime plus Antigravity equals MatchBoxIDE">
-        <div class="fusion-card fusion-sublime">
-          <span class="fusion-tag">I have a</span>
-          <div class="fusion-name">
-            <span class="fusion-icon sublime-glyph">S</span>
-            <strong>Sublime</strong>
+        <!-- PIKOTARO PPAP Parody Stage -->
+        <div class="ppap-stage" id="ppap-stage">
+          <div class="ppap-stage-top">
+            <span class="ppap-badge">🎵 S-A-M-B — Pikotaro Dev Edition</span>
+            <button type="button" class="ppap-replay-btn" id="ppap-replay-btn">↻ Phát lại nhịp PPAP</button>
           </div>
-          <span class="fusion-sub">19 MB • 0.4s cold start</span>
-        </div>
 
-        <span class="fusion-op" aria-hidden="true">+</span>
-
-        <div class="fusion-card fusion-agy">
-          <span class="fusion-tag">I have an</span>
-          <div class="fusion-name">
-            <svg class="fusion-sparkle" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z"/></svg>
-            <strong>Antigravity</strong>
+          <div class="ppap-lyrics">
+            <div class="ppap-line active" data-step="0">
+              <span class="ppap-emoji">⚡</span>
+              <span class="ppap-say">I have a <strong class="hl-orange">Sublime</strong>...</span>
+              <span class="ppap-tag">19 MB • 0.4s mở app • không Electron</span>
+            </div>
+            <div class="ppap-line" data-step="1">
+              <span class="ppap-emoji">✦</span>
+              <span class="ppap-say">I have an <strong class="hl-blue">Antigravity</strong>...</span>
+              <span class="ppap-tag">AGY + Codex + Claude • đa luồng</span>
+            </div>
+            <div class="ppap-line ppap-punch" data-step="2">
+              <span class="ppap-emoji">🔥</span>
+              <span class="ppap-say"><em>Uh!</em> → <strong class="hl-fire">MatchBoxIDE!</strong></span>
+              <span class="ppap-tag">Sublime-Antigravity-MatchBox-IDE!</span>
+            </div>
+            <div class="ppap-line ppap-bonus" data-step="3">
+              <span class="ppap-emoji">💀</span>
+              <span class="ppap-say">19 MB + 3 AI Agents chạy song song → <em>Uh!</em> <strong>Tạm biệt 2 GB RAM Electron!</strong></span>
+            </div>
           </div>
-          <span class="fusion-sub">AGY • Codex • Claude</span>
         </div>
 
-        <span class="fusion-op fusion-eq" aria-hidden="true">→</span>
+        <h1 class="hero-title">
+          Mượt như <span class="text-gradient">Sublime</span>.<br />
+          Đa nhiệm AI như <span class="text-gradient-cool">Antigravity</span>.
+        </h1>
 
-        <div class="fusion-card fusion-result">
-          <span class="fusion-tag">Ugh!</span>
-          <div class="fusion-name">
-            <img src="/mb-logo-app.png" alt="" class="fusion-logo" />
-            <strong>MatchBoxIDE</strong>
+        <p class="hero-desc">
+          Không cần chọn giữa <strong>IDE nhẹ để code sướng tay</strong> và <strong>IDE AI nặng quạt kêu như máy bay</strong>.
+          <strong>MatchBoxIDE</strong> build bằng <strong>Rust + Tauri 2</strong>, nặng vỏn vẹn <strong>19 MB</strong>,
+          nhưng gánh gọn <strong>nhiều tab AI Agent chạy song song cùng lúc</strong> (Antigravity, Codex, Claude) trên nhiều project.
+        </p>
+
+        <div class="hero-cta">
+          <a href="#download" class="btn btn-lg btn-primary" id="hero-download-btn">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span id="hero-download-label">Tải xuống miễn phí</span>
+          </a>
+          <a href="#multi-agent" class="btn btn-lg btn-ghost">
+            <span>Xem chế độ Đa Agent Song Song</span>
+            <span aria-hidden="true">↓</span>
+          </a>
+        </div>
+
+        <div class="hero-stats">
+          <div class="stat-item">
+            <span class="stat-val">19 MB</span>
+            <span class="stat-lbl">Nhẹ hơn 22× VS Code / AGY</span>
           </div>
-          <span class="fusion-sub">Nhẹ như lông • Thông minh như hổ</span>
+          <div class="stat-divider"></div>
+          <div class="stat-item">
+            <span class="stat-val">0.4s</span>
+            <span class="stat-lbl">Khởi động lạnh tức thì</span>
+          </div>
+          <div class="stat-divider"></div>
+          <div class="stat-item">
+            <span class="stat-val">3 AI × N Tabs</span>
+            <span class="stat-lbl">AGY • Codex • Claude song song</span>
+          </div>
+          <div class="stat-divider"></div>
+          <div class="stat-item">
+            <span class="stat-val">15 ms</span>
+            <span class="stat-lbl">Mở thread AI mới (pre-warmed)</span>
+          </div>
         </div>
       </div>
+    </section>
 
-      <h1 class="hero-title">
-        Tốc độ <span class="text-gradient">Sublime Text</span>.<br />
-        Não AI của <span class="text-gradient-cool">Antigravity</span>.
-      </h1>
-
-      <p class="hero-desc">
-        Bỏ qua lớp Electron nặng nề ngốn 2 GB RAM. <strong>MatchBoxIDE</strong> được viết bằng
-        <strong>Rust + Tauri 2</strong>, chỉ nặng <strong>19 MB</strong>, khởi động dưới <strong>0.5 giây</strong>
-        và chạy song song nhiều luồng AI Agent (<strong>Antigravity, Codex, Claude</strong>) ngay trong 1 cửa sổ duy nhất.
-      </p>
-
-      <div class="hero-cta">
-        <a href="#download" class="btn btn-lg btn-primary" id="hero-download-btn">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span id="hero-download-label">Tải xuống miễn phí</span>
-        </a>
-        <a href="#benchmarks" class="btn btn-lg btn-ghost">
-          <span>Xem so sánh hiệu năng</span>
-          <span aria-hidden="true">↓</span>
-        </a>
+    <!-- SPOTLIGHT SECTION: Multi-Agent & Multi-Tab Parallel Execution -->
+    <section class="section container" id="multi-agent">
+      <div class="section-head">
+        <span class="section-kicker">VŨ KHÍ TỐI THƯỢNG — ĐA AGENT &amp; ĐA TAB SONG SONG</span>
+        <h2>1 cửa sổ. 3 bộ não AI. Chạy song song không chờ nhau.</h2>
+        <p>Giao cho Antigravity sửa backend, bật tab 2 cho Claude review PR, bật tab 3 cho Codex viết RSpec — tất cả chạy đồng thời trên worker độc lập, đổi project hay đổi provider vẫn chạy nền bình thường.</p>
       </div>
 
-      <div class="hero-stats">
-        <div class="stat-item">
-          <span class="stat-val">19 MB</span>
-          <span class="stat-lbl">Dung lượng app (nhẹ hơn 22×)</span>
-        </div>
-        <div class="stat-divider"></div>
-        <div class="stat-item">
-          <span class="stat-val">0.4s</span>
-          <span class="stat-lbl">Khởi động lạnh tức thì</span>
-        </div>
-        <div class="stat-divider"></div>
-        <div class="stat-item">
-          <span class="stat-val">~308 MB</span>
-          <span class="stat-lbl">RAM nền (ít hơn 4–6×)</span>
-        </div>
-        <div class="stat-divider"></div>
-        <div class="stat-item">
-          <span class="stat-val">15 ms</span>
-          <span class="stat-lbl">Mở thread AI mới song song</span>
-        </div>
-      </div>
-
-      <!-- Sleek Live IDE Mockup Preview -->
-      <div class="ide-mockup">
-        <div class="mock-topbar">
+      <!-- Interactive Multi-Agent / Multi-Tab Workspace Preview -->
+      <div class="spotlight-shell">
+        <div class="spot-topbar">
           <div class="mock-traffic">
             <i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i>
           </div>
-          <div class="mock-brand">
-            <img src="/mb-logo-app.png" alt="" />
-            <span>MatchBoxIDE</span>
-            <span class="mock-pill">mb-web-app</span>
+          <div class="spot-projects">
+            <span class="spot-proj active">mb-web-app</span>
+            <span class="spot-proj">MatchBoxIDE</span>
+            <span class="spot-proj">mb-prod-data</span>
           </div>
-          <div class="mock-right-pills">
-            <span class="mock-update-pill">↑ Auto-Update Ready</span>
-            <span class="mock-pill subtle">main • 3 modified</span>
+          <div class="spot-status-pills">
+            <span class="spot-running-badge"><i class="sparkle-glyph">✦</i> 3 Agents Running</span>
+            <span class="spot-kbd-pill">⌘K Clear tại chỗ</span>
           </div>
         </div>
-        <div class="mock-body">
-          <aside class="mock-sidebar">
-            <div class="mock-side-head">EXPLORER</div>
-            <div class="mock-tree-item folder">▾ app/models</div>
-            <div class="mock-tree-item active"><span class="rb-dot"></span> audit_log_tracker.rb <em class="git-m">M</em></div>
-            <div class="mock-tree-item"><span class="rb-dot"></span> user.rb</div>
-            <div class="mock-tree-item folder">▾ db</div>
-            <div class="mock-tree-item"><span class="rb-dot"></span> schema.rb</div>
-            <div class="mock-tree-item folder">▾ src-tauri/src</div>
-            <div class="mock-tree-item"><span class="rs-dot"></span> acp.rs <em class="git-m">M</em></div>
-            <div class="mock-tree-item"><span class="rs-dot"></span> fs_ops.rs</div>
-          </aside>
-          <div class="mock-editor">
-            <div class="mock-tabs">
-              <div class="mock-tab active">audit_log_tracker.rb</div>
-              <div class="mock-tab">schema.rb</div>
-              <div class="mock-tab">acp.rs</div>
+
+        <div class="spot-grid">
+          <!-- Left: Multi-Provider Switcher & Parallel Thread Cards -->
+          <div class="spot-left">
+            <div class="spot-provider-bar" role="tablist" aria-label="AI Providers">
+              <button type="button" class="prov-tab active" data-provider="antigravity">
+                <span>✦ Antigravity</span>
+                <em class="prov-count">2 running</em>
+              </button>
+              <button type="button" class="prov-tab" data-provider="claude">
+                <span>🤖 Claude</span>
+                <em class="prov-count">1 running</em>
+              </button>
+              <button type="button" class="prov-tab" data-provider="codex">
+                <span>⌘ Codex</span>
+                <em class="prov-count done">Done</em>
+              </button>
             </div>
-            <pre class="mock-code"><code><span class="ln"> 1</span><span class="kw">module</span> <span class="ty">Api::Admin::Utils</span>
-<span class="ln"> 2</span>  <span class="kw">class</span> <span class="ty">AuditLogTracker</span>
-<span class="ln"> 3</span>    <span class="cm"># Git gutter diff peek + 1-click revert hunk</span>
-<span class="ln add"> 4</span>    <span class="kw">def</span> <span class="fn">track!</span>(actor:, action:, target:)
-<span class="ln add"> 5</span>      <span class="ty">AuditLog</span>.<span class="fn">create!</span>(actor:, action:, target:)
-<span class="ln"> 6</span>    <span class="kw">end</span>
-<span class="ln"> 7</span>  <span class="kw">end</span>
-<span class="ln"> 8</span><span class="kw">end</span></code></pre>
-            <div class="mock-quickopen">
-              <div class="mock-qo-input">⌘P  <span>AuditLogTracker</span><i class="caret"></i></div>
-              <div class="mock-qo-row active">
-                <strong><mark>audit</mark>_<mark>log</mark>_<mark>tracker</mark>.rb</strong>
-                <span>lib/api/admin/utils</span>
+
+            <!-- Thread Tab Strip inside Agent Panel -->
+            <div class="spot-thread-strip" id="spot-thread-strip">
+              <div class="spot-thread-tab active">
+                <span class="sparkle-glyph">✦</span>
+                <span>Fix N+1 AuditLog</span>
+                <span class="queue-pill">+1 queued</span>
               </div>
-              <div class="mock-qo-row">
-                <strong><mark>audit</mark>_<mark>log</mark>_<mark>tracker</mark>_spec.rb</strong>
-                <span>spec/lib/api/admin/utils</span>
+              <div class="spot-thread-tab">
+                <span class="sparkle-glyph">✦</span>
+                <span>Refactor Offer API</span>
+              </div>
+              <div class="spot-thread-tab done">
+                <span class="done-dot"></span>
+                <span>PR #418 Review</span>
+              </div>
+              <div class="spot-thread-plus" title="New Parallel Thread (0ms UI / 15ms warm worker)">+</div>
+            </div>
+
+            <!-- Dynamic Provider Preview Body -->
+            <div class="spot-chat-preview" id="spot-chat-preview">
+              <div class="spot-msg-user">Check `app/models/long_term_offer.rb:45` tối ưu query và chạy RSpec luôn giúp anh</div>
+              <div class="spot-msg-ai">
+                <div class="spot-tool ok">✓ Read app/models/long_term_offer.rb (L1-L120)</div>
+                <div class="spot-tool ok">✓ Edit app/models/long_term_offer.rb (+14 -9)</div>
+                <div class="spot-tool running"><span class="sparkle-glyph">✦</span> Running bundle exec rspec spec/models/long_term_offer_spec.rb...</div>
+                <p>Đang chạy test ở nền — anh có thể bấm <strong>+</strong> mở thêm tab khác hoặc nhảy sang <strong>Claude / Codex</strong> làm task khác mà không bị ngắt luồng này.</p>
+              </div>
+              <div class="spot-composer-bar">
+                <span class="spot-model-chip">✦ Gemini 4 Neon · <strong>High</strong></span>
+                <span class="spot-model-seg"><span>Low</span><span>Med</span><span class="on">High</span><span>XHigh</span></span>
               </div>
             </div>
           </div>
-          <aside class="mock-agent">
-            <div class="mock-agent-tabs">
-              <span class="active">✦ Antigravity</span>
-              <span>Codex</span>
-              <span>Claude</span>
-            </div>
-            <div class="mock-thread-bar">
-              <span class="active">Fix migration</span>
-              <span><i class="sparkle-spin">✦</i> Review PR</span>
-              <span class="plus">+</span>
-            </div>
-            <div class="mock-chat">
-              <div class="mock-msg user">Tối ưu lại query và check RSpec giúp anh</div>
-              <div class="mock-msg ai">
-                <div class="mock-tool">✓ Read audit_log_tracker.rb</div>
-                <div class="mock-tool running"><i class="sparkle-spin">✦</i> Running bundle exec rspec...</div>
-                <p>Đã tách preload tránh N+1 query, giảm từ 42 xuống 2 queries.</p>
+
+          <!-- Right: 4 Killer Multi-Tab / Multi-Agent Capabilities -->
+          <div class="spot-right">
+            <div class="spot-feature">
+              <div class="sf-num">01</div>
+              <div>
+                <h4>Đa luồng thật sự (Isolated Worker per Thread)</h4>
+                <p>Mỗi tab chat chạy 1 worker độc lập — tab 1 đang chạy RSpec / build, tab 2 vẫn sửa code, tab 3 vẫn review PR song song không bị block nhau.</p>
               </div>
             </div>
-            <div class="mock-model-bar">
-              <span class="mock-model-pill">✦ Gemini 4 Neon (High)</span>
-              <span class="mock-kbd">⌘K Clear</span>
+
+            <div class="spot-feature">
+              <div class="sf-num">02</div>
+              <div>
+                <h4>Đổi Provider &amp; Đổi Project không mất luồng</h4>
+                <p>Chuyển nóng giữa <strong>Antigravity ↔ Claude ↔ Codex</strong> hoặc đổi thư mục dự án: các thread đang chạy vẫn tiếp tục âm thầm ở nền, báo chấm xanh khi Done.</p>
+              </div>
             </div>
-          </aside>
+
+            <div class="spot-feature">
+              <div class="sf-num">03</div>
+              <div>
+                <h4>Tạo tab mới 0ms + Hàng đợi Follow-up</h4>
+                <p>Bấm <strong>+</strong> mở tab mới trong <strong>0ms</strong> (nhờ spare worker pre-warm ~15ms). Khi Agent đang gõ dở, vẫn xếp hàng prompt tiếp theo để tự chạy nối tiếp.</p>
+              </div>
+            </div>
+
+            <div class="spot-feature">
+              <div class="sf-num">04</div>
+              <div>
+                <h4><kbd>⌘K</kbd> Clear tại chỗ &amp; History thông minh</h4>
+                <p>Bấm <kbd>⌘K</kbd> để xóa trắng ngữ cảnh trên đúng tab hiện tại và bắt đầu session mới tinh — session cũ vẫn được lưu nguyên trong History (lọc <strong>Workspace / All</strong>).</p>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -214,12 +241,11 @@
     <section class="section container" id="benchmarks">
       <div class="section-head">
         <span class="section-kicker">HIỆU NĂNG THỰC TẾ TRÊN APPLE SILICON</span>
-        <h2>Bỏ xa các IDE Electron ở mọi chỉ số cốt lõi</h2>
+        <h2>Nhẹ như Sublime. Bỏ xa Electron ở mọi chỉ số.</h2>
         <p>Đo trực tiếp trên macOS Apple Silicon cùng workspace thực tế. Không Chromium cồng kềnh, không extension host ngốn pin.</p>
       </div>
 
       <div class="bench-grid">
-        <!-- Card 1: App Size -->
         <div class="bench-card">
           <div class="bench-card-head">
             <h3>Dung lượng cài đặt</h3>
@@ -228,20 +254,19 @@
           <div class="bench-bars">
             <div class="bar-row winner">
               <div class="bar-label"><span>MatchBoxIDE</span><strong>19 MB</strong></div>
-              <div class="bar-track"><div class="bar-fill" data-width="4.5"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width: 5%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>Antigravity IDE</span><strong>423 MB</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="96"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 96%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>VS Code</span><strong>440 MB</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="100"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 100%"></div></div>
             </div>
           </div>
         </div>
 
-        <!-- Card 2: Cold Start -->
         <div class="bench-card">
           <div class="bench-card-head">
             <h3>Tốc độ khởi động (Cold Start)</h3>
@@ -250,20 +275,19 @@
           <div class="bench-bars">
             <div class="bar-row winner">
               <div class="bar-label"><span>MatchBoxIDE</span><strong>0.4s</strong></div>
-              <div class="bar-track"><div class="bar-fill" data-width="10"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width: 10%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>VS Code</span><strong>2.2s</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="55"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 55%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>Antigravity IDE</span><strong>4.0s</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="100"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 100%"></div></div>
             </div>
           </div>
         </div>
 
-        <!-- Card 3: RAM Usage -->
         <div class="bench-card">
           <div class="bench-card-head">
             <h3>RAM tiêu thụ (1 Workspace)</h3>
@@ -272,36 +296,35 @@
           <div class="bench-bars">
             <div class="bar-row winner">
               <div class="bar-label"><span>MatchBoxIDE</span><strong>308 MB</strong></div>
-              <div class="bar-track"><div class="bar-fill" data-width="17"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width: 17%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>VS Code (+ Extensions)</span><strong>1,100 MB</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="61"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 61%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>Antigravity IDE</span><strong>1,800 MB</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="100"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 100%"></div></div>
             </div>
           </div>
         </div>
 
-        <!-- Card 4: New Thread Latency -->
         <div class="bench-card">
           <div class="bench-card-head">
             <h3>Tạo Thread AI mới (Pre-warmed)</h3>
-            <span class="bench-badge">0ms UI • 15ms Backend</span>
+            <span class="bench-badge">Nhanh hơn 100×</span>
           </div>
           <div class="bench-bars">
             <div class="bar-row winner">
               <div class="bar-label"><span>MatchBoxIDE (Spare Worker)</span><strong>15 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill" data-width="5"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width: 5%"></div></div>
             </div>
             <div class="bar-row">
               <div class="bar-label"><span>Cold Process Spawn</span><strong>1,500 ms</strong></div>
-              <div class="bar-track"><div class="bar-fill muted" data-width="100"></div></div>
+              <div class="bar-track"><div class="bar-fill muted" style="width: 100%"></div></div>
             </div>
           </div>
-          <p class="bench-note">Mở tab chat mới 0ms optimistic, tự động nuôi sẵn 1 spare worker nền để sẵn sàng nhận prompt tức thì.</p>
+          <p class="bench-note">Mở tab chat mới 0ms optimistic + tự nuôi sẵn spare worker trong nền.</p>
         </div>
       </div>
     </section>
@@ -310,51 +333,44 @@
     <section class="section container" id="features">
       <div class="section-head">
         <span class="section-kicker">TÍNH NĂNG ĐƯỢC MAY ĐO CHO DEV THỰC CHIẾN</span>
-        <h2>Mọi thứ anh cần. Không một thứ thừa thãi.</h2>
+        <h2>Đủ mọi đồ nghề xịn. Không một thứ thừa thãi.</h2>
       </div>
 
       <div class="bento-grid">
-        <article class="bento-card bento-wide">
-          <div class="bento-icon">✦</div>
-          <h3>3 AI Agent song song trong 1 cửa sổ</h3>
-          <p>Chuyển mượt giữa <strong>Antigravity (Gemini Neon / Helium / Carbon / Orchestrator)</strong>, <strong>OpenAI Codex</strong> và <strong>Anthropic Claude</strong>. Chạy nhiều thread đồng thời, giữ nguyên luồng chạy nền khi đổi project, và bấm <kbd>⌘K</kbd> clear tab tức thì mà vẫn lưu đầy đủ History.</p>
-          <div class="chip-row">
-            <span class="chip">Gemini 4 Neon / Helium</span>
-            <span class="chip">Orchestrator</span>
-            <span class="chip">Claude 5.5</span>
-            <span class="chip">OpenAI Codex</span>
-            <span class="chip">MCP &amp; Plugins Sync</span>
-          </div>
-        </article>
-
         <article class="bento-card">
           <div class="bento-icon">⌘P</div>
-          <h3>Goto Anything thông minh</h3>
-          <p>Bộ quét Rust tôn trọng <code>.gitignore</code> (80.000+ file), tìm xuyên nhiều project đang mở. Gõ <code>AuditLogTracker</code> ra ngay <code>audit_log_tracker.rb</code>, hỗ trợ multi-token <code>admin audit</code> và nhảy thẳng dòng <code>schema.rb:120</code>.</p>
+          <h3>Goto Anything siêu thông minh</h3>
+          <p>Quét Rust tôn trọng <code>.gitignore</code> (80k+ file), tìm xuyên mọi project đang mở. Gõ <code>AuditLogTracker</code> ra <code>audit_log_tracker.rb</code>, paste thẳng <code>app/models/long_term_offer.rb:45</code> hoặc <code>#L45</code> là nhảy đúng dòng.</p>
         </article>
 
         <article class="bento-card">
           <div class="bento-icon">⎇</div>
-          <h3>Git Gutter &amp; Merge Conflict chuẩn chỉ</h3>
-          <p>Xem inline diff ngay tại gutter + bấm Revert Hunk trong 1 click. Hiện Git Blame tại dòng trỏ chuột và giải quyết Merge Conflict trực quan (Accept Current / Incoming / Both).</p>
+          <h3>Git Gutter Peek &amp; Merge Conflict</h3>
+          <p>Xem inline diff ngay tại gutter + bấm Revert Hunk trong 1 click, Git Blame tại dòng trỏ chuột và giải quyết Merge Conflict trực quan (Accept Current / Incoming / Both).</p>
         </article>
 
         <article class="bento-card">
           <div class="bento-icon">⚡</div>
-          <h3>Rust Backend + Ripgrep + LSP + PTY</h3>
-          <p>Tìm toàn repo siêu tốc (<kbd>⌘⇧F</kbd>), Go-to-Definition (<kbd>F12</kbd> / <kbd>⌘Click</kbd>) với <code>ruby-lsp</code> &amp; <code>tsserver</code>, Split Editor (<kbd>⌘\</kbd>), Terminal xterm (<kbd>⌘`</kbd>), Markdown &amp; CSV Table preview.</p>
+          <h3>Ripgrep + LSP + Split + PTY</h3>
+          <p>Tìm toàn repo (<kbd>⌘⇧F</kbd>), Go-to-Definition (<kbd>F12</kbd> / <kbd>⌘Click</kbd>) với <code>ruby-lsp</code> &amp; <code>tsserver</code>, Split Editor (<kbd>⌘\</kbd>), Terminal xterm (<kbd>⌘`</kbd>), Markdown &amp; CSV Table preview.</p>
+        </article>
+
+        <article class="bento-card">
+          <div class="bento-icon">🗂</div>
+          <h3>Quản lý Tab &amp; Multi-Project</h3>
+          <p>Chuột phải đóng các tab khác / bên trái / bên phải / đã lưu, click chuột giữa đóng nhanh, tự cuộn tới tab active, mở nhiều repo song song trên cùng Sidebar.</p>
         </article>
 
         <article class="bento-card">
           <div class="bento-icon">🎨</div>
-          <h3>Hồn Sublime, Giao diện Native 1 dòng</h3>
-          <p>Gộp titlebar vào chung 1 dòng gọn gàng trên cả macOS &amp; Windows. Tích hợp sẵn bộ icon <strong>A File Icon</strong>, quản lý tab (Close Others / Left / Right / Saved), nhiều theme đẹp &amp; hỗ trợ import theme/icon pack riêng.</p>
+          <h3>Hồn Sublime, Titlebar 1 dòng Native</h3>
+          <p>Gộp titlebar 1 dòng gọn gàng trên cả macOS &amp; Windows, tích hợp sẵn <strong>A File Icon</strong>, hỗ trợ import thêm custom theme &amp; icon pack, đồng bộ MCP &amp; Plugins dùng chung 3 Agent.</p>
         </article>
 
         <article class="bento-card">
           <div class="bento-icon">↻</div>
-          <h3>Tự động kiểm tra &amp; Cập nhật ngay tại App</h3>
-          <p>Mỗi lần mở online, MatchBoxIDE tự kiểm tra phiên bản mới nhất từ GitHub Releases với chữ ký mật mã Ed25519 — chỉ cần bấm <strong>"Cập nhật &amp; Khởi động lại"</strong> là lên đời bản mới ngay tại chỗ.</p>
+          <h3>Tự động Check &amp; Update tại App</h3>
+          <p>Mở app online tự kiểm tra bản mới từ GitHub Releases với chữ ký Ed25519 — bấm <strong>"Cập nhật &amp; Khởi động lại"</strong> là tự tải, cài và mở lại bản mới trong vài giây.</p>
         </article>
       </div>
     </section>
@@ -377,18 +393,17 @@
         </div>
 
         <div class="download-cards">
-          <!-- macOS Card -->
           <div class="dl-card" id="dl-card-mac">
             <div class="dl-card-top">
               <div class="dl-os-icon"></div>
               <div>
                 <h3>macOS (Apple Silicon)</h3>
-                <span class="dl-sub">M1 / M2 / M3 / M4 • Universal .dmg</span>
+                <span class="dl-sub">M1 / M2 / M3 / M4 • .dmg</span>
               </div>
               <span class="dl-rec-tag" id="rec-mac" hidden>Máy của bạn</span>
             </div>
             <div class="dl-card-foot">
-              <span class="dl-size" id="mac-size">~7.2 MB</span>
+              <span class="dl-size" id="mac-size">~8.7 MB</span>
               <a
                 id="mac-download-link"
                 href="https://github.com/thiennk97/IDE/releases/latest"
@@ -399,7 +414,6 @@
             </div>
           </div>
 
-          <!-- Windows Card -->
           <div class="dl-card" id="dl-card-win">
             <div class="dl-card-top">
               <div class="dl-os-icon">⊞</div>
@@ -422,16 +436,14 @@
           </div>
         </div>
 
-        <!-- Release Notes (live from GitHub Releases) -->
         <div class="release-notes-box" id="release-notes-box" hidden>
           <div class="release-notes-title">Có gì mới ở phiên bản này:</div>
           <pre class="release-notes-content" id="release-notes-content"></pre>
         </div>
 
-        <!-- macOS Gatekeeper 1-click tip -->
         <div class="gatekeeper-tip">
           <div class="gk-text">
-            <strong>Lưu ý khi cài lần đầu trên macOS:</strong> Nếu macOS báo <em>"cannot be verified"</em> hoặc <em>"damaged"</em> (do app chưa notarized), chạy nhanh lệnh này trong Terminal:
+            <strong>Lưu ý khi cài lần đầu trên macOS:</strong> Nếu macOS báo <em>"cannot be verified"</em> hoặc <em>"damaged"</em>, chạy nhanh lệnh này trong Terminal:
           </div>
           <div class="gk-cmd-wrap">
             <code id="gk-cmd">xattr -cr /Applications/MatchBoxIDE.app</code>
@@ -445,11 +457,12 @@
   <footer class="footer container">
     <div class="footer-left">
       <img src="/mb-logo-app.png" alt="" />
-      <span><strong>MatchBoxIDE</strong> — Built with Rust, Tauri 2 &amp; CodeMirror 6.</span>
+      <span><strong>MatchBoxIDE</strong> — I have a Sublime, I have an Antigravity. Built with Rust &amp; Tauri 2.</span>
     </div>
     <div class="footer-right">
       <a href="https://github.com/thiennk97/IDE" target="_blank" rel="noopener">Source Code</a>
       <a href="https://github.com/thiennk97/IDE/releases" target="_blank" rel="noopener">Releases</a>
+      <a href="#multi-agent">Multi-Agent</a>
       <a href="#benchmarks">Benchmarks</a>
     </div>
   </footer>
