@@ -318,7 +318,7 @@ export default function App() {
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [themeName, setThemeName] = useState<EditorThemeName>(() => {
     const saved = safeGetStorage(THEME_STORAGE_KEY);
-    return isEditorThemeName(saved) ? saved : "mariana";
+    return isEditorThemeName(saved) ? saved : "daylight";
   });
   const [iconPackId, setIconPackId] = useState<string>(() => {
     const saved = safeGetStorage("matchbox_ide_icon_pack");
@@ -3422,7 +3422,7 @@ export default function App() {
               title="Switch Color Theme"
             >
               <Palette size={11} />
-              <span>{allThemes.find((t) => t.id === themeName)?.label || "Mariana"}</span>
+              <span>{allThemes.find((t) => t.id === themeName)?.label || "Daylight (Light)"}</span>
             </button>
 
             {themeMenuOpen && (

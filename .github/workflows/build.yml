@@ -46,11 +46,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           tagName: v__VERSION__
           releaseName: "MatchBoxIDE v__VERSION__"
-          releaseBody: "Cập nhật mới nhất cho MatchBoxIDE (macOS Apple Silicon & Windows 64-bit). Hỗ trợ tự động cập nhật trực tiếp trong app."
+          releaseBody: "MatchBoxIDE v__VERSION__ — Daylight Light theme mặc định, smart Cmd+P paste path/line, tối ưu tạo thread mới 15ms & tự động cập nhật trong app."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

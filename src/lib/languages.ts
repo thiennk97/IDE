@@ -28,6 +28,7 @@ import { lua } from "@codemirror/legacy-modes/mode/lua";
 import { perl } from "@codemirror/legacy-modes/mode/perl";
 
 export type BuiltinThemeName =
+  | "daylight"
   | "mariana"
   | "monokai"
   | "one-dark"
@@ -46,6 +47,7 @@ export interface EditorThemeOption {
 }
 
 export const EDITOR_THEMES: EditorThemeOption[] = [
+  { id: "daylight", label: "Daylight (Light)", swatches: ["#ffffff", "#e85d04", "#0969da"] },
   { id: "mariana", label: "Mariana", swatches: ["#303841", "#f9ae58", "#6699cc"] },
   { id: "monokai", label: "Monokai", swatches: ["#272822", "#a6e22e", "#f92672"] },
   { id: "one-dark", label: "One Dark Pro", swatches: ["#282c34", "#61afef", "#c678dd"] },
@@ -875,7 +877,56 @@ const marianaEditorTheme = createSublimeEditorTheme({
   indentGuideActive: "rgba(216, 222, 233, 0.28)",
 });
 
+// Crisp Daylight (Light) syntax highlight (Sublime Celeste / GitHub Light inspired)
+const daylightHighlight = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword], color: "#cf222e" },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.variableName), t.definition(t.propertyName)], color: "#6639ba" },
+    { tag: [t.typeName, t.className, t.namespace, t.annotation], color: "#953800", fontStyle: "italic" },
+    { tag: [t.propertyName], color: "#0550ae" },
+    { tag: [t.variableName, t.local(t.variableName)], color: "#1f2328" },
+    { tag: [t.special(t.variableName), t.self], color: "#cf222e", fontStyle: "italic" },
+    { tag: [t.atom], color: "#0550ae" },
+    { tag: [t.number, t.integer, t.float, t.bool, t.null, t.constant(t.name)], color: "#0550ae" },
+    { tag: [t.string, t.special(t.string), t.inserted], color: "#0a3069" },
+    { tag: [t.regexp, t.escape], color: "#116329" },
+    { tag: [t.operator, t.operatorKeyword, t.derefOperator, t.compareOperator, t.logicOperator], color: "#cf222e" },
+    { tag: [t.punctuation, t.separator, t.bracket, t.paren, t.brace, t.squareBracket], color: "#57606a" },
+    { tag: [t.comment, t.lineComment, t.blockComment], color: "#6e7781", fontStyle: "italic" },
+    { tag: [t.meta, t.processingInstruction], color: "#953800" },
+    { tag: [t.tagName], color: "#116329" },
+    { tag: [t.attributeName], color: "#0550ae" },
+    { tag: [t.attributeValue], color: "#0a3069" },
+    { tag: [t.labelName], color: "#0550ae" },
+    { tag: t.heading, fontWeight: "bold", color: "#0550ae" },
+    { tag: t.strong, fontWeight: "bold", color: "#1f2328" },
+    { tag: t.emphasis, fontStyle: "italic" },
+    { tag: t.link, color: "#0969da", textDecoration: "underline" },
+    { tag: t.deleted, color: "#cf222e" },
+    { tag: t.invalid, color: "#a40e26" },
+  ])
+);
+
+const daylightEditorTheme = createSublimeEditorTheme(
+  {
+    bg: "#ffffff",
+    fg: "#1f2328",
+    activeLine: "rgba(9, 105, 218, 0.055)",
+    selection: "rgba(9, 105, 218, 0.18)",
+    caret: "#e85d04",
+    gutterFg: "#8c959f",
+    gutterActiveFg: "#1f2328",
+    panelBg: "#f6f8fa",
+    border: "#d8dee4",
+    tooltipBg: "#ffffff",
+    indentGuide: "rgba(31, 35, 40, 0.09)",
+    indentGuideActive: "rgba(9, 105, 218, 0.28)",
+  },
+  false
+);
+
 const THEME_SINGLETONS: Record<BuiltinThemeName, [Extension, Extension]> = {
+  daylight: [daylightEditorTheme, daylightHighlight],
   monokai: [monokaiEditorTheme, monokaiHighlight],
   "one-dark": [oneDarkEditorTheme, oneDarkHighlight],
   "tokyo-night": [tokyoNightEditorTheme, tokyoNightHighlight],
@@ -963,7 +1014,7 @@ export function getSublimeThemeExtensions(
     const [baseTheme, highlight] = getOrBuildCustomThemePair(custom);
     return [baseTheme, highlight, getFontSizeTheme(fontSize)];
   }
-  const builtinKey = (isBuiltinThemeName(themeName) ? themeName : "mariana") as BuiltinThemeName;
+  const builtinKey = (isBuiltinThemeName(themeName) ? themeName : "daylight") as BuiltinThemeName;
   const [baseTheme, highlight] = THEME_SINGLETONS[builtinKey];
   return [baseTheme, highlight, getFontSizeTheme(fontSize)];
 }

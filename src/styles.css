@@ -1,5 +1,27 @@
-/* Sublime Text 4 Adaptive Theme — Mariana (default) & Monokai */
+/* Sublime Text 4 Adaptive Themes — Daylight (default) + Dark themes */
 :root,
+[data-theme="daylight"] {
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  --bg-chrome: #eef1f5;
+  --bg-tabbar: #e6eaf0;
+  --bg-sidebar: #f6f8fa;
+  --bg-editor: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-hover: #e5eaf1;
+  --bg-active: #dbe4f0;
+  --border: #d8dee4;
+  --border-light: #c8d1dc;
+  --text: #1f2328;
+  --text-muted: #59636e;
+  --accent: #d95b16;
+  --accent-strong: #e85d04;
+  --blue: #0969da;
+  --green: #1a7f37;
+  --cyan: #0e7490;
+  --red: #cf222e;
+  --yellow: #9a6700;
+}
+
 [data-theme="mariana"] {
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
   --bg-chrome: #232930;
@@ -3679,7 +3701,6 @@ body,
   font-size: 13.5px;
 }
 
-:root,
 [data-theme="mariana"] {
   --bg-editor: #282f37;
   --bg-sidebar: #222830;
@@ -3687,6 +3708,121 @@ body,
   --bg-tabbar: #1b2027;
   --text: #eef2f7;
   --text-muted: #98a6b8;
+}
+
+[data-theme="daylight"] {
+  --bg-editor: #ffffff;
+  --bg-sidebar: #f6f8fa;
+  --bg-chrome: #eef1f5;
+  --bg-tabbar: #e6eaf0;
+  --text: #1f2328;
+  --text-muted: #59636e;
+}
+
+/* Light theme (Daylight) high-contrast polish for hardcoded dark surfaces & white text */
+[data-theme="daylight"] .editor-tab {
+  border-right-color: rgba(31, 35, 40, 0.08);
+}
+
+[data-theme="daylight"] .editor-tab:hover {
+  background: rgba(31, 35, 40, 0.05) !important;
+}
+
+[data-theme="daylight"] .editor-tab.active {
+  color: #1f2328 !important;
+  background: #ffffff !important;
+}
+
+[data-theme="daylight"] .tab-close:hover,
+[data-theme="daylight"] .context-menu-item:hover,
+[data-theme="daylight"] .model-option.selected,
+[data-theme="daylight"] .model-group-header.is-active-group,
+[data-theme="daylight"] .history-scope-btn.active,
+[data-theme="daylight"] .provider-switch-btn.active,
+[data-theme="daylight"] .agent-thread-tab.active,
+[data-theme="daylight"] .theme-option.selected,
+[data-theme="daylight"] .topbar-btn.update-ready-btn:hover {
+  color: #1f2328;
+}
+
+[data-theme="daylight"] .model-option.selected,
+[data-theme="daylight"] .model-group.expanded {
+  background: rgba(9, 105, 218, 0.08);
+  border-color: rgba(9, 105, 218, 0.16);
+}
+
+[data-theme="daylight"] .model-seg-track {
+  background: rgba(31, 35, 40, 0.06);
+  border-color: rgba(31, 35, 40, 0.12);
+}
+
+[data-theme="daylight"] .model-seg-btn:hover {
+  background: rgba(31, 35, 40, 0.07);
+}
+
+[data-theme="daylight"] .model-seg-btn.selected {
+  color: #ffffff;
+}
+
+[data-theme="daylight"] .context-menu,
+[data-theme="daylight"] .model-popover,
+[data-theme="daylight"] .theme-popover,
+[data-theme="daylight"] .history-popover,
+[data-theme="daylight"] .quick-open-modal,
+[data-theme="daylight"] .update-modal {
+  box-shadow: 0 12px 32px rgba(31, 35, 40, 0.16);
+}
+
+[data-theme="daylight"] .modal-backdrop {
+  background: rgba(31, 35, 40, 0.28);
+}
+
+[data-theme="daylight"] .tree-icon.folder {
+  color: #0969da !important;
+}
+
+[data-theme="daylight"] .history-cwd-tag,
+[data-theme="daylight"] .quick-open-tag {
+  background: rgba(31, 35, 40, 0.07);
+}
+
+[data-theme="daylight"] .chat-msg.user .chat-bubble {
+  background: rgba(232, 93, 4, 0.1);
+  border-color: rgba(232, 93, 4, 0.26);
+  color: #1f2328;
+}
+
+[data-theme="daylight"] .chat-msg.assistant .chat-bubble {
+  background: #ffffff;
+  border-color: #d8dee4;
+  color: #1f2328;
+}
+
+[data-theme="daylight"] .md-code-block,
+[data-theme="daylight"] .md-pre {
+  background: #f6f8fa;
+  border-color: #d8dee4;
+  color: #1f2328;
+}
+
+[data-theme="daylight"] .update-state-box.ok {
+  color: #1a7f37;
+}
+
+[data-theme="daylight"] .update-state-box.err {
+  color: #cf222e;
+}
+
+[data-theme="daylight"] .update-primary-btn {
+  color: #ffffff;
+}
+
+[data-theme="daylight"] .welcome-btn {
+  color: #ffffff;
+}
+
+[data-theme="daylight"] ::-webkit-scrollbar-thumb {
+  background: rgba(31, 35, 40, 0.18);
 }
 
 [data-theme="monokai"] {
