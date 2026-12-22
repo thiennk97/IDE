@@ -9,8 +9,8 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "release": "tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
-    "release:mac": "tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
+    "release": "TAURI_SIGNING_PRIVATE_KEY=\"${TAURI_SIGNING_PRIVATE_KEY:-$HOME/.tauri/matchbox-ide.key}\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=\"${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}\" tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
+    "release:mac": "TAURI_SIGNING_PRIVATE_KEY=\"${TAURI_SIGNING_PRIVATE_KEY:-$HOME/.tauri/matchbox-ide.key}\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=\"${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}\" tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
     "release:win": "tauri build --bundles nsis"
   },
   "dependencies": {
@@ -36,6 +36,8 @@
     "@lezer/highlight": "^1.2.1",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "lucide-react": "^0.487.0",

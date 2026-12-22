@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch as relaunchApp } from "@tauri-apps/plugin-process";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -125,6 +129,11 @@ import { DiffViewer } from "./components/DiffViewer";
 import { QuickOpenModal, type QuickOpenEntry } from "./components/QuickOpenModal";
 import { AccountModal } from "./components/AccountModal";
 import { SetupModal } from "./components/SetupModal";
+import {
+  UpdateModal,
+  type AvailableUpdateInfo,
+  type UpdateStatus,
+} from "./components/UpdateModal";
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
 import { EditorPane, type CursorSelectionInfo } from "./components/EditorPane";
 import {
@@ -535,6 +544,15 @@ export default function App() {
   const quotaPopoverRef = useRef<HTMLDivElement>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [setupModalOpen, setSetupModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [updateInfo, setUpdateInfo] = useState<AvailableUpdateInfo | null>(null);
+  const [updateProgressPct, setUpdateProgressPct] = useState(0);
+  const [updateDownloadedBytes, setUpdateDownloadedBytes] = useState(0);
+  const [updateTotalBytes, setUpdateTotalBytes] = useState(0);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const pendingUpdateRef = useRef<Update | null>(null);
   const [depsList, setDepsList] = useState<DepStatus[]>([]);
   const [depsLoading, setDepsLoading] = useState(false);
   const [depsInstalling, setDepsInstalling] = useState(false);
@@ -1125,6 +1143,93 @@ export default function App() {
     });
     return () => window.cancelAnimationFrame(raf);
   }, [activeTabPath, tabs.length, diffView, showingFindResults]);
+
+  // Read app version & check for updates silently on startup (when online)
+  const checkForUpdates = useCallback(async (manual = false) => {
+    if (manual) {
+      setUpdateModalOpen(true);
+    }
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      if (manual) {
+        setUpdateStatus("error");
+        setUpdateError("Không có kết nối mạng để kiểm tra cập nhật.");
+      }
+      return;
+    }
+    setUpdateStatus("checking");
+    setUpdateError(null);
+    try {
+      const update = await checkAppUpdate();
+      if (update) {
+        pendingUpdateRef.current = update;
+        setUpdateInfo({
+          version: update.version,
+          date: update.date,
+          body: update.body,
+        });
+        setUpdateStatus("available");
+        if (!manual) {
+          showToast(`Có bản cập nhật MatchBoxIDE v${update.version}`);
+        }
+      } else {
+        pendingUpdateRef.current = null;
+        setUpdateInfo(null);
+        setUpdateStatus(manual ? "up-to-date" : "idle");
+      }
+    } catch (err) {
+      if (manual) {
+        setUpdateStatus("error");
+        setUpdateError(
+          `Chưa tìm thấy bản phát hành mới trên GitHub Releases (${String(err)}).`
+        );
+      } else {
+        setUpdateStatus("idle");
+      }
+    }
+  }, [showToast]);
+
+  const installPendingUpdate = useCallback(async () => {
+    const update = pendingUpdateRef.current;
+    if (!update) return;
+    setUpdateStatus("downloading");
+    setUpdateError(null);
+    setUpdateProgressPct(0);
+    setUpdateDownloadedBytes(0);
+    setUpdateTotalBytes(0);
+    try {
+      let downloaded = 0;
+      let total = 0;
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength || 0;
+          setUpdateTotalBytes(total);
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          setUpdateDownloadedBytes(downloaded);
+          if (total > 0) {
+            setUpdateProgressPct(Math.min(99, Math.round((downloaded / total) * 100)));
+          }
+        } else if (event.event === "Finished") {
+          setUpdateProgressPct(100);
+          setUpdateStatus("installing");
+        }
+      });
+      await relaunchApp();
+    } catch (err) {
+      setUpdateStatus("error");
+      setUpdateError(`Cập nhật thất bại: ${String(err)}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    void getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      void checkForUpdates(false);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [checkForUpdates]);
 
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
   const activeIsBinary = !activeTab || !!activeTab.isImageTab || !!activeTab.isMediaTab;
@@ -2248,6 +2353,13 @@ export default function App() {
         action: () => setSettingsModalOpen(true),
       },
       {
+        id: "check-updates",
+        category: "Preferences",
+        label: "Check for Updates (Kiểm tra phiên bản mới)",
+        keywords: "update upgrade version release",
+        action: () => void checkForUpdates(true),
+      },
+      {
         id: "open-setup",
         category: "Tools",
         label: "Open Tool Setup (rg, agy, codex, claude, LSP)",
@@ -2384,6 +2496,16 @@ export default function App() {
         />
 
         <div className="topbar-right">
+          {updateInfo && (
+            <button
+              className="topbar-btn update-ready-btn"
+              onClick={() => setUpdateModalOpen(true)}
+              title={`Có bản cập nhật mới MatchBoxIDE v${updateInfo.version} — bấm để cập nhật ngay`}
+            >
+              <ArrowUpCircle size={13} />
+              <span>Update v{updateInfo.version}</span>
+            </button>
+          )}
           {activeTab && activeTab.content !== activeTab.savedContent && (
             <button className="topbar-btn accent" onClick={saveActiveFile} title={`Save (${MOD_LABEL}+S)`}>
               <Save size={13} />
@@ -3269,6 +3391,22 @@ export default function App() {
 
         <div className="status-right">
           {toast && <span className="status-toast">{toast}</span>}
+          <button
+            type="button"
+            className={`status-btn status-version-btn ${updateInfo ? "has-update" : ""}`}
+            onClick={() => {
+              if (updateInfo) setUpdateModalOpen(true);
+              else void checkForUpdates(true);
+            }}
+            title={
+              updateInfo
+                ? `Có bản cập nhật v${updateInfo.version} — nhấn để cập nhật`
+                : `MatchBoxIDE v${appVersion} — nhấn để kiểm tra cập nhật`
+            }
+          >
+            {updateInfo && <ArrowUpCircle size={11} />}
+            <span>{updateInfo ? `v${appVersion} → v${updateInfo.version}` : `v${appVersion}`}</span>
+          </button>
           {activeTab && (
             <>
               <span className="status-item">
@@ -3378,6 +3516,20 @@ export default function App() {
           onAccountChanged={() => setAcpReconnectSeq((n) => n + 1)}
         />
       )}
+
+      <UpdateModal
+        open={updateModalOpen}
+        currentVersion={appVersion}
+        status={updateStatus}
+        updateInfo={updateInfo}
+        progressPct={updateProgressPct}
+        downloadedBytes={updateDownloadedBytes}
+        totalBytes={updateTotalBytes}
+        errorMsg={updateError}
+        onCheckNow={() => void checkForUpdates(true)}
+        onInstallNow={() => void installPendingUpdate()}
+        onClose={() => setUpdateModalOpen(false)}
+      />
 
       <SetupModal
         open={setupModalOpen}

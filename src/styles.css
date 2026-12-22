@@ -277,6 +277,215 @@ body,
   color: var(--accent);
 }
 
+.topbar-btn.update-ready-btn {
+  border-color: rgba(255, 138, 76, 0.7);
+  background: rgba(255, 138, 76, 0.16);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.topbar-btn.update-ready-btn:hover {
+  background: rgba(255, 138, 76, 0.28);
+  color: #ffffff;
+}
+
+.status-version-btn {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+
+.status-version-btn.has-update {
+  opacity: 1;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+/* Auto-Update Modal */
+.update-modal {
+  width: 460px;
+  max-width: 92vw;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.update-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.update-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.update-modal-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.update-ver-pill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.update-ver-pill.new {
+  background: rgba(255, 138, 76, 0.16);
+  border-color: rgba(255, 138, 76, 0.55);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.update-ver-arrow {
+  color: var(--text-muted);
+}
+
+.update-state-box {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.update-state-box.ok {
+  border-color: rgba(82, 196, 128, 0.35);
+  color: #8ee5ad;
+}
+
+.update-state-box.err {
+  border-color: rgba(236, 95, 103, 0.4);
+  color: #ff9aa1;
+}
+
+.update-notes-card {
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--bg-editor);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-notes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.update-notes-date {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.update-notes-text {
+  margin: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+}
+
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.update-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.update-progress-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #ff6b35, #ffad5c);
+  transition: width 0.18s ease;
+}
+
+.update-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.update-modal-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent-strong);
+  color: #16181d;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.update-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
 .topbar-btn kbd,
 .shortcut-grid kbd {
   font-family: var(--font-mono);
