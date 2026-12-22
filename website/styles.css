@@ -236,9 +236,11 @@ a {
   cursor: pointer;
 }
 
-.ppap-replay-btn:hover {
+.ppap-replay-btn:hover,
+.ppap-replay-btn.playing {
   border-color: var(--accent);
   color: var(--accent);
+  background: rgba(255, 138, 76, 0.14);
 }
 
 .ppap-lyrics {
@@ -416,6 +418,54 @@ a {
   margin: 0;
   color: var(--muted);
   font-size: 15px;
+}
+
+/* Clean 4-card Parallel Multi-Agent Grid */
+.parallel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.parallel-card {
+  padding: 22px;
+  border-radius: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.14s ease;
+}
+
+.parallel-card:hover {
+  border-color: rgba(255, 138, 76, 0.45);
+}
+
+.parallel-card .sf-num {
+  align-self: flex-start;
+  margin-bottom: 2px;
+}
+
+.parallel-card h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.parallel-card p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.parallel-card kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
 }
 
 /* Spotlight: Multi-Agent & Multi-Tab Parallel Shell */
@@ -1116,6 +1166,7 @@ a {
 }
 
 @media (max-width: 900px) {
+  .parallel-grid,
   .spot-grid,
   .bench-grid,
   .download-cards,

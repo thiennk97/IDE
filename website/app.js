@@ -21,10 +21,14 @@
   const notesBox = document.getElementById("release-notes-box");
   const notesContent = document.getElementById("release-notes-content");
 
-  // 1) PIKOTARO PPAP beat stepper
+  // 1) PIKOTARO PPAP beat stepper + Real Web Audio funky synth music!
   const ppapLines = Array.from(document.querySelectorAll(".ppap-line"));
+  const musicBtn = document.getElementById("ppap-music-btn");
   let ppapStep = 0;
   let ppapTimer = null;
+  let audioCtx = null;
+  let isPlayingMusic = false;
+  let beatStepTimer = null;
 
   function renderPpapStep(idx) {
     ppapLines.forEach((el, i) => {
@@ -32,133 +36,152 @@
     });
   }
 
-  function startPpapBeat() {
+  function startVisualCycle() {
     if (ppapTimer) clearInterval(ppapTimer);
-    ppapStep = 0;
-    renderPpapStep(0);
     ppapTimer = setInterval(() => {
+      if (isPlayingMusic) return;
       ppapStep = (ppapStep + 1) % ppapLines.length;
       renderPpapStep(ppapStep);
-    }, 1850);
+    }, 1900);
+  }
+
+  function playNote(ctx, freq, startTime, duration, type = "triangle", gainPeak = 0.14) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, startTime);
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.exponentialRampToValueAtTime(gainPeak, startTime + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(startTime);
+    osc.stop(startTime + duration + 0.02);
+  }
+
+  function playKick(ctx, startTime) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(140, startTime);
+    osc.frequency.exponentialRampToValueAtTime(38, startTime + 0.12);
+    gain.gain.setValueAtTime(0.28, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, startTime + 0.14);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(startTime);
+    osc.stop(startTime + 0.15);
+  }
+
+  function playHiHat(ctx, startTime) {
+    const bufferSize = Math.floor(ctx.sampleRate * 0.04);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "highpass";
+    filter.frequency.value = 6500;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.08, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, startTime + 0.038);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(startTime);
+  }
+
+  function stopPpapMusic() {
+    isPlayingMusic = false;
+    if (beatStepTimer) {
+      clearInterval(beatStepTimer);
+      beatStepTimer = null;
+    }
+    if (musicBtn) {
+      musicBtn.textContent = "🔊 Phát nhạc PPAP";
+      musicBtn.classList.remove("playing");
+    }
+  }
+
+  function startPpapMusic() {
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) return;
+    if (!audioCtx) audioCtx = new AudioCtor();
+    if (audioCtx.state === "suspended") void audioCtx.resume();
+
+    isPlayingMusic = true;
+    if (musicBtn) {
+      musicBtn.textContent = "⏹ Dừng nhạc";
+      musicBtn.classList.add("playing");
+    }
+
+    // 136 BPM funky PPAP-inspired electronic groove (32 sixteenth/eighth steps = 4 bars, 1 bar per lyric line)
+    const BPM = 136;
+    const stepMs = (60 / BPM / 2) * 1000; // 8th-note step (~220ms)
+    const bassLine = [
+      110, 0, 110, 130.8, 146.8, 0, 130.8, 110,
+      110, 0, 110, 130.8, 164.8, 0, 146.8, 130.8,
+      146.8, 0, 164.8, 0, 220, 196, 164.8, 146.8,
+      110, 130.8, 146.8, 164.8, 220, 0, 110, 0,
+    ];
+    const leadLine = [
+      440, 0, 523.3, 440, 587.3, 0, 523.3, 0,
+      440, 0, 523.3, 440, 659.3, 0, 587.3, 0,
+      784, 0, 659.3, 587.3, 880, 0, 784, 659.3,
+      587.3, 523.3, 440, 523.3, 880, 0, 440, 0,
+    ];
+
+    let step = 0;
+    const tick = () => {
+      if (!isPlayingMusic || !audioCtx) return;
+      const now = audioCtx.currentTime;
+      const i = step % 32;
+      const lyricIdx = Math.floor(i / 8);
+      renderPpapStep(lyricIdx);
+
+      // Four-on-the-floor kick + offbeat hi-hat
+      if (i % 2 === 0) playKick(audioCtx, now);
+      else playHiHat(audioCtx, now);
+
+      // Extra punch boom on "Bùm! -> MatchBoxIDE!"
+      if (i === 16 || i === 24) {
+        playNote(audioCtx, 880, now, 0.22, "sawtooth", 0.12);
+      }
+
+      if (bassLine[i] > 0) {
+        playNote(audioCtx, bassLine[i], now, 0.18, "sawtooth", 0.09);
+      }
+      if (leadLine[i] > 0) {
+        playNote(audioCtx, leadLine[i], now, 0.16, "square", 0.065);
+      }
+
+      step++;
+      // Auto-stop after 2 full loops (~14 seconds) so it never annoys the user
+      if (step >= 64) {
+        stopPpapMusic();
+      }
+    };
+
+    tick();
+    beatStepTimer = setInterval(tick, stepMs);
   }
 
   if (ppapLines.length > 0) {
-    startPpapBeat();
+    startVisualCycle();
     ppapLines.forEach((el, i) => {
       el.addEventListener("click", () => {
         ppapStep = i;
         renderPpapStep(i);
       });
     });
-    document.getElementById("ppap-replay-btn")?.addEventListener("click", startPpapBeat);
-  }
-
-  // 2) Interactive Multi-Agent Provider Switcher demo
-  const PROVIDER_DEMOS = {
-    antigravity: {
-      tabs: [
-        { label: "Fix N+1 AuditLog", running: true, active: true, queue: "+1 queued" },
-        { label: "Refactor Offer API", running: true },
-        { label: "PR #418 Review", done: true },
-      ],
-      user: "Check app/models/long_term_offer.rb:45 tối ưu query và chạy RSpec luôn giúp anh",
-      tools: [
-        { ok: true, text: "✓ Read app/models/long_term_offer.rb (L1-L120)" },
-        { ok: true, text: "✓ Edit app/models/long_term_offer.rb (+14 -9)" },
-        { running: true, text: "✦ Running bundle exec rspec spec/models/long_term_offer_spec.rb..." },
-      ],
-      reply:
-        "Đang chạy test ở nền — anh có thể bấm <strong>+</strong> mở thêm tab khác hoặc nhảy sang <strong>Claude / Codex</strong> làm task khác mà không bị ngắt luồng này.",
-      model: "✦ Gemini 4 Neon · <strong>High</strong>",
-      segs: ["Low", "Med", "High", "XHigh"],
-      activeSeg: 2,
-    },
-    claude: {
-      tabs: [
-        { label: "Review MR #892", running: true, active: true },
-        { label: "Draft Migration SQL", done: true },
-      ],
-      user: "Review kỹ security & edge case của nhánh feature/offer-v2 giúp anh",
-      tools: [
-        { ok: true, text: "✓ git diff origin/main...HEAD (14 files)" },
-        { running: true, text: "✦ Inspecting authorization checks in controllers..." },
-      ],
-      reply:
-        "Phát hiện 1 chỗ thiếu scope theo <code>corporation_id</code> ở <code>OffersController#update</code>. Đang tự viết RSpec verify case này song song với luồng Antigravity.",
-      model: "🤖 Claude Opus 5.5 · <strong>High</strong>",
-      segs: ["Low", "Med", "High"],
-      activeSeg: 2,
-    },
-    codex: {
-      tabs: [
-        { label: "Generate RSpec Suite", done: true, active: true },
-        { label: "RuboCop Auto-fix", done: true },
-      ],
-      user: "Viết đủ unit spec cho AuditLogTracker và chạy rubocop pass xanh",
-      tools: [
-        { ok: true, text: "✓ Created spec/lib/api/admin/utils/audit_log_tracker_spec.rb" },
-        { ok: true, text: "✓ rspec: 18 examples, 0 failures" },
-        { ok: true, text: "✓ rubocop: no offenses detected" },
-      ],
-      reply:
-        "Hoàn tất 18/18 test case và sạch RuboCop. Chấm xanh <strong>Done</strong> tự báo khi anh đang code ở tab Antigravity!",
-      model: "⌘ OpenAI Codex · <strong>Auto</strong>",
-      segs: ["Low", "Med", "High"],
-      activeSeg: 1,
-    },
-  };
-
-  const stripEl = document.getElementById("spot-thread-strip");
-  const chatEl = document.getElementById("spot-chat-preview");
-
-  function renderProviderDemo(key) {
-    const d = PROVIDER_DEMOS[key];
-    if (!d || !stripEl || !chatEl) return;
-
-    stripEl.innerHTML =
-      d.tabs
-        .map(
-          (t) =>
-            `<div class="spot-thread-tab ${t.active ? "active" : ""} ${t.done ? "done" : ""}">` +
-            (t.running
-              ? `<span class="sparkle-glyph">✦</span>`
-              : t.done
-                ? `<span class="done-dot"></span>`
-                : "") +
-            `<span>${t.label}</span>` +
-            (t.queue ? `<span class="queue-pill">${t.queue}</span>` : "") +
-            `</div>`
-        )
-        .join("") +
-      `<div class="spot-thread-plus" title="New Parallel Thread (0ms UI / 15ms warm worker)">+</div>`;
-
-    chatEl.innerHTML =
-      `<div class="spot-msg-user">${d.user}</div>` +
-      `<div class="spot-msg-ai">` +
-      d.tools
-        .map((tl) => `<div class="spot-tool ${tl.ok ? "ok" : "running"}">${tl.text}</div>`)
-        .join("") +
-      `<p>${d.reply}</p>` +
-      `</div>` +
-      `<div class="spot-composer-bar">` +
-      `<span class="spot-model-chip">${d.model}</span>` +
-      `<span class="spot-model-seg">` +
-      d.segs
-        .map((s, idx) => `<span class="${idx === d.activeSeg ? "on" : ""}">${s}</span>`)
-        .join("") +
-      `</span>` +
-      `</div>`;
-  }
-
-  document.querySelectorAll(".prov-tab[data-provider]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".prov-tab").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      renderProviderDemo(btn.getAttribute("data-provider"));
+    musicBtn?.addEventListener("click", () => {
+      if (isPlayingMusic) stopPpapMusic();
+      else startPpapMusic();
     });
-  });
+  }
 
-  // 3) Highlight visitor OS & bind live GitHub Release links
+  // 2) Highlight visitor OS & bind live GitHub Release links
   if (isMac) {
     document.getElementById("dl-card-mac")?.classList.add("recommended");
     const tag = document.getElementById("rec-mac");
@@ -224,7 +247,7 @@
       if (navVer) navVer.textContent = FALLBACK_VERSION;
     });
 
-  // 4) Copy buttons
+  // 3) Copy buttons
   document.querySelectorAll(".copy-btn[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const text = btn.getAttribute("data-copy") || "";
