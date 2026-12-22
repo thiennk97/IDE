@@ -292,9 +292,22 @@ a {
   font-weight: 700;
 }
 
+.hero-tagline {
+  margin: 0 0 14px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.hero-tagline em {
+  color: var(--accent);
+  font-style: italic;
+  font-weight: 700;
+}
+
 .hl-orange { color: #ffad5c; }
 .hl-blue { color: #7cc4ff; }
-.hl-fire { color: #ff7a45; font-size: 16px; }
+.hl-fire { color: #ff7a45; }
 
 .ppap-tag {
   margin-left: auto;
