@@ -29,9 +29,63 @@ interface IndexedEntry {
   fullText: string;
   fullLower: string;
   fullCompact: string;
+  absLower: string;
   baseOffset: number;
   isOpen: boolean;
   isActive: boolean;
+}
+
+/**
+ * Parses pasted paths & line numbers in all common formats:
+ * - app/models/long_term_offer.rb
+ * - app/models/long_term_offer.rb:45
+ * - app/models/long_term_offer.rb:45:12 (RSpec / RuboCop / tsc)
+ * - app/models/long_term_offer.rb#L45-L60 (GitHub / GitLab)
+ * - app/models/long_term_offer.rb(45,12)
+ * - ./app/models/long_term_offer.rb:45, `path`, "path", file:///abs/path
+ */
+function parseQuickOpenInput(rawInput: string): { fileQuery: string; targetLine?: number } {
+  let s = rawInput.trim();
+  if (!s) return { fileQuery: "" };
+
+  // Strip surrounding backticks, quotes, or trailing commas/semicolons
+  s = s.replace(/^[`"'(\[]+/, "").replace(/[`"'),;\]]+$/, "").trim();
+  // Strip optional file:// URL prefix
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\//i, "");
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      // ignore malformed URI encoding
+    }
+  }
+
+  let targetLine: number | undefined;
+
+  // 1) Match #L123, #L123-L456, #123, :L123, :123:45, :123-140, :123, or trailing lone ':'
+  const suffixMatch = s.match(/^(.*?)(?:[:#]L?(\d+)(?:(?:[:,-]L?\d+)*)?|[:#]L?)$/i);
+  if (suffixMatch) {
+    const candidatePath = suffixMatch[1].trim();
+    if (candidatePath) {
+      s = candidatePath;
+      if (suffixMatch[2]) {
+        const parsed = parseInt(suffixMatch[2], 10);
+        if (Number.isFinite(parsed) && parsed > 0) targetLine = parsed;
+      }
+    }
+  } else {
+    // 2) Match path(123) or path(123,45)
+    const parenMatch = s.match(/^(.*?)\((\d+)(?:,\s*\d+)?\)$/);
+    if (parenMatch && parenMatch[1].trim()) {
+      s = parenMatch[1].trim();
+      const parsed = parseInt(parenMatch[2], 10);
+      if (Number.isFinite(parsed) && parsed > 0) targetLine = parsed;
+    }
+  }
+
+  // Normalize Windows backslashes and strip leading "./"
+  s = s.replace(/\\/g, "/").replace(/^\.\//, "");
+  return { fileQuery: s, targetLine };
 }
 
 function isWordBoundary(str: string, idx: number): boolean {
@@ -167,18 +221,51 @@ function scoreEntry(
   const dirHits = new Set<number>();
 
   for (let i = 0; i < tokens.length; i++) {
-    const rawTok = tokens[i];
-    const tokLower = rawTok.toLowerCase();
+    const rawTok = tokens[i].replace(/\\/g, "/");
+    const cleanTok = rawTok.replace(/^\.\//, "");
+    const tokLower = cleanTok.toLowerCase();
+    const tokNoGitPrefix = tokLower.replace(/^[ab]\//, "");
     const tokCompact = stripSeparators(tokLower);
-    const hasSlash = rawTok.includes("/") || rawTok.includes("\\");
+    const hasSlash = cleanTok.includes("/");
 
     let bestTokScore = -Infinity;
     let tokBaseIndices: number[] | null = null;
     let tokFullIndices: number[] | null = null;
 
+    // 0) Direct suffix/path match against fullText or absPath (handles pasted full paths,
+    //    "./app/...", "a/app/...", "mb-web-app/app/...", or "/Users/.../app/models/long_term_offer.rb")
+    if (hasSlash) {
+      const candidates =
+        tokNoGitPrefix !== tokLower ? [tokLower, tokNoGitPrefix] : [tokLower];
+      for (const cand of candidates) {
+        if (!cand) continue;
+        if (item.fullLower === cand) {
+          bestTokScore = 2400;
+          tokFullIndices = Array.from({ length: item.fullText.length }, (_, k) => k);
+          break;
+        }
+        if (item.absLower === cand || item.absLower.endsWith(`/${cand}`)) {
+          bestTokScore = 2200;
+          const idx = item.fullLower.indexOf(cand);
+          if (idx >= 0) {
+            tokFullIndices = Array.from({ length: cand.length }, (_, k) => idx + k);
+          } else {
+            tokFullIndices = Array.from({ length: item.fullText.length }, (_, k) => k);
+          }
+          break;
+        }
+        // Pasted absolute or project-prefixed path longer than relPath: e.g. /Users/.../app/models/foo.rb
+        if (cand.endsWith(`/${item.fullLower}`) || cand === item.fullLower) {
+          bestTokScore = 2300;
+          tokFullIndices = Array.from({ length: item.fullText.length }, (_, k) => k);
+          break;
+        }
+      }
+    }
+
     // 1) Try matching basename directly (heavily prioritized!)
-    if (!hasSlash) {
-      const baseRes = matchToken(rawTok, item.base, item.baseLower);
+    if (!hasSlash && bestTokScore === -Infinity) {
+      const baseRes = matchToken(cleanTok, item.base, item.baseLower);
       if (baseRes) {
         let s = baseRes.score * 2.1 + 120;
         if (item.baseLower === tokLower) s += 900;
@@ -201,20 +288,32 @@ function scoreEntry(
       }
     }
 
-    // 2) Try matching full relative path (handles "db/schema", "admin audit", etc.)
-    const fullRes = matchToken(rawTok, item.fullText, item.fullLower);
-    if (fullRes) {
-      const s = fullRes.score + (hasSlash ? 160 : 20);
-      if (s > bestTokScore) {
-        bestTokScore = s;
-        tokBaseIndices = null;
-        tokFullIndices = fullRes.indices;
-      }
-    } else if (tokBaseIndices === null && tokCompact.length >= 2) {
-      const compactFull = matchToken(tokCompact, item.fullText, item.fullLower);
-      if (compactFull) {
-        bestTokScore = compactFull.score;
-        tokFullIndices = compactFull.indices;
+    // 2) Try matching full relative path (handles "db/schema", "admin audit", "app/models/long_term_offer.rb")
+    if (bestTokScore < 2000) {
+      const fullRes = matchToken(cleanTok, item.fullText, item.fullLower);
+      if (fullRes) {
+        const s = fullRes.score + (hasSlash ? 180 : 20);
+        if (s > bestTokScore) {
+          bestTokScore = s;
+          tokBaseIndices = null;
+          tokFullIndices = fullRes.indices;
+        }
+      } else if (tokNoGitPrefix !== tokLower) {
+        const noGitRes = matchToken(tokNoGitPrefix, item.fullText, item.fullLower);
+        if (noGitRes) {
+          const s = noGitRes.score + 160;
+          if (s > bestTokScore) {
+            bestTokScore = s;
+            tokBaseIndices = null;
+            tokFullIndices = noGitRes.indices;
+          }
+        }
+      } else if (tokBaseIndices === null && tokCompact.length >= 2) {
+        const compactFull = matchToken(tokCompact, item.fullText, item.fullLower);
+        if (compactFull) {
+          bestTokScore = compactFull.score;
+          tokFullIndices = compactFull.indices;
+        }
       }
     }
 
@@ -331,6 +430,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
         fullText,
         fullLower,
         fullCompact: stripSeparators(fullLower),
+        absLower: entry.absPath.replace(/\\/g, "/").toLowerCase(),
         baseOffset: dirWithProj ? dirWithProj.length + 1 : 0,
         isOpen: openSet.has(entry.absPath),
         isActive: entry.absPath === activeTabPath,
@@ -338,15 +438,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
     });
   }, [entries, openTabPaths, activeTabPath]);
 
-  const { fileQuery, targetLine } = useMemo(() => {
-    const lineMatch = input.match(/^(.*?)(?:[:#](\d+))?$/);
-    const rawFile = (lineMatch?.[1] ?? input).trim();
-    const lineNum = lineMatch?.[2] ? parseInt(lineMatch[2], 10) : NaN;
-    return {
-      fileQuery: rawFile,
-      targetLine: Number.isFinite(lineNum) && lineNum > 0 ? lineNum : undefined,
-    };
-  }, [input]);
+  const { fileQuery, targetLine } = useMemo(() => parseQuickOpenInput(input), [input]);
 
   const filtered = useMemo<
     { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[]
