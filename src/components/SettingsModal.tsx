@@ -52,7 +52,7 @@ export interface IdeSettings {
 }
 
 export const DEFAULT_IDE_SETTINGS: IdeSettings = {
-  themeName: "daylight",
+  themeName: "mariana",
   iconPackId: DEFAULT_ICON_PACK_ID,
   editorFontSize: 14,
   chatFontSize: 14.5,

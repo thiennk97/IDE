@@ -1,5 +1,4 @@
-/* Sublime Text 4 Adaptive Themes — Daylight (default) + Dark themes */
-:root,
+/* Sublime Text 4 Adaptive Themes — Mariana (default), Daylight (Light) & Dark themes */
 [data-theme="daylight"] {
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
   --bg-chrome: #eef1f5;
@@ -22,6 +21,7 @@
   --yellow: #9a6700;
 }
 
+:root,
 [data-theme="mariana"] {
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
   --bg-chrome: #232930;
@@ -3701,6 +3701,7 @@ body,
   font-size: 13.5px;
 }
 
+:root,
 [data-theme="mariana"] {
   --bg-editor: #282f37;
   --bg-sidebar: #222830;

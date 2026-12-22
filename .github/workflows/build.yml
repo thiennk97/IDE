@@ -50,7 +50,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "MatchBoxIDE v__VERSION__"
-          releaseBody: "MatchBoxIDE v__VERSION__ — Daylight Light theme mặc định, smart Cmd+P paste path/line, tối ưu tạo thread mới 15ms & tự động cập nhật trong app."
+          releaseBody: "MatchBoxIDE v__VERSION__ — Logo thương hiệu mới độc lập 100%, mặc định Mariana + A File Icon, thêm Daylight Light theme, smart Cmd+P paste path/line & tự động cập nhật trong app."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

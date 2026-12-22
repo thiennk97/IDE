@@ -47,8 +47,8 @@ export interface EditorThemeOption {
 }
 
 export const EDITOR_THEMES: EditorThemeOption[] = [
-  { id: "daylight", label: "Daylight (Light)", swatches: ["#ffffff", "#e85d04", "#0969da"] },
   { id: "mariana", label: "Mariana", swatches: ["#303841", "#f9ae58", "#6699cc"] },
+  { id: "daylight", label: "Daylight (Light)", swatches: ["#ffffff", "#e85d04", "#0969da"] },
   { id: "monokai", label: "Monokai", swatches: ["#272822", "#a6e22e", "#f92672"] },
   { id: "one-dark", label: "One Dark Pro", swatches: ["#282c34", "#61afef", "#c678dd"] },
   { id: "tokyo-night", label: "Tokyo Night", swatches: ["#1a1b26", "#7aa2f7", "#bb9af7"] },
@@ -1014,7 +1014,7 @@ export function getSublimeThemeExtensions(
     const [baseTheme, highlight] = getOrBuildCustomThemePair(custom);
     return [baseTheme, highlight, getFontSizeTheme(fontSize)];
   }
-  const builtinKey = (isBuiltinThemeName(themeName) ? themeName : "daylight") as BuiltinThemeName;
+  const builtinKey = (isBuiltinThemeName(themeName) ? themeName : "mariana") as BuiltinThemeName;
   const [baseTheme, highlight] = THEME_SINGLETONS[builtinKey];
   return [baseTheme, highlight, getFontSizeTheme(fontSize)];
 }
