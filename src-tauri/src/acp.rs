@@ -878,6 +878,44 @@ fn extract_claude_message_text(content: &Value) -> String {
     String::new()
 }
 
+fn normalize_plan_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "finished" | "success" => "completed",
+        "in_progress" | "inprogress" | "running" | "active" => "in_progress",
+        "failed" | "error" => "failed",
+        "skipped" | "cancelled" | "canceled" => "skipped",
+        _ => "pending",
+    }
+}
+
+fn extract_claude_todo_entries(input: &Value) -> Option<Vec<Value>> {
+    let arr = input.get("todos")?.as_array()?;
+    let mut entries = Vec::new();
+    for item in arr {
+        let content = item
+            .get("content")
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("activeForm"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(text) = content {
+            let status = normalize_plan_status(
+                item.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+            );
+            entries.push(json!({
+                "content": text,
+                "status": status
+            }));
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
 fn describe_claude_tool(name: &str, input: &Value) -> (String, String) {
     let lower = name.to_ascii_lowercase();
     let title = match lower.as_str() {
@@ -1414,6 +1452,19 @@ fn replay_claude_session_file(
                                     .unwrap_or("tool")
                                     .to_string();
                                 let name = block["name"].as_str().unwrap_or("Tool");
+                                if name.eq_ignore_ascii_case("TodoWrite") {
+                                    if let Some(entries) = extract_claude_todo_entries(&block["input"]) {
+                                        emit_acp_chunk(
+                                            app,
+                                            session_id,
+                                            json!({
+                                                "sessionUpdate": "plan",
+                                                "entries": entries
+                                            }),
+                                        );
+                                        continue;
+                                    }
+                                }
                                 let (title, tool_kind) =
                                     describe_claude_tool(name, &block["input"]);
                                 emit_acp_chunk(
@@ -2156,6 +2207,41 @@ async fn start_codex_app_server(
                                             "kind": kind
                                         }),
                                     );
+                                }
+                            }
+                        }
+                        "turn/plan/updated" => {
+                            coalescer.flush();
+                            if let Some(tid) = params["threadId"].as_str() {
+                                if let Some(arr) = params["plan"].as_array() {
+                                    let entries: Vec<Value> = arr
+                                        .iter()
+                                        .filter_map(|item| {
+                                            let text = item["step"]
+                                                .as_str()
+                                                .or_else(|| item["content"].as_str())
+                                                .or_else(|| item["title"].as_str())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())?;
+                                            let status = normalize_plan_status(
+                                                item["status"].as_str().unwrap_or("pending"),
+                                            );
+                                            Some(json!({
+                                                "content": text,
+                                                "status": status
+                                            }))
+                                        })
+                                        .collect();
+                                    if !entries.is_empty() {
+                                        emit_acp_chunk(
+                                            &reader_app,
+                                            tid,
+                                            json!({
+                                                "sessionUpdate": "plan",
+                                                "entries": entries
+                                            }),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4179,6 +4265,20 @@ pub async fn acp_prompt(
                                                 .unwrap_or("tool")
                                                 .to_string();
                                             let name = block["name"].as_str().unwrap_or("Tool");
+                                            if name.eq_ignore_ascii_case("TodoWrite") {
+                                                if let Some(entries) =
+                                                    extract_claude_todo_entries(&block["input"])
+                                                {
+                                                    emit_acp_chunk(
+                                                        &app,
+                                                        &target_session_id,
+                                                        json!({
+                                                            "sessionUpdate": "plan",
+                                                            "entries": entries
+                                                        }),
+                                                    );
+                                                }
+                                            }
                                             let (title, kind) =
                                                 describe_claude_tool(name, &block["input"]);
                                             emit_acp_chunk(

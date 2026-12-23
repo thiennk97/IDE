@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Cmd+P tìm file toàn bộ dự án & hiển thị badge tên dự án ở đầu mỗi dòng, tự động bật popup cập nhật khi mở app / định kỳ 15 phút, và chỉ publish release khi build đủ cả macOS & Windows."
+          BODY="MatchBoxIDE ${TAG} — Live checklist tiến độ công việc trong khung chat (tick done / đang chạy / chờ, hỗ trợ ACP, Codex & Claude), Cmd+P tìm file toàn bộ dự án có badge tên dự án ở đầu, và tự động bật popup cập nhật khi mở app."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

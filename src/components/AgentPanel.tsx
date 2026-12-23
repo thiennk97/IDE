@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Circle,
   Clock,
   Copy,
   CornerDownLeft,
@@ -17,6 +18,7 @@ import {
   History,
   Image as ImageIcon,
   MessageSquare,
+  MinusCircle,
   Paperclip,
   Pencil,
   Plus,
@@ -60,6 +62,82 @@ interface ToolCallItem {
   kind?: string;
 }
 
+type PlanStepStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
+
+interface PlanStepItem {
+  content: string;
+  status: PlanStepStatus;
+  priority?: string;
+}
+
+const PLAN_META_TOOL_RE = /^(update_steps|todo_?write|update_plan|update_focus)$/i;
+
+function normalizePlanStepStatus(raw?: string): PlanStepStatus {
+  switch ((raw || "").trim().toLowerCase()) {
+    case "completed":
+    case "done":
+    case "finished":
+    case "success":
+      return "completed";
+    case "in_progress":
+    case "inprogress":
+    case "running":
+    case "active":
+      return "in_progress";
+    case "failed":
+    case "error":
+      return "failed";
+    case "skipped":
+    case "cancelled":
+    case "canceled":
+      return "skipped";
+    default:
+      return "pending";
+  }
+}
+
+function normalizePlanEntries(
+  entries?: Array<{ content?: string; title?: string; step?: string; status?: string; priority?: string }>
+): PlanStepItem[] | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const out: PlanStepItem[] = [];
+  for (const e of entries) {
+    const text = (e?.content || e?.title || e?.step || "").trim();
+    if (!text) continue;
+    out.push({
+      content: text,
+      status: normalizePlanStepStatus(e?.status),
+      priority: e?.priority,
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+function extractPlanFromRawInput(rawInput: unknown): PlanStepItem[] | null {
+  if (!rawInput) return null;
+  let obj: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    try {
+      obj = JSON.parse(rawInput);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const rec = obj as Record<string, unknown>;
+  const list = rec.steps || rec.todos || rec.plan || rec.entries;
+  if (!Array.isArray(list)) return null;
+  return normalizePlanEntries(
+    list as Array<{ content?: string; title?: string; step?: string; status?: string; priority?: string }>
+  );
+}
+
+function isPlanMetaTool(title?: string, kind?: string): boolean {
+  const t = (title || "").trim();
+  const k = (kind || "").trim();
+  return PLAN_META_TOOL_RE.test(t) || PLAN_META_TOOL_RE.test(k);
+}
+
 const SUBAGENT_TOOL_RE = /subagent|invoke_subagent|delegate|spawn_agent|swarm|\bagent\b|\btask\b/i;
 
 function isSubagentTool(tool: ToolCallItem): boolean {
@@ -94,6 +172,7 @@ interface ChatMessage {
   attachments?: string[];
   thoughts?: string;
   tools?: ToolCallItem[];
+  plan?: PlanStepItem[];
 }
 
 interface QueuedPromptItem {
@@ -355,12 +434,22 @@ function formatElapsedSec(sec: number): string {
   return `${m}m ${String(s).padStart(2, "0")}s`;
 }
 
+const StepDotsSpinner: React.FC = () => (
+  <span className="step-dots-spinner" aria-hidden="true">
+    <i />
+    <i />
+    <i />
+    <i />
+  </span>
+);
+
 const StreamingActivityBar: React.FC<{
   tools?: ToolCallItem[];
+  plan?: PlanStepItem[];
   hasText?: boolean;
   hasThoughts?: boolean;
   persistent?: boolean;
-}> = ({ tools, hasText = false, hasThoughts = false, persistent = false }) => {
+}> = ({ tools, plan, hasText = false, hasThoughts = false, persistent = false }) => {
   const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
@@ -373,14 +462,17 @@ const StreamingActivityBar: React.FC<{
   }, []);
 
   const activeTools = (tools || []).filter(
-    (t) => t.status !== "completed" && t.status !== "failed"
+    (t) => t.status !== "completed" && t.status !== "failed" && !isPlanMetaTool(t.title, t.kind)
   );
+  const activeStep = (plan || []).find((s) => s.status === "in_progress");
 
   let statusLabel = "Đang suy nghĩ...";
   if (activeTools.length === 1) {
     statusLabel = `Đang chạy: ${activeTools[0].title}`;
   } else if (activeTools.length > 1) {
     statusLabel = `Đang chạy ${activeTools.length} tiến trình · ${activeTools[activeTools.length - 1].title}`;
+  } else if (activeStep) {
+    statusLabel = activeStep.content;
   } else if (hasText) {
     statusLabel = "Đang viết phản hồi...";
   } else if (hasThoughts) {
@@ -403,6 +495,59 @@ const StreamingActivityBar: React.FC<{
   );
 };
 
+const StepsChecklistCard: React.FC<{
+  steps: PlanStepItem[];
+}> = ({ steps }) => {
+  const [collapsed, setCollapsed] = useState(false);
+  if (steps.length === 0) return null;
+
+  const doneCount = steps.filter((s) => s.status === "completed").length;
+  const allDone = doneCount === steps.length;
+  const hasRunning = steps.some((s) => s.status === "in_progress");
+  const showHeader = steps.length >= 6 && allDone;
+
+  return (
+    <div className={`chat-steps-card ${allDone ? "all-done" : hasRunning ? "running" : ""}`}>
+      {showHeader && (
+        <button
+          type="button"
+          className="chat-steps-header"
+          onClick={() => setCollapsed((v) => !v)}
+        >
+          {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+          <span>
+            Hoàn thành {doneCount}/{steps.length} đầu mục
+          </span>
+        </button>
+      )}
+      {!collapsed && (
+        <div className="chat-steps-list">
+          {steps.map((step, idx) => (
+            <div key={`${idx}-${step.content}`} className={`chat-step-row ${step.status}`}>
+              <span className="chat-step-icon">
+                {step.status === "completed" ? (
+                  <CheckCircle2 size={14} />
+                ) : step.status === "in_progress" ? (
+                  <StepDotsSpinner />
+                ) : step.status === "failed" ? (
+                  <XCircle size={14} />
+                ) : step.status === "skipped" ? (
+                  <MinusCircle size={14} />
+                ) : (
+                  <Circle size={14} />
+                )}
+              </span>
+              <span className="chat-step-text" title={step.content}>
+                {step.content}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
   ({
     msg,
@@ -414,6 +559,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     onRetryPrompt,
   }) => {
     const [copied, setCopied] = useState(false);
+    const [toolsExpanded, setToolsExpanded] = useState(false);
     const copyTimerRef = useRef<number | null>(null);
 
     useEffect(() => {
@@ -485,6 +631,25 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
       );
     }
 
+    const visibleTools = (msg.tools || []).filter((t) => !isPlanMetaTool(t.title, t.kind));
+    const hasExplicitPlan = Boolean(msg.plan && msg.plan.length > 0);
+    const checklistSteps: PlanStepItem[] = hasExplicitPlan
+      ? msg.plan!
+      : visibleTools.map((t) => ({
+          content: t.title,
+          status:
+            t.status === "completed"
+              ? "completed"
+              : t.status === "failed"
+                ? "failed"
+                : "in_progress",
+        }));
+
+    const latestTool = visibleTools.length > 0 ? visibleTools[visibleTools.length - 1] : null;
+    const activeToolCount = visibleTools.filter(
+      (t) => t.status !== "completed" && t.status !== "failed"
+    ).length;
+
     return (
       <div className="chat-msg assistant">
         {msg.thoughts && (
@@ -497,22 +662,40 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           </div>
         )}
 
-        {msg.tools && msg.tools.length > 0 && (
-          <div className="tool-list">
-            {msg.tools.map((tool) => (
-              <div key={tool.id} className={`tool-pill ${tool.status}`}>
-                {tool.status === "completed" ? (
-                  <CheckCircle2 size={13} />
-                ) : tool.status === "failed" ? (
-                  <XCircle size={13} />
-                ) : (
-                  <LogoLoading size={14} />
-                )}
-                <span className="tool-title">{tool.title}</span>
+        {hasExplicitPlan && visibleTools.length > 0 && (
+          <div className="chat-tools-summary">
+            <button
+              type="button"
+              className="chat-tools-summary-btn"
+              onClick={() => setToolsExpanded((v) => !v)}
+            >
+              <span className="chat-tools-summary-label" title={latestTool?.title}>
+                {activeToolCount > 0
+                  ? `${latestTool?.title || "Đang chạy tác vụ"} (${visibleTools.length})`
+                  : `${latestTool?.title || "Tác vụ"} · ${visibleTools.length} bước`}
+              </span>
+              {toolsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+            {toolsExpanded && (
+              <div className="tool-list compact">
+                {visibleTools.map((tool) => (
+                  <div key={tool.id} className={`tool-pill ${tool.status}`}>
+                    {tool.status === "completed" ? (
+                      <CheckCircle2 size={12} />
+                    ) : tool.status === "failed" ? (
+                      <XCircle size={12} />
+                    ) : (
+                      <StepDotsSpinner />
+                    )}
+                    <span className="tool-title">{tool.title}</span>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         )}
+
+        {checklistSteps.length > 0 && <StepsChecklistCard steps={checklistSteps} />}
 
         {(msg.text || isCurrentStreamingBubble) && (
           <div className="chat-bubble assistant">
@@ -526,6 +709,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             {isCurrentStreamingBubble && (
               <StreamingActivityBar
                 tools={msg.tools}
+                plan={msg.plan}
                 hasText={Boolean(msg.text)}
                 hasThoughts={Boolean(msg.thoughts)}
                 persistent={Boolean(msg.text)}
@@ -1413,7 +1597,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             upd.sessionUpdate === "agent_thought_chunk" ||
             upd.sessionUpdate === "agent_message_chunk" ||
             upd.sessionUpdate === "tool_call" ||
-            upd.sessionUpdate === "tool_call_update"
+            upd.sessionUpdate === "tool_call_update" ||
+            upd.sessionUpdate === "plan"
           ) {
             let assistId = replayAssistantBySessionRef.current[sid];
             let createdNow = false;
@@ -1467,18 +1652,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 if (upd.sessionUpdate === "agent_message_chunk" && upd.content?.text) {
                   return { ...m, text: m.text + upd.content.text };
                 }
+                if (upd.sessionUpdate === "plan") {
+                  const planEntries = normalizePlanEntries(upd.entries);
+                  if (planEntries) {
+                    return { ...m, plan: planEntries };
+                  }
+                  return m;
+                }
                 if (
                   (upd.sessionUpdate === "tool_call" ||
                     upd.sessionUpdate === "tool_call_update") &&
                   upd.toolCallId
                 ) {
+                  const extractedPlan = extractPlanFromRawInput(upd.rawInput);
                   const callId = upd.toolCallId;
                   const existing = m.tools || [];
                   const found = existing.find((tool) => tool.id === callId);
-                  if (found) {
-                    return {
-                      ...m,
-                      tools: existing.map((tool) =>
+                  const nextTools = found
+                    ? existing.map((tool) =>
                         tool.id === callId
                           ? {
                               ...tool,
@@ -1487,20 +1678,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               kind: upd.kind || tool.kind,
                             }
                           : tool
-                      ),
-                    };
-                  }
+                      )
+                    : [
+                        ...existing,
+                        {
+                          id: callId,
+                          title: upd.title || upd.kind || "Tool call",
+                          status: upd.status || "completed",
+                          kind: upd.kind,
+                        },
+                      ];
                   return {
                     ...m,
-                    tools: [
-                      ...existing,
-                      {
-                        id: callId,
-                        title: upd.title || upd.kind || "Tool call",
-                        status: upd.status || "completed",
-                        kind: upd.kind,
-                      },
-                    ],
+                    tools: nextTools,
+                    ...(extractedPlan ? { plan: extractedPlan } : {}),
                   };
                 }
                 return m;
@@ -1519,11 +1710,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           queueDelta(sid, targetId, "thoughts", upd.content.text);
         } else if (upd.sessionUpdate === "agent_message_chunk" && upd.content?.text) {
           queueDelta(sid, targetId, "text", upd.content.text);
+        } else if (upd.sessionUpdate === "plan") {
+          const planEntries = normalizePlanEntries(upd.entries);
+          if (planEntries) {
+            setThreadsById((prev) => {
+              const t = prev[sid];
+              if (!t) return prev;
+              return {
+                ...prev,
+                [sid]: {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.id === targetId ? { ...m, plan: planEntries } : m
+                  ),
+                },
+              };
+            });
+          }
         } else if (
           (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") &&
           upd.toolCallId
         ) {
           const callId = upd.toolCallId;
+          const extractedPlan = extractPlanFromRawInput(upd.rawInput);
           setThreadsById((prev) => {
             const t = prev[sid];
             if (!t) return prev;
@@ -1535,10 +1744,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   if (m.id !== targetId) return m;
                   const existing = m.tools || [];
                   const found = existing.find((tool) => tool.id === callId);
-                  if (found) {
-                    return {
-                      ...m,
-                      tools: existing.map((tool) =>
+                  const nextTools = found
+                    ? existing.map((tool) =>
                         tool.id === callId
                           ? {
                               ...tool,
@@ -1547,20 +1754,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                               kind: upd.kind || tool.kind,
                             }
                           : tool
-                      ),
-                    };
-                  }
+                      )
+                    : [
+                        ...existing,
+                        {
+                          id: callId,
+                          title: upd.title || upd.kind || "Tool call",
+                          status: upd.status || "in_progress",
+                          kind: upd.kind,
+                        },
+                      ];
                   return {
                     ...m,
-                    tools: [
-                      ...existing,
-                      {
-                        id: callId,
-                        title: upd.title || upd.kind || "Tool call",
-                        status: upd.status || "in_progress",
-                        kind: upd.kind,
-                      },
-                    ],
+                    tools: nextTools,
+                    ...(extractedPlan ? { plan: extractedPlan } : {}),
                   };
                 }),
               },

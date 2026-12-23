@@ -3174,6 +3174,191 @@ body,
   margin-bottom: 4px;
 }
 
+.tool-list.compact {
+  margin-top: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+.chat-tools-summary {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 6px;
+}
+
+.chat-tools-summary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 100%;
+  text-align: left;
+  transition: color 0.14s ease;
+}
+
+.chat-tools-summary-btn:hover {
+  color: var(--text);
+}
+
+.chat-tools-summary-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Antigravity-style Live Step Checklist Card */
+.chat-steps-card {
+  display: flex;
+  flex-direction: column;
+  margin: 4px 0 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.chat-steps-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border: none;
+  padding: 0 0 6px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.chat-steps-header:hover {
+  color: var(--text);
+}
+
+.chat-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-step-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.42;
+  color: var(--text);
+}
+
+.chat-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.chat-step-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.chat-step-row.completed .chat-step-icon {
+  color: var(--green);
+  opacity: 0.78;
+}
+
+.chat-step-row.completed .chat-step-text {
+  color: var(--text-muted);
+}
+
+.chat-step-row.in_progress .chat-step-text {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.chat-step-row.pending .chat-step-icon {
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+
+.chat-step-row.pending .chat-step-text {
+  color: var(--text);
+  opacity: 0.88;
+}
+
+.chat-step-row.failed .chat-step-icon,
+.chat-step-row.failed .chat-step-text {
+  color: var(--red);
+}
+
+.chat-step-row.skipped .chat-step-icon,
+.chat-step-row.skipped .chat-step-text {
+  color: var(--text-muted);
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+/* 2x2 Animated Dots Spinner (like Antigravity active step icon) */
+.step-dots-spinner {
+  display: grid;
+  grid-template-columns: repeat(2, 4px);
+  grid-template-rows: repeat(2, 4px);
+  gap: 2.5px;
+  width: 11px;
+  height: 11px;
+}
+
+.step-dots-spinner i {
+  display: block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  animation: step-dot-pulse 1.1s ease-in-out infinite;
+}
+
+.step-dots-spinner i:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.step-dots-spinner i:nth-child(4) {
+  animation-delay: 0.36s;
+}
+
+.step-dots-spinner i:nth-child(3) {
+  animation-delay: 0.54s;
+}
+
+@keyframes step-dot-pulse {
+  0%, 100% {
+    opacity: 0.3;
+    transform: scale(0.85);
+    background: var(--text-muted);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.1);
+    background: var(--accent-strong);
+  }
+}
+
+[data-theme="daylight"] .chat-steps-card {
+  background: rgba(31, 35, 40, 0.025);
+  border-color: rgba(31, 35, 40, 0.12);
+}
+
+[data-theme="daylight"] .chat-step-row.completed .chat-step-icon {
+  color: #1a7f37;
+}
+
 .tool-pill {
   padding: 4px 10px !important;
   border-radius: 6px !important;
