@@ -10,7 +10,47 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.release_id }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create or reuse draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          TAG="v${VERSION}"
+          BODY="MatchBoxIDE ${TAG} — Logo thương hiệu mới độc lập 100%, mặc định Mariana + A File Icon, thêm Daylight Light theme, smart Cmd+P paste path/line & tự động cập nhật trong app."
+
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
+
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="${GITHUB_SHA}" \
+              -f name="MatchBoxIDE ${TAG}" \
+              -f body="$BODY" \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')
+            echo "Created draft release ${TAG} (id=${RELEASE_ID})"
+          else
+            echo "Reusing existing release ${TAG} (id=${RELEASE_ID})"
+          fi
+
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -41,19 +81,17 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build & publish signed Tauri release + latest.json
+      - name: Build & upload signed Tauri release + latest.json
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           tagName: v__VERSION__
-          releaseName: "MatchBoxIDE v__VERSION__"
-          releaseBody: "MatchBoxIDE v__VERSION__ — Logo thương hiệu mới độc lập 100%, mặc định Mariana + A File Icon, thêm Daylight Light theme, smart Cmd+P paste path/line & tự động cập nhật trong app."
-          releaseDraft: false
-          prerelease: false
           includeUpdaterJson: true
+          retryAttempts: 1
           args: ${{ matrix.args }}
 
       - name: Upload build artifacts
@@ -65,3 +103,37 @@ jobs:
             src-tauri/target/**/release/bundle/macos/*.tar.gz*
             src-tauri/target/**/release/bundle/nsis/*.exe*
             src-tauri/target/**/release/bundle/msi/*.msi*
+
+  publish-release:
+    needs: [create-release, publish-tauri]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify latest.json has macOS & Windows and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+        run: |
+          ASSET_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" \
+            --jq '.[] | select(.name == "latest.json") | .id' | head -n 1)
+
+          if [ -z "$ASSET_ID" ]; then
+            echo "::error::latest.json not found on release ${TAG_NAME} (id=${RELEASE_ID})"
+            exit 1
+          fi
+
+          gh api -H "Accept: application/octet-stream" \
+            "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}" > latest.json
+
+          echo "=== latest.json platforms ==="
+          jq '.platforms | keys' latest.json
+
+          jq -e '.platforms["darwin-aarch64"] and (.platforms["windows-x86_64"] or .platforms["windows-x86_64-nsis"] or .platforms["windows-x86_64-msi"])' latest.json > /dev/null || {
+            echo "::error::latest.json is missing macOS (darwin-aarch64) or Windows (windows-x86_64) entry — keeping release unpublished."
+            exit 1
+          }
+
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            --jq '{tag_name, draft, html_url}'
