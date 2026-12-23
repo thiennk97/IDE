@@ -11,6 +11,7 @@
     "tauri:build": "tauri build",
     "release": "TAURI_SIGNING_PRIVATE_KEY=\"${TAURI_SIGNING_PRIVATE_KEY:-$HOME/.tauri/matchbox-ide.key}\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=\"${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}\" tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
     "release:mac": "TAURI_SIGNING_PRIVATE_KEY=\"${TAURI_SIGNING_PRIVATE_KEY:-$HOME/.tauri/matchbox-ide.key}\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=\"${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}\" tauri build && cp src-tauri/target/release/bundle/dmg/*.dmg .",
+    "release:mac:publish": "node scripts/release-mac-publish.mjs",
     "release:win": "tauri build --bundles nsis"
   },
   "dependencies": {
