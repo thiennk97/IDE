@@ -513,6 +513,8 @@ export default function App() {
   lspServersRef.current = lspServers;
   const workspaceDirRef = useRef(workspaceDir);
   workspaceDirRef.current = workspaceDir;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
   const splitTabPathRef = useRef(splitTabPath);
   splitTabPathRef.current = splitTabPath;
   const showingFindResultsRef = useRef(showingFindResults);
@@ -553,6 +555,13 @@ export default function App() {
   const [updateTotalBytes, setUpdateTotalBytes] = useState(0);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const pendingUpdateRef = useRef<Update | null>(null);
+  const checkingUpdateRef = useRef(false);
+  const lastUpdateCheckAtRef = useRef(0);
+  const updateStatusRef = useRef<UpdateStatus>(updateStatus);
+  updateStatusRef.current = updateStatus;
+  const updateInfoRef = useRef<AvailableUpdateInfo | null>(updateInfo);
+  updateInfoRef.current = updateInfo;
+  const autoPromptedVersionRef = useRef<string | null>(null);
   const [depsList, setDepsList] = useState<DepStatus[]>([]);
   const [depsLoading, setDepsLoading] = useState(false);
   const [depsInstalling, setDepsInstalling] = useState(false);
@@ -677,6 +686,19 @@ export default function App() {
     }
   }, [projects, workspaceDir]);
 
+  const allProjectDirs = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const dir of [...projects, workspaceDir]) {
+      if (!dir) continue;
+      const key = stripTrailingSep(dir);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(dir);
+    }
+    return out;
+  }, [projects, workspaceDir]);
+
   const filesReqSeqRef = useRef(0);
   const refreshWorkspaceFiles = useCallback(async (dirs: string[]) => {
     const seq = ++filesReqSeqRef.current;
@@ -686,12 +708,26 @@ export default function App() {
       return;
     }
     try {
-      const multi = validDirs.length > 1;
+      // Disambiguate duplicate folder basenames (e.g. "work/app" vs "personal/app")
+      const baseCounts = new Map<string, number>();
+      for (const dir of validDirs) {
+        const b = pathBasename(dir);
+        baseCounts.set(b, (baseCounts.get(b) || 0) + 1);
+      }
+      const labelForDir = (dir: string): string => {
+        const b = pathBasename(dir);
+        if ((baseCounts.get(b) || 0) > 1) {
+          const parent = pathBasename(pathDirname(dir));
+          return parent ? `${parent}/${b}` : b;
+        }
+        return b;
+      };
+
       const results = await Promise.all(
         validDirs.map(async (dir) => {
           try {
             const list = await listWorkspaceFiles(dir);
-            const projName = multi ? pathBasename(dir) : undefined;
+            const projName = labelForDir(dir);
             return list.map<QuickOpenEntry>((relPath) => ({
               absPath: joinPath(dir, relPath),
               relPath,
@@ -720,9 +756,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const targetDirs = projects.length > 0 ? projects : workspaceDir ? [workspaceDir] : [];
-    void refreshWorkspaceFiles(targetDirs);
-  }, [projects, workspaceDir, filesRefreshSeq, refreshWorkspaceFiles]);
+    void refreshWorkspaceFiles(allProjectDirs);
+  }, [allProjectDirs, filesRefreshSeq, refreshWorkspaceFiles]);
 
   const gitMetaReqSeqRef = useRef(0);
   const refreshGitMeta = useCallback(async (dir: string) => {
@@ -1144,11 +1179,18 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [activeTabPath, tabs.length, diffView, showingFindResults]);
 
-  // Read app version & check for updates silently on startup (when online)
+  // Read app version & check for updates silently on startup, periodically, and on focus
   const checkForUpdates = useCallback(async (manual = false) => {
     if (manual) {
       setUpdateModalOpen(true);
     }
+    if (
+      updateStatusRef.current === "downloading" ||
+      updateStatusRef.current === "installing"
+    ) {
+      return;
+    }
+    if (checkingUpdateRef.current) return;
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       if (manual) {
         setUpdateStatus("error");
@@ -1156,10 +1198,14 @@ export default function App() {
       }
       return;
     }
+    checkingUpdateRef.current = true;
+    lastUpdateCheckAtRef.current = Date.now();
     setUpdateStatus("checking");
     setUpdateError(null);
     try {
-      const update = await checkAppUpdate();
+      const update = await checkAppUpdate({
+        headers: { "Cache-Control": "no-cache" },
+      });
       if (update) {
         pendingUpdateRef.current = update;
         setUpdateInfo({
@@ -1170,6 +1216,10 @@ export default function App() {
         setUpdateStatus("available");
         if (!manual) {
           showToast(`Có bản cập nhật MatchBoxIDE v${update.version}`);
+          if (autoPromptedVersionRef.current !== update.version) {
+            autoPromptedVersionRef.current = update.version;
+            setUpdateModalOpen(true);
+          }
         }
       } else {
         pendingUpdateRef.current = null;
@@ -1179,12 +1229,12 @@ export default function App() {
     } catch (err) {
       if (manual) {
         setUpdateStatus("error");
-        setUpdateError(
-          `Chưa tìm thấy bản phát hành mới trên GitHub Releases (${String(err)}).`
-        );
+        setUpdateError(`Kiểm tra cập nhật thất bại: ${String(err)}`);
       } else {
         setUpdateStatus("idle");
       }
+    } finally {
+      checkingUpdateRef.current = false;
     }
   }, [showToast]);
 
@@ -1227,8 +1277,32 @@ export default function App() {
       .catch(() => {});
     const timer = window.setTimeout(() => {
       void checkForUpdates(false);
-    }, 3500);
-    return () => window.clearTimeout(timer);
+    }, 1500);
+    const interval = window.setInterval(() => {
+      if (
+        !updateInfoRef.current &&
+        updateStatusRef.current !== "downloading" &&
+        updateStatusRef.current !== "installing"
+      ) {
+        void checkForUpdates(false);
+      }
+    }, 15 * 60 * 1000);
+    const onFocusOrOnline = () => {
+      if (
+        !updateInfoRef.current &&
+        Date.now() - lastUpdateCheckAtRef.current > 5 * 60 * 1000
+      ) {
+        void checkForUpdates(false);
+      }
+    };
+    window.addEventListener("focus", onFocusOrOnline);
+    window.addEventListener("online", onFocusOrOnline);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocusOrOnline);
+      window.removeEventListener("online", onFocusOrOnline);
+    };
   }, [checkForUpdates]);
 
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
@@ -2025,7 +2099,9 @@ export default function App() {
         setCommandPaletteVisible((v) => !v);
       } else if (key === "p" && !e.shiftKey) {
         e.preventDefault();
-        if (workspaceDirRef.current) setQuickOpenVisible(true);
+        if (projectsRef.current.length > 0 || workspaceDirRef.current) {
+          setQuickOpenVisible(true);
+        }
       } else if (e.key === "`" || e.code === "Backquote") {
         e.preventDefault();
         setShowTerminal((v) => !v);
@@ -2190,7 +2266,7 @@ export default function App() {
         label: "Goto Anything (Mở nhanh file)",
         shortcut: `${MOD_SYMBOL}P`,
         keywords: "open file quick",
-        action: () => workspaceDir && setQuickOpenVisible(true),
+        action: () => (projects.length > 0 || workspaceDir) && setQuickOpenVisible(true),
       },
       {
         id: "add-project",
@@ -3467,6 +3543,7 @@ export default function App() {
         <QuickOpenModal
           open={quickOpenVisible}
           entries={workspaceFiles}
+          projectCount={allProjectDirs.length}
           openTabPaths={tabs.map((t) => t.path)}
           activeTabPath={activeTabPath}
           gitFileMap={gitFileMap}

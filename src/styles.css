@@ -2101,8 +2101,8 @@ body,
 }
 
 .quick-open-modal {
-  width: 580px;
-  max-width: 90vw;
+  width: 660px;
+  max-width: 92vw;
   background: var(--bg-sidebar);
   border: 1px solid var(--border-light);
   border-radius: 6px;
@@ -2138,6 +2138,51 @@ body,
 
 .quick-open-item.selected {
   background: var(--bg-active);
+}
+
+.quick-open-project {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: 4px;
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.quick-open-project.proj-c0 {
+  background: rgba(102, 153, 204, 0.16);
+  border-color: rgba(102, 153, 204, 0.34);
+  color: #82b4e8;
+}
+.quick-open-project.proj-c1 {
+  background: rgba(249, 145, 87, 0.16);
+  border-color: rgba(249, 145, 87, 0.34);
+  color: #f9a66c;
+}
+.quick-open-project.proj-c2 {
+  background: rgba(153, 199, 148, 0.16);
+  border-color: rgba(153, 199, 148, 0.34);
+  color: #a6d6a1;
+}
+.quick-open-project.proj-c3 {
+  background: rgba(197, 148, 197, 0.16);
+  border-color: rgba(197, 148, 197, 0.34);
+  color: #d6a6d6;
+}
+.quick-open-project.proj-c4 {
+  background: rgba(95, 179, 179, 0.16);
+  border-color: rgba(95, 179, 179, 0.34);
+  color: #79cccc;
+}
+.quick-open-project.proj-c5 {
+  background: rgba(236, 95, 103, 0.16);
+  border-color: rgba(236, 95, 103, 0.34);
+  color: #f2848a;
 }
 
 .quick-open-base {
@@ -3785,6 +3830,37 @@ body,
 [data-theme="daylight"] .history-cwd-tag,
 [data-theme="daylight"] .quick-open-tag {
   background: rgba(31, 35, 40, 0.07);
+}
+
+[data-theme="daylight"] .quick-open-project.proj-c0 {
+  background: rgba(9, 105, 218, 0.1);
+  border-color: rgba(9, 105, 218, 0.25);
+  color: #0550ae;
+}
+[data-theme="daylight"] .quick-open-project.proj-c1 {
+  background: rgba(217, 93, 4, 0.1);
+  border-color: rgba(217, 93, 4, 0.26);
+  color: #b44600;
+}
+[data-theme="daylight"] .quick-open-project.proj-c2 {
+  background: rgba(26, 127, 55, 0.1);
+  border-color: rgba(26, 127, 55, 0.25);
+  color: #116329;
+}
+[data-theme="daylight"] .quick-open-project.proj-c3 {
+  background: rgba(130, 80, 223, 0.1);
+  border-color: rgba(130, 80, 223, 0.25);
+  color: #6639ba;
+}
+[data-theme="daylight"] .quick-open-project.proj-c4 {
+  background: rgba(15, 118, 110, 0.1);
+  border-color: rgba(15, 118, 110, 0.25);
+  color: #0f766e;
+}
+[data-theme="daylight"] .quick-open-project.proj-c5 {
+  background: rgba(207, 34, 46, 0.1);
+  border-color: rgba(207, 34, 46, 0.25);
+  color: #a40e26;
 }
 
 [data-theme="daylight"] .chat-msg.user .chat-bubble {

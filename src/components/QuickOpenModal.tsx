@@ -12,6 +12,7 @@ export interface QuickOpenEntry {
 interface QuickOpenModalProps {
   open: boolean;
   entries: QuickOpenEntry[];
+  projectCount?: number;
   openTabPaths: string[];
   activeTabPath: string | null;
   gitFileMap: Record<string, GitDecorStatus>;
@@ -21,6 +22,8 @@ interface QuickOpenModalProps {
 
 interface IndexedEntry {
   entry: QuickOpenEntry;
+  projectName: string;
+  projectLower: string;
   base: string;
   baseLower: string;
   baseStemLower: string;
@@ -30,6 +33,8 @@ interface IndexedEntry {
   fullLower: string;
   fullCompact: string;
   absLower: string;
+  projectOffset: number;
+  dirOffset: number;
   baseOffset: number;
   isOpen: boolean;
   isActive: boolean;
@@ -215,8 +220,9 @@ function matchToken(
 function scoreEntry(
   tokens: string[],
   item: IndexedEntry
-): { score: number; baseHits: Set<number>; dirHits: Set<number> } | null {
+): { score: number; projectHits: Set<number>; baseHits: Set<number>; dirHits: Set<number> } | null {
   let totalScore = 0;
+  const projectHits = new Set<number>();
   const baseHits = new Set<number>();
   const dirHits = new Set<number>();
 
@@ -229,6 +235,7 @@ function scoreEntry(
     const hasSlash = cleanTok.includes("/");
 
     let bestTokScore = -Infinity;
+    let tokProjectIndices: number[] | null = null;
     let tokBaseIndices: number[] | null = null;
     let tokFullIndices: number[] | null = null;
 
@@ -286,6 +293,21 @@ function scoreEntry(
           tokBaseIndices = compactRes.indices;
         }
       }
+
+      // 1b) When multi-project, also allow matching a token against project name (e.g. "mb schema")
+      if (item.projectName) {
+        const projRes = matchToken(cleanTok, item.projectName, item.projectLower);
+        if (projRes) {
+          let s = projRes.score * 1.45 + 75;
+          if (item.projectLower === tokLower) s += 420;
+          else if (item.projectLower.startsWith(tokLower)) s += 160;
+          if (s > bestTokScore) {
+            bestTokScore = s;
+            tokProjectIndices = projRes.indices;
+            tokBaseIndices = null;
+          }
+        }
+      }
     }
 
     // 2) Try matching full relative path (handles "db/schema", "admin audit", "app/models/long_term_offer.rb")
@@ -295,6 +317,7 @@ function scoreEntry(
         const s = fullRes.score + (hasSlash ? 180 : 20);
         if (s > bestTokScore) {
           bestTokScore = s;
+          tokProjectIndices = null;
           tokBaseIndices = null;
           tokFullIndices = fullRes.indices;
         }
@@ -304,11 +327,12 @@ function scoreEntry(
           const s = noGitRes.score + 160;
           if (s > bestTokScore) {
             bestTokScore = s;
+            tokProjectIndices = null;
             tokBaseIndices = null;
             tokFullIndices = noGitRes.indices;
           }
         }
-      } else if (tokBaseIndices === null && tokCompact.length >= 2) {
+      } else if (tokBaseIndices === null && tokProjectIndices === null && tokCompact.length >= 2) {
         const compactFull = matchToken(tokCompact, item.fullText, item.fullLower);
         if (compactFull) {
           bestTokScore = compactFull.score;
@@ -320,15 +344,20 @@ function scoreEntry(
     if (bestTokScore === -Infinity) return null;
 
     totalScore += bestTokScore;
-    if (tokBaseIndices) {
+    if (tokProjectIndices) {
+      for (const idx of tokProjectIndices) projectHits.add(idx);
+    } else if (tokBaseIndices) {
       for (const idx of tokBaseIndices) baseHits.add(idx);
     } else if (tokFullIndices) {
-      const dirLen = item.dir.length;
+      const projEnd = item.projectOffset >= 0 ? item.projectOffset + item.projectName.length : -1;
+      const dirEnd = item.dirOffset >= 0 ? item.dirOffset + item.dir.length : -1;
       for (const idx of tokFullIndices) {
         if (idx >= item.baseOffset) {
           baseHits.add(idx - item.baseOffset);
-        } else if (idx < dirLen) {
-          dirHits.add(idx);
+        } else if (item.dirOffset >= 0 && idx >= item.dirOffset && idx < dirEnd) {
+          dirHits.add(idx - item.dirOffset);
+        } else if (item.projectOffset >= 0 && idx >= item.projectOffset && idx < projEnd) {
+          projectHits.add(idx - item.projectOffset);
         }
       }
     }
@@ -339,7 +368,7 @@ function scoreEntry(
   else if (item.isOpen) totalScore += 32;
   totalScore -= item.fullText.length * 0.12;
 
-  return { score: totalScore, baseHits, dirHits };
+  return { score: totalScore, projectHits, baseHits, dirHits };
 }
 
 function renderHighlighted(text: string, hits?: Set<number>): React.ReactNode {
@@ -384,6 +413,7 @@ function renderHighlighted(text: string, hits?: Set<number>): React.ReactNode {
 export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   open,
   entries,
+  projectCount,
   openTabPaths,
   activeTabPath,
   gitFileMap,
@@ -403,51 +433,95 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [open]);
 
-  const indexedEntries = useMemo<IndexedEntry[]>(() => {
+  const { indexedEntries, projectColorMap, distinctProjectCount } = useMemo(() => {
     const openSet = new Set(openTabPaths);
-    return entries.map((entry) => {
+    const projSet = new Set<string>();
+    for (let i = 0; i < entries.length; i++) {
+      const pn = entries[i].projectName;
+      if (pn) projSet.add(pn);
+    }
+    const distinctCount = Math.max(projectCount || 0, projSet.size);
+    const showProject = distinctCount > 1;
+    const colorMap = new Map<string, number>();
+    let colorSeq = 0;
+    for (const pn of projSet) {
+      colorMap.set(pn, colorSeq % 6);
+      colorSeq++;
+    }
+
+    const indexed = entries.map<IndexedEntry>((entry) => {
       const normalized = entry.relPath.replace(/\\/g, "/");
       const parts = splitPathSegments(normalized);
       const base = parts.pop() || normalized;
-      const dir = parts.join("/");
-      const fullText = entry.projectName ? `${entry.projectName}/${normalized}` : normalized;
-      const dirWithProj = entry.projectName
-        ? dir
-          ? `${entry.projectName}/${dir}`
-          : entry.projectName
-        : dir;
+      const relDir = parts.join("/");
+      const projectName = showProject ? entry.projectName || "" : "";
+      const fullText = projectName ? `${projectName}/${normalized}` : normalized;
+      const projectOffset = projectName ? 0 : -1;
+      const dirOffset = relDir ? (projectName ? projectName.length + 1 : 0) : -1;
+      const baseOffset = projectName
+        ? relDir
+          ? projectName.length + 1 + relDir.length + 1
+          : projectName.length + 1
+        : relDir
+          ? relDir.length + 1
+          : 0;
       const baseLower = base.toLowerCase();
       const dotIdx = baseLower.lastIndexOf(".");
       const baseStemLower = dotIdx > 0 ? baseLower.slice(0, dotIdx) : baseLower;
       const fullLower = fullText.toLowerCase();
       return {
         entry,
+        projectName,
+        projectLower: projectName.toLowerCase(),
         base,
         baseLower,
         baseStemLower,
         baseCompact: stripSeparators(baseStemLower),
-        dir: dirWithProj,
+        dir: relDir,
         fullText,
         fullLower,
         fullCompact: stripSeparators(fullLower),
         absLower: entry.absPath.replace(/\\/g, "/").toLowerCase(),
-        baseOffset: dirWithProj ? dirWithProj.length + 1 : 0,
+        projectOffset,
+        dirOffset,
+        baseOffset,
         isOpen: openSet.has(entry.absPath),
         isActive: entry.absPath === activeTabPath,
       };
     });
-  }, [entries, openTabPaths, activeTabPath]);
+
+    return {
+      indexedEntries: indexed,
+      projectColorMap: colorMap,
+      distinctProjectCount: distinctCount,
+    };
+  }, [entries, projectCount, openTabPaths, activeTabPath]);
 
   const { fileQuery, targetLine } = useMemo(() => parseQuickOpenInput(input), [input]);
 
   const filtered = useMemo<
-    { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[]
+    {
+      item: IndexedEntry;
+      projectHits?: Set<number>;
+      baseHits?: Set<number>;
+      dirHits?: Set<number>;
+    }[]
   >(() => {
     if (!open) return [];
     if (!fileQuery) {
       // Show open tabs first, then remaining workspace files
-      const openFirst: { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[] = [];
-      const rest: { item: IndexedEntry; baseHits?: Set<number>; dirHits?: Set<number> }[] = [];
+      const openFirst: {
+        item: IndexedEntry;
+        projectHits?: Set<number>;
+        baseHits?: Set<number>;
+        dirHits?: Set<number>;
+      }[] = [];
+      const rest: {
+        item: IndexedEntry;
+        projectHits?: Set<number>;
+        baseHits?: Set<number>;
+        dirHits?: Set<number>;
+      }[] = [];
       for (let i = 0; i < indexedEntries.length; i++) {
         const it = indexedEntries[i];
         if (it.isOpen) openFirst.push({ item: it });
@@ -462,6 +536,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
     const matches: {
       item: IndexedEntry;
       score: number;
+      projectHits: Set<number>;
       baseHits: Set<number>;
       dirHits: Set<number>;
     }[] = [];
@@ -470,7 +545,13 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
       const item = indexedEntries[i];
       const res = scoreEntry(tokens, item);
       if (res) {
-        matches.push({ item, score: res.score, baseHits: res.baseHits, dirHits: res.dirHits });
+        matches.push({
+          item,
+          score: res.score,
+          projectHits: res.projectHits,
+          baseHits: res.baseHits,
+          dirHits: res.dirHits,
+        });
       }
     }
 
@@ -527,12 +608,17 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Goto Anything... (vd: schema.rb, AuditLogTracker, admin audit, file:line)"
+          placeholder={
+            distinctProjectCount > 1
+              ? "Goto Anything (all projects)... vd: schema.rb, proj file, file:line"
+              : "Goto Anything... (vd: schema.rb, AuditLogTracker, admin audit, file:line)"
+          }
         />
         <div className="quick-open-list">
           {filtered.map((match, idx) => {
             const { item } = match;
             const gitSt = gitFileMap[item.entry.absPath];
+            const colorIdx = item.projectName ? projectColorMap.get(item.projectName) ?? 0 : 0;
             return (
               <div
                 key={item.entry.absPath}
@@ -543,6 +629,14 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
                 onMouseEnter={() => setSelectedIdx(idx)}
                 onClick={() => choose(item.entry)}
               >
+                {item.projectName && (
+                  <span
+                    className={`quick-open-project proj-c${colorIdx}`}
+                    title={item.projectName}
+                  >
+                    {renderHighlighted(item.projectName, match.projectHits)}
+                  </span>
+                )}
                 <FileIcon name={item.base} size={14} />
                 <span className={`quick-open-base ${gitSt ? `git-${gitSt}` : ""}`}>
                   {renderHighlighted(item.base, match.baseHits)}
@@ -573,7 +667,8 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
         </div>
         <div className="quick-open-footer">
           <span>
-            {entries.length.toLocaleString()} files indexed
+            {entries.length.toLocaleString()} files
+            {distinctProjectCount > 1 ? ` • ${distinctProjectCount} projects` : " indexed"}
             {targetLine ? ` • Jump to line ${targetLine}` : ""}
           </span>
           <span>↑↓ navigate • Enter open • :line</span>

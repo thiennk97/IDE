@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Logo thương hiệu mới độc lập 100%, mặc định Mariana + A File Icon, thêm Daylight Light theme, smart Cmd+P paste path/line & tự động cập nhật trong app."
+          BODY="MatchBoxIDE ${TAG} — Cmd+P tìm file toàn bộ dự án & hiển thị badge tên dự án ở đầu mỗi dòng, tự động bật popup cập nhật khi mở app / định kỳ 15 phút, và chỉ publish release khi build đủ cả macOS & Windows."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
