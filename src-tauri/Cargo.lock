@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "matchbox-ide"
-version = "0.1.4"
+version = "0.1.6"
 dependencies = [
  "ignore",
  "portable-pty",
