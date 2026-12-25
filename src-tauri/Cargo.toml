@@ -1,6 +1,6 @@
 [package]
 name = "matchbox-ide"
-version = "0.1.7"
+version = "0.1.8"
 description = "MatchBoxIDE — Lightweight Sublime-style IDE with native Antigravity ACP agent"
 authors = ["MatchBox"]
 edition = "2021"

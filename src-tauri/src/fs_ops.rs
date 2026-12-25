@@ -659,9 +659,11 @@ pub async fn search_workspace(
     let ctx = context_lines.unwrap_or(0).min(3);
     let per_file_limit = if ctx > 0 { 40 } else { 12 };
 
+    let root_path = Path::new(&root);
     let mut cmd = AsyncCommand::new(resolve_rg());
     crate::deps::configure_tokio_command(&mut cmd);
-    cmd.env("PATH", crate::deps::build_enriched_path());
+    cmd.env("PATH", crate::deps::build_enriched_path())
+        .current_dir(root_path);
     cmd.arg("--json")
         .arg("--mmap")
         .arg("--max-columns")
@@ -704,19 +706,79 @@ pub async fn search_workspace(
     if ctx > 0 {
         cmd.arg("-C").arg(ctx.to_string());
     }
+
+    // Parse Where/include_glob tokens:
+    // - Supports folder globs ("src/components/**"), plain folder paths ("src/components"),
+    //   file globs ("*.rb"), and exclusions ("!spec/**").
+    // - Running rg with current_dir(&root) + relative search paths makes --glob match accurately
+    //   on macOS/Windows even when app CWD is "/".
+    let mut direct_search_dirs: Vec<String> = Vec::new();
+    let mut has_non_dir_positive_glob = false;
+    let mut extra_globs: Vec<String> = Vec::new();
+
     if let Some(globs) = include_glob {
         for raw_glob in globs.split(',') {
-            let g = raw_glob.trim();
-            if !g.is_empty() {
-                cmd.arg("--glob").arg(g);
+            let trimmed = raw_glob.trim().replace('\\', "/");
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('!') {
+                let neg_body = trimmed[1..].trim_start_matches("./");
+                if !neg_body.is_empty() {
+                    extra_globs.push(format!("!{}", neg_body));
+                }
+                continue;
+            }
+            let normalized = trimmed.trim_start_matches("./");
+            if normalized.is_empty() {
+                continue;
+            }
+
+            // Detect folder-only pattern like "src/components/**" or plain folder "src/components"
+            let dir_candidate = normalized
+                .strip_suffix("/**")
+                .or_else(|| normalized.strip_suffix("/*"))
+                .unwrap_or(normalized)
+                .trim_end_matches('/');
+
+            let is_plain_dir_pattern = !dir_candidate.is_empty()
+                && !dir_candidate.contains('*')
+                && !dir_candidate.contains('?')
+                && !dir_candidate.contains('[')
+                && !dir_candidate.contains('{')
+                && !normalized.ends_with("/*")
+                && root_path.join(dir_candidate).is_dir();
+
+            if is_plain_dir_pattern {
+                direct_search_dirs.push(dir_candidate.to_string());
+                extra_globs.push(format!("{}/**", dir_candidate));
+            } else {
+                has_non_dir_positive_glob = true;
+                extra_globs.push(normalized.to_string());
             }
         }
     }
 
-    cmd.arg("--")
-        .arg(&query)
-        .arg(&root)
-        .stdout(Stdio::piped())
+    let use_direct_dirs = !direct_search_dirs.is_empty() && !has_non_dir_positive_glob;
+    if use_direct_dirs {
+        // Only pass negative globs; pass target folders directly to rg so it skips sibling folders
+        for g in &extra_globs {
+            if g.starts_with('!') {
+                cmd.arg("--glob").arg(g);
+            }
+        }
+        cmd.arg("--").arg(&query);
+        for d in &direct_search_dirs {
+            cmd.arg(d);
+        }
+    } else {
+        for g in &extra_globs {
+            cmd.arg("--glob").arg(g);
+        }
+        cmd.arg("--").arg(&query).arg(".");
+    }
+
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
@@ -755,7 +817,6 @@ pub async fn search_workspace(
     let mut reader = BufReader::new(stdout);
     let mut line_buf = Vec::with_capacity(4096);
 
-    let root_path = Path::new(&root);
     let mut groups: Vec<SearchFileGroup> = Vec::new();
     let mut group_index: HashMap<String, usize> = HashMap::new();
     let mut total_matches: usize = 0;
@@ -780,10 +841,26 @@ pub async fn search_workspace(
         }
 
         let data = &val["data"];
-        let abs_path = data["path"]["text"].as_str().unwrap_or("").to_string();
-        if abs_path.is_empty() {
+        let raw_path = data["path"]["text"].as_str().unwrap_or("");
+        if raw_path.is_empty() {
             continue;
         }
+        let cleaned_raw = raw_path
+            .strip_prefix("./")
+            .or_else(|| raw_path.strip_prefix(".\\"))
+            .unwrap_or(raw_path);
+        let (abs_path, rel_path_resolved) = if Path::new(cleaned_raw).is_absolute() {
+            let rel = Path::new(cleaned_raw)
+                .strip_prefix(root_path)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| cleaned_raw.to_string());
+            (cleaned_raw.to_string(), rel)
+        } else {
+            (
+                root_path.join(cleaned_raw).to_string_lossy().to_string(),
+                cleaned_raw.to_string(),
+            )
+        };
         let line_num = data["line_number"].as_u64().unwrap_or(1) as usize;
         let raw_text = data["lines"]["text"]
             .as_str()
@@ -816,14 +893,10 @@ pub async fn search_workspace(
         let idx = if let Some(&existing_idx) = group_index.get(&abs_path) {
             existing_idx
         } else {
-            let rel_path = Path::new(&abs_path)
-                .strip_prefix(root_path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| abs_path.clone());
             let new_idx = groups.len();
             groups.push(SearchFileGroup {
                 path: abs_path.clone(),
-                rel_path,
+                rel_path: rel_path_resolved,
                 match_count: 0,
                 lines: Vec::new(),
             });
