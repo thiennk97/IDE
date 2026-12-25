@@ -2072,34 +2072,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const userDisplayText = item.rawPrompt.trim() || "(Attached files)";
 
-    // Capture shadow Git tree checkpoint across all open projects BEFORE the agent runs
-    const checkpointRoots = Array.from(
-      new Set(
-        [
-          existingThread?.workspaceDir,
-          workspaceDirRef.current,
-          ...openProjectsRef.current,
-        ].filter((d): d is string => Boolean(d && d.trim()))
-      )
-    );
-    let capturedCheckpoints: GitCheckpoint[] = [];
-    if (checkpointRoots.length > 0) {
-      try {
-        capturedCheckpoints = await gitCreateCheckpoints(checkpointRoots);
-        if (capturedCheckpoints.length > 0) {
-          saveSessionCheckpoint(sessionId, priorUserCount, userDisplayText, capturedCheckpoints);
-        }
-      } catch {
-        // non-git workspace or git unavailable — gracefully skip checkpoint
-      }
-    }
-
     const userMsg: ChatMessage = {
       id: userMsgId,
       role: "user",
       text: userDisplayText,
       attachments: item.attachmentLabels.length > 0 ? item.attachmentLabels : undefined,
-      checkpoints: capturedCheckpoints.length > 0 ? capturedCheckpoints : undefined,
     };
     const assistantId = `a-${Date.now() + 1}-${Math.random().toString(36).slice(2, 5)}`;
     const assistantMsg: ChatMessage = {
@@ -2110,6 +2087,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       tools: [],
     };
 
+    // Render user message & streaming state IMMEDIATELY (0ms) so the prompt never disappears
     streamingSessionsRef.current.add(sessionId);
     activeAssistantBySessionRef.current[sessionId] = assistantId;
     setSavedThreadId(workspaceDirRef.current, providerRef.current, sessionId);
@@ -2126,6 +2104,36 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       errorMsg: null,
       lastAccessedAt: Date.now(),
     }));
+    if (activeSessionIdRef.current === sessionId) {
+      scrollToBottomNow();
+    }
+
+    // Capture shadow Git tree checkpoint across all open projects BEFORE calling acpPrompt
+    const checkpointRoots = Array.from(
+      new Set(
+        [
+          existingThread?.workspaceDir,
+          workspaceDirRef.current,
+          ...openProjectsRef.current,
+        ].filter((d): d is string => Boolean(d && d.trim()))
+      )
+    );
+    if (checkpointRoots.length > 0) {
+      try {
+        const capturedCheckpoints = await gitCreateCheckpoints(checkpointRoots);
+        if (capturedCheckpoints.length > 0) {
+          saveSessionCheckpoint(sessionId, priorUserCount, userDisplayText, capturedCheckpoints);
+          updateThread(sessionId, (t) => ({
+            ...t,
+            messages: t.messages.map((m) =>
+              m.id === userMsgId ? { ...m, checkpoints: capturedCheckpoints } : m
+            ),
+          }));
+        }
+      } catch {
+        // non-git workspace or git unavailable — gracefully skip checkpoint
+      }
+    }
 
     const inlineImgs: InlineImageAttachment[] = item.images.map((img) => ({
       mimeType: img.mimeType,

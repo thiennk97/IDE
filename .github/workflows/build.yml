@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Fix Find in Folder (tìm trong 1 thư mục cụ thể & ô Where: dùng ripgrep đúng current_dir), kết hợp toàn bộ cải tiến v0.1.7 (Cmd+Z/Redo/Cmd+W, phím tắt Editor, Chat Rollback)."
+          BODY="MatchBoxIDE ${TAG} — Hiện tin nhắn chat ngay lập tức (0ms) + tự cuộn xuống khi gửi, và tăng tốc chụp checkpoint Rollback lên ~50x bằng cách kế thừa .git/index."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

@@ -660,6 +660,22 @@ fn snapshot_working_tree(repo_root: &str) -> Result<String, String> {
     ));
     let _guard = TempFileGuard(vec![tmp_index.clone()]);
 
+    // Seed temp index from existing .git/index so git only hashes modified/untracked files
+    // instead of re-hashing every tracked file in large repos (50ms vs 3-5s).
+    if let Ok(index_rel) = run_git(repo_root, &["rev-parse", "--git-path", "index"]) {
+        let index_rel = index_rel.trim();
+        if !index_rel.is_empty() {
+            let src_index = if Path::new(index_rel).is_absolute() {
+                PathBuf::from(index_rel)
+            } else {
+                Path::new(repo_root).join(index_rel)
+            };
+            if src_index.is_file() {
+                let _ = fs::copy(&src_index, &tmp_index);
+            }
+        }
+    }
+
     // Stage all tracked & non-ignored untracked files into the temporary index
     let add_out = new_git_command(repo_root)
         .env("GIT_INDEX_FILE", &tmp_index)
