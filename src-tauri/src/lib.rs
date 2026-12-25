@@ -11,7 +11,7 @@ use acp::AcpState;
 use deps::DepsState;
 use fs_ops::SearchState;
 use lsp::LspState;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use terminal::TerminalState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -21,6 +21,100 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+
+                let app_menu = SubmenuBuilder::new(app, "MatchBoxIDE")
+                    .about(None)
+                    .separator()
+                    .services()
+                    .separator()
+                    .hide()
+                    .hide_others()
+                    .show_all()
+                    .separator()
+                    .quit()
+                    .build()?;
+
+                let save_item = MenuItemBuilder::with_id("menu-save", "Save")
+                    .accelerator("CmdOrCtrl+S")
+                    .build(app)?;
+                let close_tab_item = MenuItemBuilder::with_id("menu-close-tab", "Close Tab")
+                    .accelerator("CmdOrCtrl+W")
+                    .build(app)?;
+                let close_win_item = MenuItemBuilder::with_id("menu-close-window", "Close Window")
+                    .accelerator("CmdOrCtrl+Shift+W")
+                    .build(app)?;
+
+                let file_menu = SubmenuBuilder::new(app, "File")
+                    .item(&save_item)
+                    .item(&close_tab_item)
+                    .separator()
+                    .item(&close_win_item)
+                    .build()?;
+
+                // Custom Undo/Redo items prevent macOS PredefinedMenuItem::undo/redo from
+                // swallowing Cmd+Z / Cmd+Shift+Z before CodeMirror receives them.
+                let undo_item = MenuItemBuilder::with_id("menu-undo", "Undo")
+                    .accelerator("CmdOrCtrl+Z")
+                    .build(app)?;
+                let redo_item = MenuItemBuilder::with_id("menu-redo", "Redo")
+                    .accelerator("CmdOrCtrl+Shift+Z")
+                    .build(app)?;
+
+                let edit_menu = SubmenuBuilder::new(app, "Edit")
+                    .item(&undo_item)
+                    .item(&redo_item)
+                    .separator()
+                    .item(&PredefinedMenuItem::cut(app, None)?)
+                    .item(&PredefinedMenuItem::copy(app, None)?)
+                    .item(&PredefinedMenuItem::paste(app, None)?)
+                    .item(&PredefinedMenuItem::select_all(app, None)?)
+                    .build()?;
+
+                let view_menu = SubmenuBuilder::new(app, "View")
+                    .fullscreen()
+                    .build()?;
+
+                let window_menu = SubmenuBuilder::new(app, "Window")
+                    .minimize()
+                    .maximize()
+                    .build()?;
+
+                let menu = MenuBuilder::new(app)
+                    .item(&app_menu)
+                    .item(&file_menu)
+                    .item(&edit_menu)
+                    .item(&view_menu)
+                    .item(&window_menu)
+                    .build()?;
+
+                app.set_menu(menu)?;
+                app.on_menu_event(|app_handle, event| {
+                    match event.id().as_ref() {
+                        "menu-undo" => {
+                            let _ = app_handle.emit("menu-action", "undo");
+                        }
+                        "menu-redo" => {
+                            let _ = app_handle.emit("menu-action", "redo");
+                        }
+                        "menu-save" => {
+                            let _ = app_handle.emit("menu-action", "save");
+                        }
+                        "menu-close-tab" => {
+                            let _ = app_handle.emit("menu-action", "close-tab");
+                        }
+                        "menu-close-window" => {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.close();
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+
             #[cfg(target_os = "windows")]
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_decorations(false);
@@ -63,6 +157,9 @@ pub fn run() {
             git_ops::git_commit,
             git_ops::git_file_gutter,
             git_ops::git_line_blame,
+            git_ops::git_create_checkpoints,
+            git_ops::git_checkpoint_diff,
+            git_ops::git_restore_checkpoints,
             lsp::lsp_start,
             lsp::lsp_did_open,
             lsp::lsp_did_change,

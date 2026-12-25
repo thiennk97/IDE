@@ -28,6 +28,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Undo2,
   Upload,
   UserCircle2,
   X,
@@ -42,6 +43,9 @@ import {
   acpPrompt,
   acpSetModel,
   acpStart,
+  gitCheckpointDiff,
+  gitCreateCheckpoints,
+  gitRestoreCheckpoints,
   onAcpDisconnected,
   onAcpUpdate,
   pickFilesToAttach,
@@ -49,6 +53,8 @@ import {
   type AcpSessionSummary,
   type AcpUpdatePayload,
   type AgentProvider,
+  type GitCheckpoint,
+  type GitCheckpointChange,
   type InlineImageAttachment,
 } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
@@ -157,6 +163,75 @@ interface RunningSubagentInfo {
 const MAX_PASTED_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
 const MAX_PASTED_IMAGES = 8;
 const MAX_CACHED_IDLE_THREADS = 10;
+const CHECKPOINTS_STORAGE_KEY = "matchbox_ide_chat_checkpoints_v1";
+const MAX_STORED_CHECKPOINT_SESSIONS = 40;
+
+interface StoredPromptCheckpoint {
+  userIndex: number;
+  textPrefix: string;
+  checkpoints: GitCheckpoint[];
+}
+
+function loadSessionCheckpoints(sessionId: string): StoredPromptCheckpoint[] {
+  try {
+    const raw = localStorage.getItem(CHECKPOINTS_STORAGE_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, StoredPromptCheckpoint[]>;
+    return Array.isArray(map[sessionId]) ? map[sessionId] : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSessionCheckpoint(
+  sessionId: string,
+  userIndex: number,
+  text: string,
+  checkpoints: GitCheckpoint[]
+) {
+  if (!sessionId || checkpoints.length === 0) return;
+  try {
+    const raw = localStorage.getItem(CHECKPOINTS_STORAGE_KEY);
+    const map: Record<string, StoredPromptCheckpoint[]> = raw ? JSON.parse(raw) : {};
+    const list = Array.isArray(map[sessionId]) ? map[sessionId] : [];
+    const entry: StoredPromptCheckpoint = {
+      userIndex,
+      textPrefix: text.trim().slice(0, 80),
+      checkpoints,
+    };
+    const nextList = [...list.filter((e) => e.userIndex !== userIndex), entry];
+    delete map[sessionId];
+    map[sessionId] = nextList;
+    const keys = Object.keys(map);
+    if (keys.length > MAX_STORED_CHECKPOINT_SESSIONS) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_STORED_CHECKPOINT_SESSIONS)) {
+        delete map[oldKey];
+      }
+    }
+    localStorage.setItem(CHECKPOINTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function hydrateCheckpointsForMessages(
+  sessionId: string,
+  messages: ChatMessage[]
+): ChatMessage[] {
+  const stored = loadSessionCheckpoints(sessionId);
+  if (stored.length === 0) return messages;
+  let userIdx = 0;
+  return messages.map((m) => {
+    if (m.role !== "user") return m;
+    const idx = userIdx++;
+    if (m.checkpoints && m.checkpoints.length > 0) return m;
+    const matched = stored.find((s) => s.userIndex === idx);
+    if (matched && matched.checkpoints.length > 0) {
+      return { ...m, checkpoints: matched.checkpoints };
+    }
+    return m;
+  });
+}
 
 interface PastedImageItem {
   id: string;
@@ -173,6 +248,8 @@ interface ChatMessage {
   thoughts?: string;
   tools?: ToolCallItem[];
   plan?: PlanStepItem[];
+  checkpoints?: GitCheckpoint[];
+  rolledBackAt?: number;
 }
 
 interface QueuedPromptItem {
@@ -404,6 +481,7 @@ interface ChatMessageRowProps {
   isCurrentStreamingBubble: boolean;
   onToggleThought: (msgId: string) => void;
   onRetryPrompt?: (text: string) => void;
+  onRequestRollback?: (msg: ChatMessage) => void;
 }
 
 const LogoLoading: React.FC<{ size?: number; className?: string }> = ({
@@ -557,6 +635,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     isCurrentStreamingBubble,
     onToggleThought,
     onRetryPrompt,
+    onRequestRollback,
   }) => {
     const [copied, setCopied] = useState(false);
     const [toolsExpanded, setToolsExpanded] = useState(false);
@@ -606,6 +685,22 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           )}
           <div className="chat-bubble user">{msg.text}</div>
           <div className="msg-hover-actions user">
+            {msg.rolledBackAt && (
+              <span className="msg-rolled-back-badge" title="Đã khôi phục code về trước yêu cầu này">
+                Đã rollback
+              </span>
+            )}
+            {onRequestRollback && msg.checkpoints && msg.checkpoints.length > 0 && (
+              <button
+                type="button"
+                className="msg-action-btn rollback"
+                onClick={() => onRequestRollback(msg)}
+                title="Rollback code đã thay đổi kể từ yêu cầu này"
+              >
+                <Undo2 size={11} />
+                <span>Rollback</span>
+              </button>
+            )}
             <button
               type="button"
               className="msg-action-btn"
@@ -810,6 +905,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [editingQueueText, setEditingQueueText] = useState("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [subagentListOpen, setSubagentListOpen] = useState(false);
+  const [rollbackDialog, setRollbackDialog] = useState<{
+    msgId: string;
+    promptText: string;
+    checkpoints: GitCheckpoint[];
+    loading: boolean;
+    restoring: boolean;
+    changes: GitCheckpointChange[];
+    error: string | null;
+  } | null>(null);
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
+  const rollbackNoticeTimerRef = useRef<number | null>(null);
+
+  const showRollbackNotice = useCallback((text: string) => {
+    if (rollbackNoticeTimerRef.current !== null) {
+      window.clearTimeout(rollbackNoticeTimerRef.current);
+    }
+    setRollbackNotice(text);
+    rollbackNoticeTimerRef.current = window.setTimeout(() => {
+      rollbackNoticeTimerRef.current = null;
+      setRollbackNotice(null);
+    }, 3600);
+  }, []);
 
   // Per-(provider, workspace) view snapshot so switching Project or Provider never loses running threads!
   const contextViewsRef = useRef<
@@ -1287,7 +1404,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   text: `Loaded thread: ${sess.title}`,
                 },
               ]
-            : t.messages,
+            : hydrateCheckpointsForMessages(sess.sessionId, t.messages),
       }));
       if (activeContextKeyRef.current !== ctxKey) return;
       if (info.models.length > 0) setModels(info.models);
@@ -1940,7 +2057,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const refPrefixes = item.refs.map((r) => `@[${r.path}:${r.lineRange}]`);
     const baseText = item.rawPrompt.trim() || "Please inspect the attached file(s).";
     const existingThread = threadsByIdRef.current[sessionId];
-    const isFirstUserTurn = !existingThread?.messages.some((m) => m.role === "user");
+    const priorUserCount = existingThread
+      ? existingThread.messages.filter((m) => m.role === "user").length
+      : 0;
+    const isFirstUserTurn = priorUserCount === 0;
     const projectsHint =
       isFirstUserTurn && openProjectsRef.current.length > 1
         ? `[Open workspace folders: ${openProjectsRef.current.join(", ")}]\n`
@@ -1949,11 +2069,37 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       projectsHint +
       (refPrefixes.length > 0 ? `${refPrefixes.join(" ")}\n${baseText}` : baseText);
 
+    const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const userDisplayText = item.rawPrompt.trim() || "(Attached files)";
+
+    // Capture shadow Git tree checkpoint across all open projects BEFORE the agent runs
+    const checkpointRoots = Array.from(
+      new Set(
+        [
+          existingThread?.workspaceDir,
+          workspaceDirRef.current,
+          ...openProjectsRef.current,
+        ].filter((d): d is string => Boolean(d && d.trim()))
+      )
+    );
+    let capturedCheckpoints: GitCheckpoint[] = [];
+    if (checkpointRoots.length > 0) {
+      try {
+        capturedCheckpoints = await gitCreateCheckpoints(checkpointRoots);
+        if (capturedCheckpoints.length > 0) {
+          saveSessionCheckpoint(sessionId, priorUserCount, userDisplayText, capturedCheckpoints);
+        }
+      } catch {
+        // non-git workspace or git unavailable — gracefully skip checkpoint
+      }
+    }
+
     const userMsg: ChatMessage = {
-      id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: userMsgId,
       role: "user",
-      text: item.rawPrompt.trim() || "(Attached files)",
+      text: userDisplayText,
       attachments: item.attachmentLabels.length > 0 ? item.attachmentLabels : undefined,
+      checkpoints: capturedCheckpoints.length > 0 ? capturedCheckpoints : undefined,
     };
     const assistantId = `a-${Date.now() + 1}-${Math.random().toString(36).slice(2, 5)}`;
     const assistantMsg: ChatMessage = {
@@ -2097,6 +2243,69 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     const sid = activeSessionIdRef.current;
     if (sid) enqueueOrSendPromptRef.current(sid, promptText);
   }, []);
+
+  const handleRequestRollback = useCallback(
+    async (msg: ChatMessage) => {
+      if (!msg.checkpoints || msg.checkpoints.length === 0) return;
+      setRollbackDialog({
+        msgId: msg.id,
+        promptText: msg.text,
+        checkpoints: msg.checkpoints,
+        loading: true,
+        restoring: false,
+        changes: [],
+        error: null,
+      });
+      try {
+        const changes = await gitCheckpointDiff(msg.checkpoints);
+        if (changes.length === 0) {
+          setRollbackDialog(null);
+          showRollbackNotice("Không có thay đổi code nào kể từ yêu cầu này.");
+          return;
+        }
+        setRollbackDialog((prev) =>
+          prev && prev.msgId === msg.id ? { ...prev, loading: false, changes } : prev
+        );
+      } catch (err) {
+        setRollbackDialog((prev) =>
+          prev && prev.msgId === msg.id
+            ? { ...prev, loading: false, error: `Không thể kiểm tra thay đổi: ${String(err)}` }
+            : prev
+        );
+      }
+    },
+    [showRollbackNotice]
+  );
+
+  const handleConfirmRollback = useCallback(async () => {
+    if (!rollbackDialog || rollbackDialog.restoring) return;
+    const { msgId, checkpoints } = rollbackDialog;
+    setRollbackDialog((prev) => (prev ? { ...prev, restoring: true, error: null } : null));
+    try {
+      const res = await gitRestoreCheckpoints(checkpoints);
+      const sid = activeSessionIdRef.current;
+      if (sid) {
+        updateThread(sid, (t) => ({
+          ...t,
+          messages: t.messages.map((m) =>
+            m.id === msgId ? { ...m, rolledBackAt: Date.now() } : m
+          ),
+        }));
+      }
+      setRollbackDialog(null);
+      onAgentTurnCompleteRef.current();
+      const total = res.restoredCount + res.deletedCount;
+      showRollbackNotice(
+        `Đã rollback ${total} file (${res.restoredCount} khôi phục, ${res.deletedCount} xoá file mới).`
+      );
+    } catch (err) {
+      setRollbackDialog((prev) =>
+        prev
+          ? { ...prev, restoring: false, error: `Rollback thất bại: ${String(err)}` }
+          : null
+      );
+    }
+  }, [rollbackDialog, showRollbackNotice]);
 
   useEffect(() => {
     if (
@@ -3170,6 +3379,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }
               onToggleThought={handleToggleThought}
               onRetryPrompt={handleRetryPrompt}
+              onRequestRollback={handleRequestRollback}
             />
           ))}
           {isStreaming &&
@@ -3547,6 +3757,106 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </div>
         </div>
       </form>
+
+      {rollbackNotice && (
+        <div className="agent-rollback-notice">
+          <Undo2 size={12} />
+          <span>{rollbackNotice}</span>
+        </div>
+      )}
+
+      {rollbackDialog && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !rollbackDialog.restoring && setRollbackDialog(null)}
+        >
+          <div className="rollback-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="rollback-modal-header">
+              <div className="rollback-modal-title">
+                <Undo2 size={14} className="accent-icon" />
+                <span>Rollback code về trước yêu cầu này</span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={rollbackDialog.restoring}
+                onClick={() => setRollbackDialog(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="rollback-modal-body">
+              <div className="rollback-prompt-preview" title={rollbackDialog.promptText}>
+                “{rollbackDialog.promptText.slice(0, 140)}
+                {rollbackDialog.promptText.length > 140 ? "…" : ""}”
+              </div>
+              {rollbackDialog.loading ? (
+                <div className="rollback-loading">
+                  <LogoLoading size={14} />
+                  <span>Đang quét các file đã thay đổi...</span>
+                </div>
+              ) : rollbackDialog.error ? (
+                <div className="rollback-error">{rollbackDialog.error}</div>
+              ) : (
+                <>
+                  <div className="rollback-summary">
+                    Sẽ hoàn tác <strong>{rollbackDialog.changes.length}</strong> file đã thay đổi kể
+                    từ yêu cầu này:
+                  </div>
+                  <div className="rollback-file-list">
+                    {rollbackDialog.changes.map((ch) => (
+                      <button
+                        key={`${ch.root}:${ch.relPath}`}
+                        type="button"
+                        className="rollback-file-row"
+                        onClick={() => onOpenFile(ch.absPath)}
+                        title={ch.absPath}
+                      >
+                        <span className={`rollback-status-badge st-${ch.status.toLowerCase()}`}>
+                          {ch.status === "A"
+                            ? "Xoá mới"
+                            : ch.status === "D"
+                              ? "Khôi phục"
+                              : "Hoàn tác"}
+                        </span>
+                        <FileIcon name={ch.relPath} size={13} />
+                        <span className="rollback-file-path">{ch.relPath}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="rollback-modal-footer">
+              <button
+                type="button"
+                className="topbar-btn"
+                disabled={rollbackDialog.restoring}
+                onClick={() => setRollbackDialog(null)}
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                className="rollback-confirm-btn"
+                disabled={
+                  rollbackDialog.loading ||
+                  rollbackDialog.restoring ||
+                  rollbackDialog.changes.length === 0
+                }
+                onClick={() => void handleConfirmRollback()}
+              >
+                <Undo2 size={12} />
+                <span>
+                  {rollbackDialog.restoring
+                    ? "Đang rollback..."
+                    : `Rollback ${rollbackDialog.changes.length} file`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

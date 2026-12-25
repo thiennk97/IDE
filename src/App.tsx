@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch as relaunchApp } from "@tauri-apps/plugin-process";
@@ -2174,6 +2175,42 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [closeTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
+
+  // Native macOS menu bar events (Cmd+Z/Shift+Z for non-CodeMirror inputs, Cmd+S, Cmd+W)
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<string>("menu-action", (event) => {
+      const action = event.payload;
+      if (action === "undo" || action === "redo") {
+        const active = document.activeElement;
+        if (active && active.closest(".cm-editor")) return;
+        try {
+          document.execCommand(action);
+        } catch {
+          // ignore
+        }
+      } else if (action === "save") {
+        void saveActiveFile();
+      } else if (action === "close-tab") {
+        if (showingFindResultsRef.current) {
+          setFindResultsTab(null);
+          setShowingFindResults(false);
+        } else if (diffViewRef.current) {
+          setDiffView(null);
+        } else if (activeTabPathRef.current) {
+          closeTab(activeTabPathRef.current);
+        }
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [closeTab, saveActiveFile]);
 
   const applyPackagesBundle = useCallback((bundle: PackagesBundle) => {
     packagesDirRef.current = bundle.packagesDir;

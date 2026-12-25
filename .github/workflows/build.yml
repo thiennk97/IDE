@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Cập nhật logo MatchBoxIDE mới (icon stacked </> xanh dương) cho app macOS/Windows & website."
+          BODY="MatchBoxIDE ${TAG} — Fix Cmd+Z / Cmd+Shift+Z / Cmd+W trên macOS, giữ undo history khi chuyển tab, bổ sung đầy đủ phím tắt Editor (Sublime/VS Code), và thêm nút Rollback code theo từng yêu cầu chat giống Antigravity."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

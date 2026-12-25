@@ -58,6 +58,30 @@ pub struct GitBlameInfo {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCheckpoint {
+    pub root: String,
+    pub tree_sha: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCheckpointChange {
+    pub root: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    pub status: String, // "A" (added since checkpoint) | "M" (modified) | "D" (deleted)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRollbackResult {
+    pub restored_count: usize,
+    pub deleted_count: usize,
+    pub files: Vec<String>,
+}
+
 fn new_git_command(root: &str) -> Command {
     let mut cmd = Command::new("git");
     crate::deps::configure_std_command(&mut cmd);
@@ -623,4 +647,259 @@ pub async fn git_line_blame(
     })
     .await
     .map_err(|e| format!("git_line_blame task failed: {}", e))?
+}
+
+/// Captures a snapshot of the entire working tree (tracked + non-ignored untracked files)
+/// as a Git tree object using a temporary index file, without touching the user's real index/stash.
+fn snapshot_working_tree(repo_root: &str) -> Result<String, String> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_index = std::env::temp_dir().join(format!(
+        "matchbox-cp-idx-{}-{}.idx",
+        std::process::id(),
+        seq
+    ));
+    let _guard = TempFileGuard(vec![tmp_index.clone()]);
+
+    // Stage all tracked & non-ignored untracked files into the temporary index
+    let add_out = new_git_command(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["add", "-A"])
+        .output()
+        .map_err(|e| format!("git add -A failed: {}", e))?;
+    if !add_out.status.success() {
+        return Err(String::from_utf8_lossy(&add_out.stderr).trim().to_string());
+    }
+
+    let tree_out = new_git_command(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["write-tree"])
+        .output()
+        .map_err(|e| format!("git write-tree failed: {}", e))?;
+    if !tree_out.status.success() {
+        return Err(String::from_utf8_lossy(&tree_out.stderr).trim().to_string());
+    }
+
+    let sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if sha.len() < 7 {
+        return Err("Invalid tree SHA from git write-tree".to_string());
+    }
+    Ok(sha)
+}
+
+/// Computes file changes from `checkpoint_tree` to the current working tree.
+fn diff_tree_to_working_tree(
+    repo_root: &str,
+    checkpoint_tree: &str,
+) -> Result<Vec<GitCheckpointChange>, String> {
+    let current_tree = snapshot_working_tree(repo_root)?;
+    if current_tree == checkpoint_tree {
+        return Ok(Vec::new());
+    }
+
+    let out = new_git_command(repo_root)
+        .args([
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            checkpoint_tree,
+            &current_tree,
+        ])
+        .output()
+        .map_err(|e| format!("git diff-tree failed: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    let mut changes = Vec::new();
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let Some(status_bytes) = parts.next() {
+        if status_bytes.is_empty() {
+            break;
+        }
+        let path_bytes = match parts.next() {
+            Some(p) if !p.is_empty() => p,
+            _ => break,
+        };
+        let status_raw = String::from_utf8_lossy(status_bytes);
+        let status_ch = status_raw.chars().next().unwrap_or('M');
+        let status = match status_ch {
+            'A' => "A",
+            'D' => "D",
+            _ => "M",
+        }
+        .to_string();
+
+        let rel_path = String::from_utf8_lossy(path_bytes).to_string();
+        let abs_path = Path::new(repo_root)
+            .join(&rel_path)
+            .to_string_lossy()
+            .to_string();
+        changes.push(GitCheckpointChange {
+            root: repo_root.to_string(),
+            rel_path,
+            abs_path,
+            status,
+        });
+    }
+    Ok(changes)
+}
+
+#[tauri::command]
+pub async fn git_create_checkpoints(roots: Vec<String>) -> Result<Vec<GitCheckpoint>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut seen_repos = std::collections::HashSet::new();
+        let mut checkpoints = Vec::new();
+
+        for dir in roots {
+            if dir.trim().is_empty() {
+                continue;
+            }
+            let top = match run_git(&dir, &["rev-parse", "--show-toplevel"]) {
+                Ok(s) => s.trim().to_string(),
+                Err(_) => continue,
+            };
+            if top.is_empty() || !seen_repos.insert(top.clone()) {
+                continue;
+            }
+            if let Ok(tree_sha) = snapshot_working_tree(&top) {
+                checkpoints.push(GitCheckpoint {
+                    root: top,
+                    tree_sha,
+                });
+            }
+        }
+        Ok(checkpoints)
+    })
+    .await
+    .map_err(|e| format!("git_create_checkpoints task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_checkpoint_diff(
+    checkpoints: Vec<GitCheckpoint>,
+) -> Result<Vec<GitCheckpointChange>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut all_changes = Vec::new();
+        for cp in checkpoints {
+            if let Ok(mut ch) = diff_tree_to_working_tree(&cp.root, &cp.tree_sha) {
+                all_changes.append(&mut ch);
+            }
+        }
+        Ok(all_changes)
+    })
+    .await
+    .map_err(|e| format!("git_checkpoint_diff task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_restore_checkpoints(
+    checkpoints: Vec<GitCheckpoint>,
+) -> Result<GitRollbackResult, String> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+
+        let mut restored_count = 0usize;
+        let mut deleted_count = 0usize;
+        let mut touched_files = Vec::new();
+
+        for cp in checkpoints {
+            let changes = diff_tree_to_working_tree(&cp.root, &cp.tree_sha)?;
+            if changes.is_empty() {
+                continue;
+            }
+
+            let mut to_delete: Vec<&GitCheckpointChange> = Vec::new();
+            let mut to_restore: Vec<&GitCheckpointChange> = Vec::new();
+            for ch in &changes {
+                if ch.status == "A" {
+                    to_delete.push(ch);
+                } else {
+                    to_restore.push(ch);
+                }
+            }
+
+            // 1) Delete files that were created after the checkpoint
+            let root_path = Path::new(&cp.root);
+            for ch in to_delete {
+                let target = root_path.join(&ch.rel_path);
+                if target.exists() {
+                    if target.is_dir() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                    // Clean up empty parent directories created since checkpoint
+                    let mut parent = target.parent();
+                    while let Some(p) = parent {
+                        if p == root_path || !p.starts_with(root_path) {
+                            break;
+                        }
+                        if fs::remove_dir(p).is_err() {
+                            break;
+                        }
+                        parent = p.parent();
+                    }
+                }
+                deleted_count += 1;
+                touched_files.push(ch.rel_path.clone());
+            }
+
+            // 2) Restore modified/deleted files from checkpoint tree using a temp index
+            if !to_restore.is_empty() {
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_index = std::env::temp_dir().join(format!(
+                    "matchbox-cp-restore-{}-{}.idx",
+                    std::process::id(),
+                    seq
+                ));
+                let _guard = TempFileGuard(vec![tmp_index.clone()]);
+
+                let read_out = new_git_command(&cp.root)
+                    .env("GIT_INDEX_FILE", &tmp_index)
+                    .args(["read-tree", &cp.tree_sha])
+                    .output()
+                    .map_err(|e| format!("git read-tree failed: {}", e))?;
+                if !read_out.status.success() {
+                    return Err(String::from_utf8_lossy(&read_out.stderr).trim().to_string());
+                }
+
+                let mut child = new_git_command(&cp.root)
+                    .env("GIT_INDEX_FILE", &tmp_index)
+                    .args(["checkout-index", "-f", "--stdin", "-z"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("git checkout-index spawn failed: {}", e))?;
+
+                if let Some(mut stdin) = child.stdin.take() {
+                    for ch in &to_restore {
+                        let _ = stdin.write_all(ch.rel_path.as_bytes());
+                        let _ = stdin.write_all(&[0]);
+                    }
+                }
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("git checkout-index wait failed: {}", e))?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+
+                for ch in &to_restore {
+                    restored_count += 1;
+                    touched_files.push(ch.rel_path.clone());
+                }
+            }
+        }
+
+        Ok(GitRollbackResult {
+            restored_count,
+            deleted_count,
+            files: touched_files,
+        })
+    })
+    .await
+    .map_err(|e| format!("git_restore_checkpoints task failed: {}", e))?
 }

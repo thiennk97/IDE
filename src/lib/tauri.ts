@@ -118,6 +118,24 @@ export interface GitBlameInfo {
   summary: string;
 }
 
+export interface GitCheckpoint {
+  root: string;
+  treeSha: string;
+}
+
+export interface GitCheckpointChange {
+  root: string;
+  relPath: string;
+  absPath: string;
+  status: "A" | "M" | "D" | string;
+}
+
+export interface GitRollbackResult {
+  restoredCount: number;
+  deletedCount: number;
+  files: string[];
+}
+
 export interface LspStatus {
   language: string;
   serverName: string;
@@ -365,6 +383,15 @@ export const gitFileGutter = (root: string, absPath: string, liveContent?: strin
 
 export const gitLineBlame = (root: string, absPath: string, line: number) =>
   invoke<GitBlameInfo | null>("git_line_blame", { root, absPath, line });
+
+export const gitCreateCheckpoints = (roots: string[]) =>
+  invoke<GitCheckpoint[]>("git_create_checkpoints", { roots });
+
+export const gitCheckpointDiff = (checkpoints: GitCheckpoint[]) =>
+  invoke<GitCheckpointChange[]>("git_checkpoint_diff", { checkpoints });
+
+export const gitRestoreCheckpoints = (checkpoints: GitCheckpoint[]) =>
+  invoke<GitRollbackResult>("git_restore_checkpoints", { checkpoints });
 
 // LSP Operations
 export const lspStart = (workspaceDir: string, language: string) =>

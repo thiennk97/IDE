@@ -5913,6 +5913,225 @@ body,
   color: var(--text);
 }
 
+.msg-action-btn.rollback:hover {
+  background: rgba(236, 95, 103, 0.14);
+  border-color: rgba(236, 95, 103, 0.4);
+  color: var(--red);
+}
+
+.msg-rolled-back-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(236, 95, 103, 0.12);
+  color: var(--red);
+  border: 1px solid rgba(236, 95, 103, 0.28);
+}
+
+.agent-rollback-notice {
+  position: absolute;
+  bottom: 72px;
+  left: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  color: var(--text);
+  font-size: 12px;
+  z-index: 30;
+}
+
+.rollback-modal {
+  width: 480px;
+  max-width: 92vw;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.rollback-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.rollback-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.rollback-modal-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rollback-prompt-preview {
+  font-size: 12px;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  line-height: 1.45;
+}
+
+.rollback-summary {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.rollback-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  padding: 10px 0;
+}
+
+.rollback-error {
+  font-size: 12px;
+  color: var(--red);
+  background: rgba(236, 95, 103, 0.1);
+  border: 1px solid rgba(236, 95, 103, 0.3);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.rollback-file-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px;
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.rollback-file-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rollback-file-row:hover {
+  background: var(--bg-active);
+}
+
+.rollback-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.rollback-status-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.rollback-status-badge.st-m {
+  background: rgba(249, 145, 87, 0.16);
+  color: #f9a66c;
+}
+
+.rollback-status-badge.st-a {
+  background: rgba(236, 95, 103, 0.16);
+  color: var(--red);
+}
+
+.rollback-status-badge.st-d {
+  background: rgba(153, 199, 148, 0.16);
+  color: var(--green);
+}
+
+.rollback-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.rollback-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(236, 95, 103, 0.55);
+  background: rgba(236, 95, 103, 0.2);
+  color: #ff8e94;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rollback-confirm-btn:hover:not(:disabled) {
+  background: rgba(236, 95, 103, 0.32);
+  color: #ffffff;
+}
+
+.rollback-confirm-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+[data-theme="daylight"] .rollback-modal {
+  box-shadow: 0 12px 32px rgba(31, 35, 40, 0.16);
+}
+
+[data-theme="daylight"] .rollback-file-list {
+  background: rgba(31, 35, 40, 0.03);
+}
+
+[data-theme="daylight"] .rollback-confirm-btn {
+  background: #cf222e;
+  border-color: #cf222e;
+  color: #ffffff;
+}
+
+[data-theme="daylight"] .rollback-confirm-btn:hover:not(:disabled) {
+  background: #a40e26;
+}
+
 .provider-bg-dot {
   width: 6px;
   height: 6px;

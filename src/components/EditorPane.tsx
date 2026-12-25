@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Compartment,
+  EditorSelection,
   EditorState,
+  Prec,
   RangeSet,
   RangeSetBuilder,
   StateEffect,
@@ -26,11 +29,26 @@ import {
   rectangularSelection,
 } from "@codemirror/view";
 import {
+  copyLineDown,
+  copyLineUp,
+  cursorMatchingBracket,
   defaultKeymap,
+  deleteLine,
   history,
+  historyField,
   historyKeymap,
+  indentLess,
+  indentMore,
   indentWithTab,
+  moveLineDown,
+  moveLineUp,
+  redo,
+  redoSelection,
+  simplifySelection,
+  toggleBlockComment,
   toggleComment,
+  undo,
+  undoSelection,
 } from "@codemirror/commands";
 import {
   bracketMatching,
@@ -41,8 +59,10 @@ import {
 } from "@codemirror/language";
 import {
   highlightSelectionMatches,
+  openSearchPanel,
   searchKeymap,
   selectNextOccurrence,
+  selectSelectionMatches,
 } from "@codemirror/search";
 import {
   autocompletion,
@@ -79,6 +99,132 @@ export interface CursorSelectionInfo {
   startLine: number;
   endLine: number;
   selectedText: string;
+}
+
+// Preserve per-file undo/redo history, selection & scroll position across tab switches
+interface CachedEditorSnapshot {
+  version: number;
+  doc: string;
+  json: unknown;
+  scrollTop: number;
+  scrollLeft: number;
+}
+const MAX_CACHED_EDITOR_SNAPSHOTS = 30;
+const editorSnapshotCache = new Map<string, CachedEditorSnapshot>();
+
+function saveEditorSnapshot(filePath: string, version: number, view: EditorView) {
+  try {
+    const doc = view.state.doc.toString();
+    // Skip caching huge files (> 1 MB) to keep memory footprint lean
+    if (doc.length > 1_000_000) return;
+    const json = view.state.toJSON({ history: historyField });
+    if (editorSnapshotCache.has(filePath)) {
+      editorSnapshotCache.delete(filePath);
+    }
+    editorSnapshotCache.set(filePath, {
+      version,
+      doc,
+      json,
+      scrollTop: view.scrollDOM.scrollTop,
+      scrollLeft: view.scrollDOM.scrollLeft,
+    });
+    if (editorSnapshotCache.size > MAX_CACHED_EDITOR_SNAPSHOTS) {
+      const oldestKey = editorSnapshotCache.keys().next().value;
+      if (oldestKey) editorSnapshotCache.delete(oldestKey);
+    }
+  } catch {
+    // ignore serialization errors
+  }
+}
+
+/** Sublime-style Duplicate Selection or Line (Cmd+Shift+D) */
+function duplicateSelectionOrLine(view: EditorView): boolean {
+  const { state } = view;
+  const hasNonEmpty = state.selection.ranges.some((r) => !r.empty);
+  if (!hasNonEmpty) {
+    return copyLineDown(view);
+  }
+  const tr = state.changeByRange((range) => {
+    if (range.empty) {
+      const line = state.doc.lineAt(range.head);
+      const insert = `\n${line.text}`;
+      return {
+        changes: { from: line.to, insert },
+        range: EditorSelection.cursor(line.to + 1 + (range.head - line.from)),
+      };
+    }
+    const text = state.sliceDoc(range.from, range.to);
+    return {
+      changes: { from: range.to, insert: text },
+      range: EditorSelection.range(range.to, range.to + text.length),
+    };
+  });
+  view.dispatch(tr, { scrollIntoView: true, userEvent: "input" });
+  return true;
+}
+
+/** Insert a new line below current line from anywhere in the line (Cmd+Enter) */
+function insertLineBelow(view: EditorView): boolean {
+  const { state } = view;
+  const tr = state.changeByRange((range) => {
+    const line = state.doc.lineAt(range.to);
+    const indent = line.text.match(/^[\t ]*/)?.[0] || "";
+    const insert = `\n${indent}`;
+    const pos = line.to + insert.length;
+    return {
+      changes: { from: line.to, insert },
+      range: EditorSelection.cursor(pos),
+    };
+  });
+  view.dispatch(tr, { scrollIntoView: true, userEvent: "input" });
+  return true;
+}
+
+/** Insert a new line above current line from anywhere in the line (Cmd+Shift+Enter) */
+function insertLineAbove(view: EditorView): boolean {
+  const { state } = view;
+  const tr = state.changeByRange((range) => {
+    const line = state.doc.lineAt(range.from);
+    const indent = line.text.match(/^[\t ]*/)?.[0] || "";
+    const insert = `${indent}\n`;
+    const pos = line.from + indent.length;
+    return {
+      changes: { from: line.from, insert },
+      range: EditorSelection.cursor(pos),
+    };
+  });
+  view.dispatch(tr, { scrollIntoView: true, userEvent: "input" });
+  return true;
+}
+
+/** Sublime-style Join Lines (Cmd+J) */
+function joinLines(view: EditorView): boolean {
+  const { state } = view;
+  const tr = state.changeByRange((range) => {
+    const startLine = state.doc.lineAt(range.from);
+    let endLine = state.doc.lineAt(range.to);
+    if (startLine.number === endLine.number) {
+      if (endLine.number >= state.doc.lines) return { range };
+      endLine = state.doc.line(endLine.number + 1);
+    }
+    const changes: { from: number; to: number; insert: string }[] = [];
+    for (let ln = startLine.number; ln < endLine.number; ln++) {
+      const cur = state.doc.line(ln);
+      const next = state.doc.line(ln + 1);
+      const leadingWs = next.text.match(/^[\t ]*/)?.[0].length || 0;
+      const needsSpace = cur.text.trim().length > 0 && next.text.trim().length > 0;
+      changes.push({
+        from: cur.to,
+        to: next.from + leadingWs,
+        insert: needsSpace ? " " : "",
+      });
+    }
+    if (changes.length === 0) return { range };
+    const mappedEnd = state.changes(changes).mapPos(endLine.to);
+    return { changes, range: EditorSelection.cursor(mappedEnd) };
+  });
+  view.dispatch(tr, { scrollIntoView: true, userEvent: "input" });
+  return true;
 }
 
 class GitGutterMarker extends GutterMarker {
@@ -701,6 +847,19 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         }
         return false;
       },
+      beforeinput(event, targetView) {
+        if (event.inputType === "historyUndo") {
+          event.preventDefault();
+          undo(targetView);
+          return true;
+        }
+        if (event.inputType === "historyRedo") {
+          event.preventDefault();
+          redo(targetView);
+          return true;
+        }
+        return false;
+      },
       blur() {
         const flushed = flushPendingChange();
         if (flushed) {
@@ -714,60 +873,185 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       },
     });
 
-    const customKeymap = keymap.of([
-      {
-        key: "Mod-s",
-        preventDefault: true,
-        run: () => {
-          const flushed = flushPendingChange();
-          if (flushed) {
-            setTimeout(() => {
-              if (view && viewRef.current === view) onSaveRef.current();
-            }, 0);
-          } else {
-            onSaveRef.current();
-          }
-          return true;
+    const customKeymap = Prec.high(
+      keymap.of([
+        {
+          key: "Mod-z",
+          preventDefault: true,
+          run: undo,
         },
-      },
-      {
-        key: "Mod-d",
-        preventDefault: true,
-        run: selectNextOccurrence,
-      },
-      {
-        key: "Mod-/",
-        preventDefault: true,
-        run: toggleComment,
-      },
-      {
-        key: "F12",
-        preventDefault: true,
-        run: (targetView) => {
-          void triggerDefinitionAtPos(targetView, targetView.state.selection.main.head);
-          return true;
+        {
+          key: "Mod-Shift-z",
+          preventDefault: true,
+          run: redo,
         },
-      },
-      {
-        key: "Mod-i",
-        preventDefault: true,
-        run: () => {
-          setInlineOpen(true);
-          setTimeout(() => inlineInputRef.current?.focus(), 15);
-          return true;
+        {
+          key: "Mod-y",
+          preventDefault: true,
+          run: redo,
         },
-      },
-      {
-        key: "Escape",
-        run: (targetView) => {
-          if (targetView.state.field(gitPeekField).hunk) {
-            targetView.dispatch({ effects: setGitPeekEffect.of(null) });
+        {
+          key: "Mod-u",
+          preventDefault: true,
+          run: undoSelection,
+        },
+        {
+          key: "Mod-Shift-u",
+          preventDefault: true,
+          run: redoSelection,
+        },
+        {
+          key: "Mod-s",
+          preventDefault: true,
+          run: () => {
+            const flushed = flushPendingChange();
+            if (flushed) {
+              setTimeout(() => {
+                if (view && viewRef.current === view) onSaveRef.current();
+              }, 0);
+            } else {
+              onSaveRef.current();
+            }
             return true;
-          }
-          return false;
+          },
         },
-      },
-    ]);
+        {
+          key: "Mod-d",
+          preventDefault: true,
+          run: selectNextOccurrence,
+        },
+        {
+          key: "Mod-Shift-l",
+          preventDefault: true,
+          run: selectSelectionMatches,
+        },
+        {
+          key: "Mod-Ctrl-g",
+          preventDefault: true,
+          run: selectSelectionMatches,
+        },
+        {
+          key: "Mod-Shift-d",
+          preventDefault: true,
+          run: duplicateSelectionOrLine,
+        },
+        {
+          key: "Mod-Shift-k",
+          preventDefault: true,
+          run: deleteLine,
+        },
+        {
+          key: "Alt-ArrowUp",
+          preventDefault: true,
+          run: moveLineUp,
+        },
+        {
+          key: "Alt-ArrowDown",
+          preventDefault: true,
+          run: moveLineDown,
+        },
+        {
+          key: "Ctrl-Mod-ArrowUp",
+          preventDefault: true,
+          run: moveLineUp,
+        },
+        {
+          key: "Ctrl-Mod-ArrowDown",
+          preventDefault: true,
+          run: moveLineDown,
+        },
+        {
+          key: "Shift-Alt-ArrowUp",
+          preventDefault: true,
+          run: copyLineUp,
+        },
+        {
+          key: "Shift-Alt-ArrowDown",
+          preventDefault: true,
+          run: copyLineDown,
+        },
+        {
+          key: "Mod-Enter",
+          preventDefault: true,
+          run: insertLineBelow,
+        },
+        {
+          key: "Mod-Shift-Enter",
+          preventDefault: true,
+          run: insertLineAbove,
+        },
+        {
+          key: "Mod-]",
+          preventDefault: true,
+          run: indentMore,
+        },
+        {
+          key: "Mod-[",
+          preventDefault: true,
+          run: indentLess,
+        },
+        {
+          key: "Mod-/",
+          preventDefault: true,
+          run: toggleComment,
+        },
+        {
+          key: "Alt-Shift-a",
+          preventDefault: true,
+          run: toggleBlockComment,
+        },
+        {
+          key: "Mod-Alt-/",
+          preventDefault: true,
+          run: toggleBlockComment,
+        },
+        {
+          key: "Mod-j",
+          preventDefault: true,
+          run: joinLines,
+        },
+        {
+          key: "Mod-Shift-\\",
+          preventDefault: true,
+          run: cursorMatchingBracket,
+        },
+        {
+          key: "Mod-Alt-f",
+          preventDefault: true,
+          run: openSearchPanel,
+        },
+        {
+          key: "F12",
+          preventDefault: true,
+          run: (targetView) => {
+            void triggerDefinitionAtPos(targetView, targetView.state.selection.main.head);
+            return true;
+          },
+        },
+        {
+          key: "Mod-i",
+          preventDefault: true,
+          run: () => {
+            setInlineOpen(true);
+            setTimeout(() => inlineInputRef.current?.focus(), 15);
+            return true;
+          },
+        },
+        {
+          key: "Escape",
+          run: (targetView) => {
+            if (targetView.state.field(gitPeekField).hunk) {
+              targetView.dispatch({ effects: setGitPeekEffect.of(null) });
+              return true;
+            }
+            if (targetView.state.selection.ranges.length > 1) {
+              return simplifySelection(targetView);
+            }
+            return false;
+          },
+        },
+      ])
+    );
 
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged) {
@@ -809,67 +1093,92 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     });
 
     const initialTabSize = tabSizeRef.current;
-    const state = EditorState.create({
-      doc: content,
-      extensions: [
-        gitGutterExtension,
-        lineNumbers({
-          domEventHandlers: {
-            mousedown(targetView, line) {
-              return toggleGitPeekAtPos(targetView, line.from);
-            },
+    const extensions = [
+      gitGutterExtension,
+      lineNumbers({
+        domEventHandlers: {
+          mousedown(targetView, line) {
+            return toggleGitPeekAtPos(targetView, line.from);
           },
-        }),
-        highlightActiveLineGutter(),
-        mergeConflictsExtension,
-        highlightSpecialChars(),
-        history(),
-        foldGutter(),
-        drawSelection(),
-        dropCursor(),
-        EditorState.allowMultipleSelections.of(true),
-        tabSizeCompartment.of([
-          EditorState.tabSize.of(initialTabSize),
-          indentUnit.of(" ".repeat(initialTabSize)),
-        ]),
-        wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
-        indentOnInput(),
-        bracketMatching(),
-        closeBrackets(),
-        rectangularSelection(),
-        crosshairCursor(),
-        highlightActiveLine(),
-        highlightSelectionMatches(),
-        createIndentGuidesExtension(filePath),
-        themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
-        ...detectLanguageExtension(filePath),
-        autocompletion({
-          override: lspLang ? [lspCompletionSource] : undefined,
-        }),
-        lspHoverExtension,
-        cmdClickDefHandler,
-        customKeymap,
-        keymap.of([
-          indentWithTab,
-          ...closeBracketsKeymap,
-          ...defaultKeymap,
-          ...searchKeymap,
-          ...historyKeymap,
-          ...foldKeymap,
-        ]),
-        updateListener,
-      ],
-    });
+        },
+      }),
+      highlightActiveLineGutter(),
+      mergeConflictsExtension,
+      highlightSpecialChars(),
+      history(),
+      foldGutter(),
+      drawSelection(),
+      dropCursor(),
+      EditorState.allowMultipleSelections.of(true),
+      tabSizeCompartment.of([
+        EditorState.tabSize.of(initialTabSize),
+        indentUnit.of(" ".repeat(initialTabSize)),
+      ]),
+      wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
+      indentOnInput(),
+      bracketMatching(),
+      closeBrackets(),
+      rectangularSelection(),
+      crosshairCursor(),
+      highlightActiveLine(),
+      highlightSelectionMatches(),
+      createIndentGuidesExtension(filePath),
+      themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
+      ...detectLanguageExtension(filePath),
+      autocompletion({
+        override: lspLang ? [lspCompletionSource] : undefined,
+      }),
+      lspHoverExtension,
+      cmdClickDefHandler,
+      customKeymap,
+      keymap.of([
+        indentWithTab,
+        ...closeBracketsKeymap,
+        ...defaultKeymap,
+        ...searchKeymap,
+        ...historyKeymap,
+        ...foldKeymap,
+      ]),
+      updateListener,
+    ];
+
+    const cached = editorSnapshotCache.get(filePath);
+    let state: EditorState;
+    let restoredScroll: { top: number; left: number } | null = null;
+    if (cached && cached.version === version && cached.doc === content) {
+      try {
+        state = EditorState.fromJSON(cached.json, { extensions }, { history: historyField });
+        restoredScroll = { top: cached.scrollTop, left: cached.scrollLeft };
+      } catch {
+        state = EditorState.create({ doc: content, extensions });
+      }
+    } else {
+      state = EditorState.create({ doc: content, extensions });
+    }
 
     view = new EditorView({ state, parent });
     viewRef.current = view;
 
+    if (restoredScroll) {
+      const { top, left } = restoredScroll;
+      requestAnimationFrame(() => {
+        if (viewRef.current === view) {
+          view.scrollDOM.scrollTop = top;
+          view.scrollDOM.scrollLeft = left;
+        }
+      });
+    }
+
+    const sel = view.state.selection.main;
+    const headLine = view.state.doc.lineAt(sel.head);
     const initialInfo: CursorSelectionInfo = {
-      line: 1,
-      col: 1,
-      startLine: 1,
-      endLine: 1,
-      selectedText: "",
+      line: headLine.number,
+      col: sel.head - headLine.from + 1,
+      startLine: view.state.doc.lineAt(sel.from).number,
+      endLine: view.state.doc.lineAt(sel.to).number,
+      selectedText: sel.empty
+        ? ""
+        : view.state.sliceDoc(sel.from, Math.min(sel.to, sel.from + 4000)),
     };
     latestSelectionRef.current = initialInfo;
     onCursorChangeRef.current(initialInfo);
@@ -883,13 +1192,43 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           changeTimer = null;
         }
         pendingChange = false;
+        editorSnapshotCache.delete(filePath);
       } else {
         flushPendingChange(onChangeForFileRef.current.fn);
+        if (view) {
+          saveEditorSnapshot(filePath, version, view);
+        }
       }
       view?.destroy();
       viewRef.current = null;
     };
   }, [filePath, version]);
+
+  // Receive native macOS menu Undo / Redo events directly into the focused CodeMirror instance
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<string>("menu-action", (event) => {
+      const view = viewRef.current;
+      if (!view) return;
+      const isFocused =
+        view.hasFocus ||
+        (document.activeElement instanceof Node && view.dom.contains(document.activeElement));
+      if (!isFocused) return;
+      if (event.payload === "undo") {
+        undo(view);
+      } else if (event.payload === "redo") {
+        redo(view);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // Reconfigure theme & font size without recreating EditorView
   useEffect(() => {
