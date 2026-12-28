@@ -1,12 +1,11 @@
 use crate::fs_ops::{is_ignored_dir_name, is_ignored_file_name};
-use ignore::gitignore::Gitignore;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
@@ -40,35 +39,9 @@ impl WorkspaceFsChangedPayload {
 struct WatchedRoot {
     original: PathBuf,
     canonical: PathBuf,
-    gitignore: RwLock<Option<Gitignore>>,
 }
 
 impl WatchedRoot {
-    fn load_gitignore(canonical: &Path) -> Option<Gitignore> {
-        let gi_path = canonical.join(".gitignore");
-        if gi_path.is_file() {
-            let (gi, _err) = Gitignore::new(gi_path);
-            Some(gi)
-        } else {
-            None
-        }
-    }
-
-    fn reload_gitignore(&self) {
-        if let Ok(mut guard) = self.gitignore.write() {
-            *guard = Self::load_gitignore(&self.canonical);
-        }
-    }
-
-    fn is_gitignored(&self, path: &Path, is_dir: bool) -> bool {
-        if let Ok(guard) = self.gitignore.read() {
-            if let Some(ref gi) = *guard {
-                return gi.matched_path_or_any_parents(path, is_dir).is_ignore();
-            }
-        }
-        false
-    }
-
     fn remap_to_original(&self, path: &Path) -> String {
         if let Ok(rel) = path.strip_prefix(&self.canonical) {
             return self.original.join(rel).to_string_lossy().to_string();
@@ -166,17 +139,11 @@ impl PendingBatch {
                 match std::fs::symlink_metadata(&abs_path) {
                     Ok(meta) => {
                         if meta.is_file() {
-                            if root.is_gitignored(&abs_path, false) {
-                                continue;
-                            }
                             let mapped = root.remap_to_original(&abs_path);
                             if upsert_seen.insert(mapped.clone()) {
                                 upsert_files.push(mapped);
                             }
                         } else if meta.is_dir() {
-                            if root.is_gitignored(&abs_path, true) {
-                                continue;
-                            }
                             tree_changed = true;
                             let has_children = std::fs::read_dir(&abs_path)
                                 .map(|mut it| it.next().is_some())
@@ -205,7 +172,7 @@ impl PendingBatch {
             };
             for abs_path in paths {
                 if let Ok(meta) = std::fs::symlink_metadata(&abs_path) {
-                    if !meta.is_file() || root.is_gitignored(&abs_path, false) {
+                    if !meta.is_file() {
                         continue;
                     }
                     let mapped = root.remap_to_original(&abs_path);
@@ -389,11 +356,19 @@ fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> 
                 batch.git_changed = true;
             }
             PathDisposition::GitignoreFile => {
-                if let Some(root) = roots.get(root_idx) {
-                    root.reload_gitignore();
+                batch.git_changed = true;
+                match kind_class {
+                    KindClass::Rescan => {
+                        batch.rescan_roots.insert(root_idx);
+                        batch.tree_changed = true;
+                    }
+                    KindClass::Structural => {
+                        batch.push_structural(root_idx, path.clone());
+                    }
+                    KindClass::Content => {
+                        batch.push_content(root_idx, path.clone());
+                    }
                 }
-                batch.rescan_roots.insert(root_idx);
-                batch.tree_changed = true;
             }
             PathDisposition::Workspace => match kind_class {
                 KindClass::Rescan => {
@@ -433,11 +408,9 @@ fn build_watched_roots(roots: Vec<String>) -> Vec<WatchedRoot> {
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let gitignore = RwLock::new(WatchedRoot::load_gitignore(&canonical));
         out.push(WatchedRoot {
             original,
             canonical,
-            gitignore,
         });
     }
     out.sort_by(|a, b| a.canonical.cmp(&b.canonical));

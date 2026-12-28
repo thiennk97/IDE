@@ -2221,6 +2221,11 @@ body,
   flex-shrink: 0;
 }
 
+.quick-open-tag.recent {
+  background: rgba(102, 153, 204, 0.14);
+  color: var(--accent, #6699cc);
+}
+
 .quick-open-footer {
   display: flex;
   align-items: center;

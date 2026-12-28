@@ -14,6 +14,7 @@ interface QuickOpenModalProps {
   entries: QuickOpenEntry[];
   projectCount?: number;
   openTabPaths: string[];
+  recentPaths?: string[];
   activeTabPath: string | null;
   gitFileMap: Record<string, GitDecorStatus>;
   onClose: () => void;
@@ -38,6 +39,7 @@ interface IndexedEntry {
   baseOffset: number;
   isOpen: boolean;
   isActive: boolean;
+  recentRank: number;
 }
 
 /**
@@ -415,6 +417,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   entries,
   projectCount,
   openTabPaths,
+  recentPaths = [],
   activeTabPath,
   gitFileMap,
   onClose,
@@ -435,6 +438,12 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
 
   const { indexedEntries, projectColorMap, distinctProjectCount } = useMemo(() => {
     const openSet = new Set(openTabPaths);
+    const recentRankMap = new Map<string, number>();
+    for (let i = 0; i < recentPaths.length; i++) {
+      if (!recentRankMap.has(recentPaths[i])) {
+        recentRankMap.set(recentPaths[i], i);
+      }
+    }
     const projSet = new Set<string>();
     for (let i = 0; i < entries.length; i++) {
       const pn = entries[i].projectName;
@@ -487,6 +496,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
         baseOffset,
         isOpen: openSet.has(entry.absPath),
         isActive: entry.absPath === activeTabPath,
+        recentRank: recentRankMap.get(entry.absPath) ?? -1,
       };
     });
 
@@ -495,7 +505,7 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
       projectColorMap: colorMap,
       distinctProjectCount: distinctCount,
     };
-  }, [entries, projectCount, openTabPaths, activeTabPath]);
+  }, [entries, projectCount, openTabPaths, recentPaths, activeTabPath]);
 
   const { fileQuery, targetLine } = useMemo(() => parseQuickOpenInput(input), [input]);
 
@@ -509,25 +519,39 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
   >(() => {
     if (!open) return [];
     if (!fileQuery) {
-      // Show open tabs first, then remaining workspace files
-      const openFirst: {
+      // Show Recent Files (MRU, non-active first so Cmd+P -> Enter flips to last file instantly),
+      // followed by other open tabs, active file, then remaining workspace files.
+      type MatchRow = {
         item: IndexedEntry;
         projectHits?: Set<number>;
         baseHits?: Set<number>;
         dirHits?: Set<number>;
-      }[] = [];
-      const rest: {
-        item: IndexedEntry;
-        projectHits?: Set<number>;
-        baseHits?: Set<number>;
-        dirHits?: Set<number>;
-      }[] = [];
+      };
+      const recentNonActive: MatchRow[] = [];
+      const openOther: MatchRow[] = [];
+      let activeRow: MatchRow | null = null;
+      const rest: MatchRow[] = [];
+
       for (let i = 0; i < indexedEntries.length; i++) {
         const it = indexedEntries[i];
-        if (it.isOpen) openFirst.push({ item: it });
-        else if (rest.length < 50) rest.push({ item: it });
+        if (it.isActive) {
+          activeRow = { item: it };
+        } else if (it.recentRank >= 0) {
+          recentNonActive.push({ item: it });
+        } else if (it.isOpen) {
+          openOther.push({ item: it });
+        } else if (rest.length < 50) {
+          rest.push({ item: it });
+        }
       }
-      return [...openFirst, ...rest].slice(0, 50);
+      recentNonActive.sort((a, b) => a.item.recentRank - b.item.recentRank);
+      const combined = [
+        ...recentNonActive,
+        ...openOther,
+        ...(activeRow ? [activeRow] : []),
+        ...rest,
+      ];
+      return combined.slice(0, 50);
     }
 
     const tokens = fileQuery.split(/\s+/).filter(Boolean);
@@ -545,9 +569,11 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
       const item = indexedEntries[i];
       const res = scoreEntry(tokens, item);
       if (res) {
+        const recencyBonus =
+          item.recentRank >= 0 ? Math.max(2, 12 - item.recentRank) : 0;
         matches.push({
           item,
-          score: res.score,
+          score: res.score + recencyBonus,
           projectHits: res.projectHits,
           baseHits: res.baseHits,
           dirHits: res.dirHits,
@@ -646,7 +672,11 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
                     {renderHighlighted(item.dir, match.dirHits)}
                   </span>
                 )}
-                {item.isOpen && <span className="quick-open-tag">Open</span>}
+                {item.isOpen ? (
+                  <span className="quick-open-tag">Open</span>
+                ) : item.recentRank >= 0 ? (
+                  <span className="quick-open-tag recent">Recent</span>
+                ) : null}
                 {gitSt && (
                   <span className={`tree-git-badge ${gitSt}`}>
                     {gitSt === "staged"

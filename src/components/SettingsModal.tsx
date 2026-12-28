@@ -17,10 +17,17 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from "lucide-react";
 import { getAllEditorThemes, type EditorThemeName } from "../lib/languages";
 import { DEFAULT_ICON_PACK_ID, getAllIconPacks } from "../lib/iconPacks";
+import {
+  DEFAULT_IDE_SETTINGS,
+  type IdeSettings,
+  type SettingsTab,
+} from "../lib/ideSettings";
+import { SetupPanel } from "./SetupModal";
 import {
   mcpListServers,
   mcpSaveAndSync,
@@ -34,42 +41,13 @@ import {
   pluginInstall,
   pluginSetEnabled,
   pluginsList,
+  type DepStatus,
   type PackagesBundle,
   type PluginInfo,
   type UnifiedMcpServer,
 } from "../lib/tauri";
 
-export interface IdeSettings {
-  themeName: EditorThemeName;
-  iconPackId: string;
-  editorFontSize: number;
-  sidebarFontSize: number;
-  chatFontSize: number;
-  terminalFontSize: number;
-  tabSize: 2 | 4;
-  wordWrap: boolean;
-  autoSaveOnBlur: boolean;
-  ensureNewlineAtEofOnSave: boolean;
-  trimTrailingWhitespaceOnSave: boolean;
-  autoApproveAgent: boolean;
-}
-
-export const DEFAULT_IDE_SETTINGS: IdeSettings = {
-  themeName: "mariana",
-  iconPackId: DEFAULT_ICON_PACK_ID,
-  editorFontSize: 14,
-  sidebarFontSize: 13.5,
-  chatFontSize: 14.5,
-  terminalFontSize: 13,
-  tabSize: 2,
-  wordWrap: false,
-  autoSaveOnBlur: true,
-  ensureNewlineAtEofOnSave: true,
-  trimTrailingWhitespaceOnSave: false,
-  autoApproveAgent: true,
-};
-
-type SettingsTab = "general" | "packages" | "mcp" | "plugins";
+export { DEFAULT_IDE_SETTINGS, type IdeSettings, type SettingsTab };
 
 interface McpPreset {
   key: string;
@@ -314,11 +292,19 @@ function parseArgsString(raw: string): string[] {
 
 interface SettingsModalProps {
   open: boolean;
+  initialTab?: SettingsTab;
   settings: IdeSettings;
   settingsFilePath?: string;
   workspaceDir?: string;
   packagesBundle?: PackagesBundle | null;
   packagesRevision?: number;
+  setupDeps?: DepStatus[];
+  setupLoading?: boolean;
+  setupInstalling?: boolean;
+  setupActiveDepId?: string | null;
+  setupLogs?: string[];
+  onSetupRefresh?: () => void;
+  onSetupInstallIds?: (ids: string[]) => void;
   onPackagesUpdated?: (bundle: PackagesBundle) => void;
   onReloadPackages?: () => Promise<PackagesBundle | null>;
   onOpenFile?: (absPath: string) => void;
@@ -331,11 +317,19 @@ interface SettingsModalProps {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
+  initialTab = "general",
   settings,
   settingsFilePath,
   workspaceDir,
   packagesBundle,
   packagesRevision = 0,
+  setupDeps = [],
+  setupLoading = false,
+  setupInstalling = false,
+  setupActiveDepId = null,
+  setupLogs = [],
+  onSetupRefresh,
+  onSetupInstallIds,
   onPackagesUpdated,
   onReloadPackages,
   onOpenFile,
@@ -345,7 +339,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onNotify,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const missingSetupCount = setupDeps.filter((d) => !d.installed).length;
+
+  useEffect(() => {
+    if (open) {
+      setActiveTab(initialTab);
+    }
+  }, [open, initialTab]);
   const [pkgBusy, setPkgBusy] = useState(false);
   const [pkgMsg, setPkgMsg] = useState<string | null>(null);
   const [pkgError, setPkgError] = useState<string | null>(null);
@@ -781,6 +782,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="settings-tab-badge">
                 {plugins.filter((p) => p.enabled).length}
               </span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`settings-tab-btn ${activeTab === "setup" ? "active" : ""}`}
+            onClick={() => {
+              setActiveTab("setup");
+              onSetupRefresh?.();
+            }}
+          >
+            {setupInstalling ? (
+              <img
+                src="/mb-logo-app.png"
+                alt=""
+                className="mb-logo-loading"
+                style={{ width: 13, height: 13 }}
+              />
+            ) : (
+              <Wrench size={13} />
+            )}
+            <span>Setup</span>
+            {missingSetupCount > 0 && !setupInstalling && (
+              <span className="settings-tab-badge">{missingSetupCount}</span>
             )}
           </button>
         </div>
@@ -1801,6 +1825,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </section>
             </div>
+          )}
+
+          {activeTab === "setup" && (
+            <SetupPanel
+              embedded
+              deps={setupDeps}
+              loading={setupLoading}
+              installing={setupInstalling}
+              activeDepId={setupActiveDepId}
+              logs={setupLogs}
+              onRefresh={() => onSetupRefresh?.()}
+              onInstallIds={(ids) => onSetupInstallIds?.(ids)}
+            />
           )}
         </div>
       </div>

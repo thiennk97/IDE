@@ -207,6 +207,7 @@ pub(crate) fn is_ignored_dir_name(name: &str) -> bool {
             | "log"
             | "dist"
             | "build"
+            | "out"
             | ".next"
             | ".nuxt"
             | ".output"
@@ -214,15 +215,25 @@ pub(crate) fn is_ignored_dir_name(name: &str) -> bool {
             | ".parcel-cache"
             | ".turbo"
             | ".svelte-kit"
+            | ".angular"
+            | ".expo"
             | "coverage"
             | "__pycache__"
             | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | ".eggs"
             | ".venv"
             | "venv"
             | ".bundle"
             | ".ruby-lsp"
             | ".idea"
             | "storage"
+            | "bower_components"
+            | "Pods"
+            | ".gradle"
+            | ".dart_tool"
     )
 }
 
@@ -276,12 +287,15 @@ pub async fn list_workspace_files(
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(4);
 
+        // Cmd+P Quick Open intentionally does NOT filter by .gitignore (like VS Code / Antigravity),
+        // so important ignored config files (.env, .env.local, config/master.key, secrets.json, ...)
+        // are always searchable while heavy build/dependency directories are hard-skipped below.
         let walker = WalkBuilder::new(&root_path)
             .hidden(false)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .ignore(true)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
             .threads(threads)
             .filter_entry(|e| {
                 if e.depth() == 0 {

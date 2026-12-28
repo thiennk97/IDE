@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -38,7 +38,6 @@ import {
   TerminalSquare,
   Trash2,
   UserCircle2,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -134,15 +133,8 @@ import { FileIcon } from "./components/FileIcon";
 import { SearchPanel } from "./components/SearchPanel";
 import { FindResultsView } from "./components/FindResultsView";
 import { GitPanel } from "./components/GitPanel";
-import { DiffViewer } from "./components/DiffViewer";
 import { QuickOpenModal, type QuickOpenEntry } from "./components/QuickOpenModal";
-import { AccountModal } from "./components/AccountModal";
-import { SetupModal } from "./components/SetupModal";
-import {
-  UpdateModal,
-  type AvailableUpdateInfo,
-  type UpdateStatus,
-} from "./components/UpdateModal";
+import type { AvailableUpdateInfo, UpdateStatus } from "./components/UpdateModal";
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
 import {
   EditorPane,
@@ -154,20 +146,42 @@ import {
   type LineContextRef,
   type ModelQuotaSummary,
 } from "./components/AgentPanel";
-import { ImageViewer } from "./components/ImageViewer";
-import { MediaViewer } from "./components/MediaViewer";
-import { TerminalPanel } from "./components/TerminalPanel";
 import { CommandPaletteModal, type PaletteCommand } from "./components/CommandPaletteModal";
 import {
-  SettingsModal,
   DEFAULT_IDE_SETTINGS,
   type IdeSettings,
-} from "./components/SettingsModal";
+  type SettingsTab,
+} from "./lib/ideSettings";
 import { ChatMarkdown } from "./components/ChatMarkdown";
-import { CsvViewer } from "./components/CsvViewer";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 
+const DiffViewer = lazy(() =>
+  import("./components/DiffViewer").then((m) => ({ default: m.DiffViewer }))
+);
+const AccountModal = lazy(() =>
+  import("./components/AccountModal").then((m) => ({ default: m.AccountModal }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
+);
+const ImageViewer = lazy(() =>
+  import("./components/ImageViewer").then((m) => ({ default: m.ImageViewer }))
+);
+const MediaViewer = lazy(() =>
+  import("./components/MediaViewer").then((m) => ({ default: m.MediaViewer }))
+);
+const TerminalPanel = lazy(() =>
+  import("./components/TerminalPanel").then((m) => ({ default: m.TerminalPanel }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const CsvViewer = lazy(() =>
+  import("./components/CsvViewer").then((m) => ({ default: m.CsvViewer }))
+);
+
 const IDE_SETTINGS_KEY = "matchbox.ideSettings.v1";
+const RECENT_FILES_KEY = "matchbox.recentFiles.v1";
 
 const EMPTY_GIT_MAP: Record<string, GitDecorStatus> = {};
 const EMPTY_DIR_SET = new Set<string>();
@@ -410,6 +424,23 @@ export default function App() {
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
+  const [terminalEverOpened, setTerminalEverOpened] = useState(false);
+  const closedTabsHistoryRef = useRef<Array<{ path: string; line?: number }>>([]);
+  const [recentFilePaths, setRecentFilePaths] = useState<string[]>(() => {
+    try {
+      const raw = safeGetStorage(RECENT_FILES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((p): p is string => typeof p === "string" && p.length > 0).slice(0, 25);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
   const [showTerminal, setShowTerminal] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState<number>(240);
   const [splitTabPath, setSplitTabPath] = useState<string | null>(null);
@@ -536,6 +567,22 @@ export default function App() {
 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (showTerminal && !terminalEverOpened) {
+      setTerminalEverOpened(true);
+    }
+  }, [showTerminal, terminalEverOpened]);
+
+  useEffect(() => {
+    if (!activeTabPath || activeTabPath.startsWith("untitled://")) return;
+    setRecentFilePaths((prev) => {
+      if (prev[0] === activeTabPath) return prev;
+      const next = [activeTabPath, ...prev.filter((p) => p !== activeTabPath)].slice(0, 25);
+      safeSetStorage(RECENT_FILES_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, [activeTabPath]);
   const [diffView, setDiffView] = useState<DiffViewState | null>(null);
   const [findResultsTab, setFindResultsTab] = useState<FindResultsTabState | null>(null);
   const [showingFindResults, setShowingFindResults] = useState(false);
@@ -606,7 +653,6 @@ export default function App() {
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
   const quotaPopoverRef = useRef<HTMLDivElement>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
-  const [setupModalOpen, setSetupModalOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
@@ -1214,11 +1260,39 @@ export default function App() {
     [showToast, ensureLspForFile, switchActiveProject]
   );
 
+  const recordClosedTab = useCallback((tab: OpenTab, line?: number) => {
+    if (tab.isUntitled || tab.path.startsWith("untitled://")) return;
+    const hist = closedTabsHistoryRef.current;
+    const existingIdx = hist.findIndex((item) => item.path === tab.path);
+    if (existingIdx !== -1) hist.splice(existingIdx, 1);
+    hist.push({ path: tab.path, line });
+    if (hist.length > 30) {
+      hist.splice(0, hist.length - 30);
+    }
+  }, []);
+
+  const reopenLastClosedTab = useCallback(() => {
+    const openSet = new Set(tabsRef.current.map((t) => t.path));
+    const hist = closedTabsHistoryRef.current;
+    while (hist.length > 0) {
+      const entry = hist.pop();
+      if (!entry) break;
+      if (openSet.has(entry.path)) continue;
+      void openFile(entry.path, entry.line);
+      return;
+    }
+  }, [openFile]);
+
   const closeTab = useCallback(
     (path: string, e?: React.MouseEvent) => {
       e?.stopPropagation();
       const prev = tabsRef.current;
       const idx = prev.findIndex((t) => t.path === path);
+      const closing = idx >= 0 ? prev[idx] : null;
+      if (closing) {
+        const line = activeTabPathRef.current === path ? cursorInfoRef.current.line : undefined;
+        recordClosedTab(closing, line);
+      }
       const next = prev.filter((t) => t.path !== path);
       const fallback =
         activeTabPathRef.current === path
@@ -1230,7 +1304,7 @@ export default function App() {
       }
       prunePaths((p) => p === path);
     },
-    [prunePaths]
+    [prunePaths, recordClosedTab]
   );
 
   const closeTabsWhere = useCallback(
@@ -1241,6 +1315,10 @@ export default function App() {
       const prev = tabsRef.current;
       const toClose = prev.filter((t, i) => shouldClose(t, i, prev));
       if (toClose.length === 0) return;
+      for (const tab of toClose) {
+        const line = activeTabPathRef.current === tab.path ? cursorInfoRef.current.line : undefined;
+        recordClosedTab(tab, line);
+      }
       const closedSet = new Set(toClose.map((t) => t.path));
       const remaining = prev.filter((t) => !closedSet.has(t.path));
       const curActive = activeTabPathRef.current;
@@ -1259,7 +1337,7 @@ export default function App() {
       }
       prunePaths((p) => closedSet.has(p));
     },
-    [prunePaths]
+    [prunePaths, recordClosedTab]
   );
 
   const closeOtherTabs = useCallback(
@@ -1613,7 +1691,8 @@ export default function App() {
       if (missingRequired.length > 0) {
         // Always auto-install missing required tools + any installable optional tools on first run
         safeSetStorage(FIRST_RUN_DEPS_AUTO_KEY, "1");
-        setSetupModalOpen(true);
+        setSettingsInitialTab("setup");
+        setSettingsModalOpen(true);
         const toInstall = (hasRunFirstAuto ? missingRequired : missingAllInstallable).map(
           (d) => d.id
         );
@@ -1621,7 +1700,8 @@ export default function App() {
       } else if (!hasRunFirstAuto && missingAllInstallable.length > 0) {
         // First time launching on a fresh machine: auto-install remaining tools so everything works out-of-the-box
         safeSetStorage(FIRST_RUN_DEPS_AUTO_KEY, "1");
-        setSetupModalOpen(true);
+        setSettingsInitialTab("setup");
+        setSettingsModalOpen(true);
         await runDepsInstall(missingAllInstallable.map((d) => d.id));
       }
     })();
@@ -2910,6 +2990,9 @@ export default function App() {
           e.preventDefault();
           closeTab(activeTabPathRef.current);
         }
+      } else if (key === "t" && e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        reopenLastClosedTab();
       } else if (key === "n" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         createUntitledTab();
@@ -2930,7 +3013,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeTab, createUntitledTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
+  }, [closeTab, reopenLastClosedTab, createUntitledTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
 
   // Native macOS menu bar events (Cmd+Z/Shift+Z for non-CodeMirror inputs, Cmd+S, Cmd+W)
   useEffect(() => {
@@ -3119,6 +3202,14 @@ export default function App() {
         action: () => void saveActiveFile(),
       },
       {
+        id: "reopen-closed-tab",
+        category: "Tab",
+        label: "Reopen Closed Tab (Mở lại tab vừa đóng)",
+        shortcut: `${MOD_SYMBOL}⇧T`,
+        keywords: "reopen undo close tab history",
+        action: () => reopenLastClosedTab(),
+      },
+      {
         id: "close-other-tabs",
         category: "Tab",
         label: "Close Other Tabs",
@@ -3262,7 +3353,10 @@ export default function App() {
         label: "Open Settings (Cài đặt IDE & Chat)",
         shortcut: `${MOD_SYMBOL},`,
         keywords: "font wrap tab approve",
-        action: () => setSettingsModalOpen(true),
+        action: () => {
+          setSettingsInitialTab("general");
+          setSettingsModalOpen(true);
+        },
       },
       {
         id: "check-updates",
@@ -3276,7 +3370,8 @@ export default function App() {
         category: "Tools",
         label: "Open Tool Setup (rg, agy, codex, claude, LSP)",
         action: () => {
-          setSetupModalOpen(true);
+          setSettingsInitialTab("setup");
+          setSettingsModalOpen(true);
           void refreshDeps();
         },
       },
@@ -3350,6 +3445,7 @@ export default function App() {
     workspaceDir,
     showTerminal,
     splitTabPath,
+    reopenLastClosedTab,
     closeOtherTabs,
     closeTabsToLeft,
     closeTabsToRight,
@@ -3421,35 +3517,6 @@ export default function App() {
             </button>
           )}
           <button
-            className={`topbar-btn setup-trigger-btn ${missingDepsCount > 0 ? "has-missing" : ""}`}
-            onClick={() => {
-              setSetupModalOpen(true);
-              void refreshDeps();
-            }}
-            title={
-              depsInstalling
-                ? "Đang tự động cài đặt công cụ..."
-                : missingDepsCount > 0
-                  ? `Còn thiếu ${missingDepsCount} công cụ — nhấn để tự động cài`
-                  : "Kiểm tra & thiết lập công cụ (rg, agy, codex, LSP)"
-            }
-          >
-            {depsInstalling ? (
-              <img
-                src="/mb-logo-app.png"
-                alt=""
-                className="mb-logo-loading"
-                style={{ width: 14, height: 14 }}
-              />
-            ) : (
-              <Wrench size={13} className={missingDepsCount > 0 ? "accent-icon" : "muted-icon"} />
-            )}
-            <span>{depsInstalling ? "Installing..." : "Setup"}</span>
-            {missingDepsCount > 0 && !depsInstalling && (
-              <span className="setup-missing-badge">{missingDepsCount}</span>
-            )}
-          </button>
-          <button
             className="topbar-btn account-trigger-btn"
             onClick={() => setAccountModalOpen(true)}
             title={
@@ -3479,10 +3546,33 @@ export default function App() {
           </button>
           <button
             className="icon-btn"
-            onClick={() => setSettingsModalOpen(true)}
-            title={`Cài đặt MatchBoxIDE (${MOD_LABEL}+,)`}
+            onClick={() => {
+              setSettingsInitialTab("general");
+              setSettingsModalOpen(true);
+            }}
+            title={
+              depsInstalling
+                ? `Cài đặt MatchBoxIDE (${MOD_LABEL}+,) — đang cài công cụ...`
+                : missingDepsCount > 0
+                  ? `Cài đặt MatchBoxIDE (${MOD_LABEL}+,) — còn thiếu ${missingDepsCount} công cụ trong tab Setup`
+                  : `Cài đặt MatchBoxIDE (${MOD_LABEL}+,)`
+            }
+            style={{ position: "relative" }}
           >
             <Settings size={15} />
+            {(missingDepsCount > 0 || depsInstalling) && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 3,
+                  right: 3,
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: depsInstalling ? "var(--accent)" : "var(--yellow, #fac863)",
+                }}
+              />
+            )}
           </button>
           <button
             className={`icon-btn ${showLeft ? "active" : ""}`}
@@ -3916,6 +4006,7 @@ export default function App() {
 
           <div className="editor-container">
             <ErrorBoundary name="Editor">
+            <Suspense fallback={null}>
             {diffView ? (
               <DiffViewer
                 relPath={diffView.relPath}
@@ -4095,18 +4186,23 @@ export default function App() {
                 </button>
               </div>
             )}
+            </Suspense>
             </ErrorBoundary>
           </div>
 
           <ErrorBoundary name="Terminal">
-            <TerminalPanel
-              open={showTerminal}
-              workspaceDir={workspaceDir}
-              height={terminalHeight}
-              fontSize={extraSettings.terminalFontSize}
-              onClose={() => setShowTerminal(false)}
-              onStartResize={() => setResizingSide("terminal")}
-            />
+            {terminalEverOpened && (
+              <Suspense fallback={null}>
+                <TerminalPanel
+                  open={showTerminal}
+                  workspaceDir={workspaceDir}
+                  height={terminalHeight}
+                  fontSize={extraSettings.terminalFontSize}
+                  onClose={() => setShowTerminal(false)}
+                  onStartResize={() => setResizingSide("terminal")}
+                />
+              </Suspense>
+            )}
           </ErrorBoundary>
         </section>
 
@@ -4437,6 +4533,7 @@ export default function App() {
           entries={quickOpenEntries}
           projectCount={allProjectDirs.length}
           openTabPaths={tabs.map((t) => t.path)}
+          recentPaths={recentFilePaths}
           activeTabPath={activeTabPath}
           gitFileMap={gitFileMap}
           onClose={() => setQuickOpenVisible(false)}
@@ -4453,65 +4550,69 @@ export default function App() {
       )}
 
       {settingsModalOpen && (
-        <SettingsModal
-          open={settingsModalOpen}
-          settings={ideSettings}
-          settingsFilePath={settingsFilePath}
-          workspaceDir={workspaceDir}
-          packagesBundle={packagesBundle}
-          packagesRevision={packagesRevision}
-          onPackagesUpdated={applyPackagesBundle}
-          onReloadPackages={reloadPackages}
-          onOpenFile={(p) => {
-            setSettingsModalOpen(false);
-            void openFile(p);
-          }}
-          onChange={handleIdeSettingsChange}
-          onReset={handleResetSettings}
-          onRestartAgent={() => setAcpReconnectSeq((n) => n + 1)}
-          onNotify={showToast}
-          onClose={() => setSettingsModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsModalOpen}
+            initialTab={settingsInitialTab}
+            settings={ideSettings}
+            settingsFilePath={settingsFilePath}
+            workspaceDir={workspaceDir}
+            packagesBundle={packagesBundle}
+            packagesRevision={packagesRevision}
+            setupDeps={depsList}
+            setupLoading={depsLoading}
+            setupInstalling={depsInstalling}
+            setupActiveDepId={activeInstallDepId}
+            setupLogs={depsLogs}
+            onSetupRefresh={() => void refreshDeps()}
+            onSetupInstallIds={(ids) => void runDepsInstall(ids)}
+            onPackagesUpdated={applyPackagesBundle}
+            onReloadPackages={reloadPackages}
+            onOpenFile={(p) => {
+              setSettingsModalOpen(false);
+              void openFile(p);
+            }}
+            onChange={handleIdeSettingsChange}
+            onReset={handleResetSettings}
+            onRestartAgent={() => setAcpReconnectSeq((n) => n + 1)}
+            onNotify={showToast}
+            onClose={() => setSettingsModalOpen(false)}
+          />
+        </Suspense>
       )}
 
       {accountModalOpen && (
-        <AccountModal
-          open={accountModalOpen}
-          provider={agentProvider}
-          onProviderChange={setAgentProvider}
-          connected={acpConnected}
-          acpStatusLabel={acpStatusLabel}
-          modelQuota={modelQuota}
-          onClose={() => setAccountModalOpen(false)}
-          onAccountChanged={() => setAcpReconnectSeq((n) => n + 1)}
-        />
+        <Suspense fallback={null}>
+          <AccountModal
+            open={accountModalOpen}
+            provider={agentProvider}
+            onProviderChange={setAgentProvider}
+            connected={acpConnected}
+            acpStatusLabel={acpStatusLabel}
+            modelQuota={modelQuota}
+            onClose={() => setAccountModalOpen(false)}
+            onAccountChanged={() => setAcpReconnectSeq((n) => n + 1)}
+          />
+        </Suspense>
       )}
 
-      <UpdateModal
-        open={updateModalOpen}
-        currentVersion={appVersion}
-        status={updateStatus}
-        updateInfo={updateInfo}
-        progressPct={updateProgressPct}
-        downloadedBytes={updateDownloadedBytes}
-        totalBytes={updateTotalBytes}
-        errorMsg={updateError}
-        onCheckNow={() => void checkForUpdates(true)}
-        onInstallNow={() => void installPendingUpdate()}
-        onClose={() => setUpdateModalOpen(false)}
-      />
-
-      <SetupModal
-        open={setupModalOpen}
-        deps={depsList}
-        loading={depsLoading}
-        installing={depsInstalling}
-        activeDepId={activeInstallDepId}
-        logs={depsLogs}
-        onClose={() => setSetupModalOpen(false)}
-        onRefresh={() => void refreshDeps()}
-        onInstallIds={(ids) => void runDepsInstall(ids)}
-      />
+      {updateModalOpen && (
+        <Suspense fallback={null}>
+          <UpdateModal
+            open={updateModalOpen}
+            currentVersion={appVersion}
+            status={updateStatus}
+            updateInfo={updateInfo}
+            progressPct={updateProgressPct}
+            downloadedBytes={updateDownloadedBytes}
+            totalBytes={updateTotalBytes}
+            errorMsg={updateError}
+            onCheckNow={() => void checkForUpdates(true)}
+            onInstallNow={() => void installPendingUpdate()}
+            onClose={() => setUpdateModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <DefinitionPickerModal
         symbol={defPicker?.symbol || null}
