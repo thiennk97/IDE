@@ -14,6 +14,7 @@ import {
   Code2,
   Columns2,
   Copy,
+  CopyMinus,
   Cpu,
   Edit3,
   Eye,
@@ -23,6 +24,7 @@ import {
   FolderPlus,
   GitBranch,
   Link2,
+  LocateFixed,
   MoreHorizontal,
   Palette,
   PanelLeft,
@@ -481,10 +483,16 @@ export default function App() {
   } | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const [draggingTabPath, setDraggingTabPath] = useState<string | null>(null);
-  const [tabDropTarget, setTabDropTarget] = useState<{
+  const [tabDragGhost, setTabDragGhost] = useState<{
     path: string;
-    position: "before" | "after";
+    name: string;
+    isDirty: boolean;
+    isActive: boolean;
+    gitStatus?: GitDecorStatus;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
   } | null>(null);
   const suppressTabClickRef = useRef(false);
   const [activeSearchHighlight, setActiveSearchHighlight] = useState<SearchHighlightSpec | null>(
@@ -1969,63 +1977,138 @@ export default function App() {
     [openFile]
   );
 
-  // Pointer-based drag-and-drop tab reordering (smooth in Tauri WKWebView, zero conflict with file drop)
+  // Tactile Chrome/Sublime-style tab drag: floating lifted tab + live swap as you drag across neighbors
   const startTabDrag = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>, tabPath: string) => {
+    (
+      e: React.MouseEvent<HTMLDivElement>,
+      tab: OpenTab,
+      isActive: boolean,
+      gitStatus?: GitDecorStatus
+    ) => {
       if (e.button !== 0) return;
       if ((e.target as HTMLElement).closest(".tab-close")) return;
       if (tabsRef.current.length < 2) return;
 
+      const tabPath = tab.path;
+      const tabEl = e.currentTarget;
+      const startRect = tabEl.getBoundingClientRect();
       const startX = e.clientX;
       const startY = e.clientY;
-      let isDragging = false;
-      let latestTarget: { path: string; position: "before" | "after" } | null = null;
+      const pointerOffsetX = startX - startRect.left;
+      const isDirty = tab.content !== tab.savedContent;
 
-      const onMouseMove = (ev: MouseEvent) => {
-        if (!isDragging) {
-          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
-          isDragging = true;
-          setDraggingTabPath(tabPath);
-          document.body.classList.add("tab-dragging");
+      let isDragging = false;
+      let latestClientX = startX;
+      let lastSwapAt = 0;
+      let autoScrollRaf: number | null = null;
+
+      const computeClampedLeft = (clientX: number) => {
+        const scrollEl = tabsScrollRef.current;
+        const rawLeft = clientX - pointerOffsetX;
+        if (!scrollEl) return rawLeft;
+        const barRect = scrollEl.getBoundingClientRect();
+        const minLeft = barRect.left - 12;
+        const maxLeft = Math.max(minLeft, barRect.right - startRect.width + 12);
+        return Math.max(minLeft, Math.min(rawLeft, maxLeft));
+      };
+
+      const maybeLiveSwap = (clientX: number) => {
+        const now = performance.now();
+        if (now - lastSwapAt < 45) return;
+
+        const currentTabs = tabsRef.current;
+        const fromIdx = currentTabs.findIndex((t) => t.path === tabPath);
+        if (fromIdx === -1) return;
+
+        const ghostLeft = computeClampedLeft(clientX);
+        const ghostCenterX = ghostLeft + startRect.width / 2;
+
+        // Check immediate left neighbor first
+        if (fromIdx > 0) {
+          const leftTab = currentTabs[fromIdx - 1];
+          const leftEl = tabElsRef.current.get(leftTab.path);
+          if (leftEl) {
+            const r = leftEl.getBoundingClientRect();
+            if (ghostCenterX < r.left + r.width * 0.55) {
+              const next = [...currentTabs];
+              const [moved] = next.splice(fromIdx, 1);
+              next.splice(fromIdx - 1, 0, moved);
+              tabsRef.current = next;
+              setTabs(next);
+              lastSwapAt = now;
+              return;
+            }
+          }
         }
 
-        // Auto-scroll tab bar near left/right edge while dragging
+        // Check immediate right neighbor
+        if (fromIdx < currentTabs.length - 1) {
+          const rightTab = currentTabs[fromIdx + 1];
+          const rightEl = tabElsRef.current.get(rightTab.path);
+          if (rightEl) {
+            const r = rightEl.getBoundingClientRect();
+            if (ghostCenterX > r.left + r.width * 0.45) {
+              const next = [...currentTabs];
+              const [moved] = next.splice(fromIdx, 1);
+              next.splice(fromIdx + 1, 0, moved);
+              tabsRef.current = next;
+              setTabs(next);
+              lastSwapAt = now;
+              return;
+            }
+          }
+        }
+      };
+
+      const stepAutoScroll = () => {
+        if (!isDragging) return;
         const scrollEl = tabsScrollRef.current;
         if (scrollEl) {
-          const sRect = scrollEl.getBoundingClientRect();
-          if (ev.clientX < sRect.left + 32) {
-            scrollEl.scrollLeft -= 14;
-          } else if (ev.clientX > sRect.right - 32) {
-            scrollEl.scrollLeft += 14;
+          const barRect = scrollEl.getBoundingClientRect();
+          if (latestClientX < barRect.left + 36) {
+            scrollEl.scrollLeft -= 10;
+            maybeLiveSwap(latestClientX);
+          } else if (latestClientX > barRect.right - 36) {
+            scrollEl.scrollLeft += 10;
+            maybeLiveSwap(latestClientX);
           }
         }
+        autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+      };
 
-        // Resolve drop target among visible tabs
-        const currentTabs = tabsRef.current;
-        let nextTarget: { path: string; position: "before" | "after" } | null = null;
-        for (let i = 0; i < currentTabs.length; i++) {
-          const p = currentTabs[i].path;
-          const el = tabElsRef.current.get(p);
-          if (!el) continue;
-          const rect = el.getBoundingClientRect();
-          const midX = rect.left + rect.width / 2;
-          if (ev.clientX < midX) {
-            nextTarget = { path: p, position: "before" };
-            break;
-          }
-          nextTarget = { path: p, position: "after" };
+      const onMouseMove = (ev: MouseEvent) => {
+        latestClientX = ev.clientX;
+        if (!isDragging) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+          isDragging = true;
+          document.body.classList.add("tab-dragging");
+          setTabDragGhost({
+            path: tabPath,
+            name: tab.name,
+            isDirty,
+            isActive,
+            gitStatus,
+            left: computeClampedLeft(ev.clientX),
+            top: startRect.top,
+            width: startRect.width,
+            height: startRect.height,
+          });
+          autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+        } else {
+          const nextLeft = computeClampedLeft(ev.clientX);
+          setTabDragGhost((prev) => (prev ? { ...prev, left: nextLeft } : null));
         }
 
-        if (nextTarget && nextTarget.path === tabPath) {
-          nextTarget = null;
-        }
-        latestTarget = nextTarget;
-        setTabDropTarget(nextTarget);
+        maybeLiveSwap(ev.clientX);
       };
 
       const onMouseUp = () => {
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
+        if (autoScrollRaf !== null) {
+          window.cancelAnimationFrame(autoScrollRaf);
+          autoScrollRaf = null;
+        }
         document.body.classList.remove("tab-dragging");
 
         if (isDragging) {
@@ -2033,26 +2116,9 @@ export default function App() {
           window.setTimeout(() => {
             suppressTabClickRef.current = false;
           }, 80);
-
-          const drop = latestTarget;
-          if (drop && drop.path !== tabPath) {
-            setTabs((prev) => {
-              const fromIdx = prev.findIndex((t) => t.path === tabPath);
-              const targetIdx = prev.findIndex((t) => t.path === drop.path);
-              if (fromIdx === -1 || targetIdx === -1) return prev;
-              const next = [...prev];
-              const [moved] = next.splice(fromIdx, 1);
-              let insertIdx = next.findIndex((t) => t.path === drop.path);
-              if (insertIdx === -1) return prev;
-              if (drop.position === "after") insertIdx += 1;
-              next.splice(insertIdx, 0, moved);
-              return next;
-            });
-          }
         }
 
-        setDraggingTabPath(null);
-        setTabDropTarget(null);
+        setTabDragGhost(null);
       };
 
       window.addEventListener("mousemove", onMouseMove);
@@ -2060,6 +2126,44 @@ export default function App() {
     },
     []
   );
+
+  const allProjectsCollapsed =
+    projects.length > 0 && projects.every((dir) => !!collapsedProjects[dir]);
+
+  const toggleCollapseOrRevealActive = useCallback(() => {
+    setLeftTab("files");
+    const dirs = projectsRef.current;
+    if (dirs.length === 0) return;
+
+    setCollapsedProjects((prev) => {
+      const areAllCollapsed = dirs.every((dir) => !!prev[dir]);
+      const next: Record<string, boolean> = { ...prev };
+
+      if (!areAllCollapsed) {
+        // Collapse all projects down to root folders
+        for (const dir of dirs) {
+          next[dir] = true;
+        }
+        return next;
+      }
+
+      // Already all collapsed: expand ONLY the project containing the currently active file
+      const activePath = activeTabPathRef.current;
+      const targetProj =
+        (activePath ? dirs.find((dir) => isSubpathOf(activePath, dir)) : undefined) ||
+        (workspaceDirRef.current && dirs.includes(workspaceDirRef.current)
+          ? workspaceDirRef.current
+          : dirs[0]);
+
+      for (const dir of dirs) {
+        next[dir] = dir !== targetProj;
+      }
+      if (targetProj) {
+        switchActiveProject(targetProj);
+      }
+      return next;
+    });
+  }, [switchActiveProject]);
 
   const syncOpenTabsFromDisk = useCallback(
     async (forceReload = false, opts?: { fromFocus?: boolean }) => {
@@ -3013,6 +3117,18 @@ export default function App() {
               </button>
               <button
                 className="icon-btn ml-auto"
+                onClick={toggleCollapseOrRevealActive}
+                disabled={projects.length === 0}
+                title={
+                  allProjectsCollapsed
+                    ? "Định vị & mở đúng dự án chứa file đang xem"
+                    : "Thu gọn toàn bộ dự án về thư mục root"
+                }
+              >
+                {allProjectsCollapsed ? <LocateFixed size={13} /> : <CopyMinus size={13} />}
+              </button>
+              <button
+                className="icon-btn"
                 onClick={addProjectFolder}
                 title="Add Project Folder"
               >
@@ -3182,9 +3298,7 @@ export default function App() {
                 const isDirty = tab.content !== tab.savedContent;
                 const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
                 const tabGitStatus = gitFileMap[tab.path];
-                const isDragging = draggingTabPath === tab.path;
-                const dropCls =
-                  tabDropTarget?.path === tab.path ? `drop-${tabDropTarget.position}` : "";
+                const isDragging = tabDragGhost?.path === tab.path;
                 return (
                   <div
                     key={tab.path}
@@ -3192,8 +3306,8 @@ export default function App() {
                       if (el) tabElsRef.current.set(tab.path, el);
                       else tabElsRef.current.delete(tab.path);
                     }}
-                    className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""} ${isDragging ? "dragging" : ""} ${dropCls}`}
-                    onMouseDown={(e) => startTabDrag(e, tab.path)}
+                    className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""} ${isDragging ? "dragging-slot" : ""}`}
+                    onMouseDown={(e) => startTabDrag(e, tab, isActive, tabGitStatus)}
                     onClick={() => {
                       if (suppressTabClickRef.current) return;
                       if (activeTabPath && activeTabPath !== tab.path) {
@@ -3228,6 +3342,26 @@ export default function App() {
                 );
               })}
             </div>
+            {tabDragGhost && (
+              <div
+                className={`editor-tab tab-drag-ghost ${tabDragGhost.isActive ? "active" : ""} ${tabDragGhost.isDirty ? "dirty" : ""}`}
+                style={{
+                  left: `${tabDragGhost.left}px`,
+                  top: `${tabDragGhost.top}px`,
+                  width: `${tabDragGhost.width}px`,
+                  height: `${tabDragGhost.height}px`,
+                }}
+                aria-hidden="true"
+              >
+                <FileIcon name={tabDragGhost.name} size={15} />
+                <span
+                  className={`tab-name ${tabDragGhost.gitStatus ? `git-${tabDragGhost.gitStatus}` : ""}`}
+                >
+                  {tabDragGhost.name}
+                </span>
+                {tabDragGhost.isDirty && <span className="dirty-dot" />}
+              </div>
+            )}
             {tabs.length > 0 && (
               <div className="tabbar-actions">
                 {activeTab && !diffView && !showingFindResults && (activeIsMarkdown || activeIsCsv) && (

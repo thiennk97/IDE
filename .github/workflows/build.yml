@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Fix tìm kiếm chính xác Whole Word (không còn dính từ nối gạch ngang), tự highlight + chọn đúng cụm chữ tìm kiếm khi mở file trong Editor, và hỗ trợ kéo thả sắp xếp thứ tự tab file."
+          BODY="MatchBoxIDE ${TAG} — Nâng cấp kéo-thả tab mượt kiểu Chrome/Sublime (tab nổi bám chuột 1:1 + hoán đổi trực tiếp) và thêm nút thông minh cạnh Git: thu gọn toàn bộ dự án về root / bấm lần nữa định vị mở đúng project chứa file đang xem."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
