@@ -48,6 +48,8 @@ export interface IdeSettings {
   tabSize: 2 | 4;
   wordWrap: boolean;
   autoSaveOnBlur: boolean;
+  ensureNewlineAtEofOnSave: boolean;
+  trimTrailingWhitespaceOnSave: boolean;
   autoApproveAgent: boolean;
 }
 
@@ -60,6 +62,8 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   tabSize: 2,
   wordWrap: false,
   autoSaveOnBlur: true,
+  ensureNewlineAtEofOnSave: true,
+  trimTrailingWhitespaceOnSave: false,
   autoApproveAgent: true,
 };
 
@@ -309,6 +313,7 @@ function parseArgsString(raw: string): string[] {
 interface SettingsModalProps {
   open: boolean;
   settings: IdeSettings;
+  settingsFilePath?: string;
   workspaceDir?: string;
   packagesBundle?: PackagesBundle | null;
   packagesRevision?: number;
@@ -325,6 +330,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
+  settingsFilePath,
   workspaceDir,
   packagesBundle,
   packagesRevision = 0,
@@ -899,6 +905,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="settings-toggle"
                   />
                 </label>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Tự thêm dòng trống cuối file khi lưu</div>
+                    <div className="settings-desc">
+                      <code>ensure_newline_at_eof_on_save</code> — luôn đảm bảo 1 dòng trống (LF) ở cuối file
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.ensureNewlineAtEofOnSave}
+                    onChange={(e) => patch("ensureNewlineAtEofOnSave", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Xoá khoảng trắng thừa cuối dòng khi lưu</div>
+                    <div className="settings-desc">
+                      <code>trim_trailing_whitespace_on_save</code> — loại bỏ space/tab thừa ở cuối mỗi dòng
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.trimTrailingWhitespaceOnSave}
+                    onChange={(e) => patch("trimTrailingWhitespaceOnSave", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+
+                {settingsFilePath && onOpenFile && (
+                  <div className="settings-row">
+                    <div className="settings-info">
+                      <div className="settings-label">File cấu hình JSON</div>
+                      <div className="settings-desc">
+                        <code>{settingsFilePath}</code> — chỉnh trực tiếp & lưu để áp dụng ngay
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="mcp-btn secondary"
+                      onClick={() => onOpenFile(settingsFilePath)}
+                    >
+                      <Edit3 size={12} />
+                      <span>Mở settings.json</span>
+                    </button>
+                  </div>
+                )}
               </section>
 
               <section className="settings-section">

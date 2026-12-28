@@ -26,12 +26,77 @@ pub struct PackagesBundle {
     pub user_css: String,
 }
 
-pub fn packages_root_dir() -> Result<PathBuf, String> {
+pub fn matchbox_home_dir() -> Result<PathBuf, String> {
     let home = crate::deps::home_dir();
     if home.is_empty() {
         return Err("Cannot determine home directory".to_string());
     }
-    Ok(PathBuf::from(home).join(".matchbox-ide").join("packages"))
+    Ok(PathBuf::from(home).join(".matchbox-ide"))
+}
+
+pub fn packages_root_dir() -> Result<PathBuf, String> {
+    Ok(matchbox_home_dir()?.join("packages"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserSettingsFile {
+    pub path: String,
+    pub settings: Value,
+}
+
+#[tauri::command]
+pub fn settings_load() -> Result<UserSettingsFile, String> {
+    let dir = matchbox_home_dir()?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Cannot create config dir {}: {}", dir.display(), e))?;
+    let file_path = dir.join("settings.json");
+
+    if !file_path.exists() {
+        let default_json = serde_json::json!({
+            "themeName": "mariana",
+            "iconPackId": "a-file-icon",
+            "editorFontSize": 14,
+            "chatFontSize": 14.5,
+            "terminalFontSize": 13,
+            "tabSize": 2,
+            "wordWrap": false,
+            "autoSaveOnBlur": true,
+            "ensure_newline_at_eof_on_save": true,
+            "trim_trailing_whitespace_on_save": false,
+            "autoApproveAgent": true
+        });
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&default_json).unwrap_or_else(|_| "{}".to_string())
+        );
+        let _ = fs::write(&file_path, text);
+    }
+
+    let raw = fs::read_to_string(&file_path)
+        .map_err(|e| format!("Cannot read {}: {}", file_path.display(), e))?;
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+
+    Ok(UserSettingsFile {
+        path: file_path.to_string_lossy().to_string(),
+        settings: parsed,
+    })
+}
+
+#[tauri::command]
+pub fn settings_save(settings: Value) -> Result<String, String> {
+    let dir = matchbox_home_dir()?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Cannot create config dir {}: {}", dir.display(), e))?;
+    let file_path = dir.join("settings.json");
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("Serialize settings failed: {}", e))?
+    );
+    fs::write(&file_path, text)
+        .map_err(|e| format!("Cannot write {}: {}", file_path.display(), e))?;
+    Ok(file_path.to_string_lossy().to_string())
 }
 
 fn ensure_packages_dirs() -> Result<(PathBuf, PathBuf, PathBuf), String> {

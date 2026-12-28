@@ -200,6 +200,8 @@ pub fn run() {
             packages::packages_create_sample_icon_pack,
             packages::packages_delete,
             packages::packages_open_dir,
+            packages::settings_load,
+            packages::settings_save,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MatchBoxIDE")

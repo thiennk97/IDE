@@ -693,6 +693,7 @@ interface EditorPaneProps {
   filePath: string;
   content: string;
   version: number;
+  contentSyncSeq?: number;
   themeName: EditorThemeName;
   themeRevision?: number;
   fontSize: number;
@@ -741,6 +742,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   filePath,
   content,
   version,
+  contentSyncSeq = 0,
   themeName,
   themeRevision = 0,
   fontSize,
@@ -1499,6 +1501,28 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       effects: wordWrapCompartment.reconfigure(wordWrap ? EditorView.lineWrapping : []),
     });
   }, [wordWrap]);
+
+  // Sync formatted buffer back into CodeMirror on save (e.g. EOF newline / trim trailing spaces) without resetting cursor
+  useEffect(() => {
+    if (!contentSyncSeq) return;
+    const view = viewRef.current;
+    if (!view) return;
+    const curDoc = view.state.doc.toString();
+    if (curDoc === content) return;
+    if (content === `${curDoc}\n`) {
+      view.dispatch({
+        changes: { from: view.state.doc.length, to: view.state.doc.length, insert: "\n" },
+      });
+      return;
+    }
+    const sel = view.state.selection.main;
+    const anchor = Math.min(sel.anchor, content.length);
+    const head = Math.min(sel.head, content.length);
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: content },
+      selection: { anchor, head },
+    });
+  }, [contentSyncSeq, content]);
 
   // Apply Git gutter hunks
   useEffect(() => {

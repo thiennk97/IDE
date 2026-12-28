@@ -641,6 +641,11 @@ export interface PackagesBundle {
   userCss: string;
 }
 
+export interface UserSettingsFile {
+  path: string;
+  settings: Record<string, unknown>;
+}
+
 export const packagesList = () => invoke<PackagesBundle>("packages_list");
 
 export const packagesImportTheme = (sourcePath: string) =>
@@ -659,6 +664,11 @@ export const packagesDelete = (kind: "theme" | "icon_pack", fileName: string) =>
   invoke<PackagesBundle>("packages_delete", { kind, fileName });
 
 export const packagesOpenDir = () => invoke<string>("packages_open_dir");
+
+export const settingsLoad = () => invoke<UserSettingsFile>("settings_load");
+
+export const settingsSave = (settings: Record<string, unknown>) =>
+  invoke<string>("settings_save", { settings });
 
 export const pickPackageFile = async (
   title: string,

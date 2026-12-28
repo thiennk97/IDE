@@ -71,6 +71,8 @@ import {
   renamePath,
   revealInFinder,
   searchWorkspace,
+  settingsLoad,
+  settingsSave,
   writeFileText,
   type AccountQuotaResponse,
   type PackagesBundle,
@@ -416,6 +418,8 @@ export default function App() {
     tabSize: 2 | 4;
     wordWrap: boolean;
     autoSaveOnBlur: boolean;
+    ensureNewlineAtEofOnSave: boolean;
+    trimTrailingWhitespaceOnSave: boolean;
     autoApproveAgent: boolean;
   }>(() => {
     try {
@@ -436,6 +440,11 @@ export default function App() {
           tabSize: p.tabSize === 4 ? 4 : 2,
           wordWrap: !!p.wordWrap,
           autoSaveOnBlur: p.autoSaveOnBlur !== false,
+          ensureNewlineAtEofOnSave:
+            typeof p.ensureNewlineAtEofOnSave === "boolean"
+              ? p.ensureNewlineAtEofOnSave
+              : DEFAULT_IDE_SETTINGS.ensureNewlineAtEofOnSave,
+          trimTrailingWhitespaceOnSave: !!p.trimTrailingWhitespaceOnSave,
           autoApproveAgent: p.autoApproveAgent !== false,
         };
       }
@@ -448,9 +457,16 @@ export default function App() {
       tabSize: DEFAULT_IDE_SETTINGS.tabSize,
       wordWrap: DEFAULT_IDE_SETTINGS.wordWrap,
       autoSaveOnBlur: DEFAULT_IDE_SETTINGS.autoSaveOnBlur,
+      ensureNewlineAtEofOnSave: DEFAULT_IDE_SETTINGS.ensureNewlineAtEofOnSave,
+      trimTrailingWhitespaceOnSave: DEFAULT_IDE_SETTINGS.trimTrailingWhitespaceOnSave,
       autoApproveAgent: DEFAULT_IDE_SETTINGS.autoApproveAgent,
     };
   });
+
+  const [settingsFilePath, setSettingsFilePath] = useState<string>("");
+  const settingsFilePathRef = useRef<string>("");
+  const settingsJsonLoadedRef = useRef(false);
+  const [contentSyncSeq, setContentSyncSeq] = useState(0);
 
   useEffect(() => {
     safeSetStorage(IDE_SETTINGS_KEY, JSON.stringify(extraSettings));
@@ -1717,28 +1733,125 @@ export default function App() {
     }
   }, [activeTabPath, projects]);
 
+  const applyUserSettingsJson = useCallback((raw: Record<string, unknown>) => {
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.themeName === "string" && isEditorThemeName(raw.themeName)) {
+      setThemeName(raw.themeName);
+    }
+    if (typeof raw.iconPackId === "string" && raw.iconPackId.trim()) {
+      setIconPackId(raw.iconPackId.trim());
+    }
+    const edFont = raw.editorFontSize ?? raw.font_size;
+    if (typeof edFont === "number" && edFont >= 10 && edFont <= 22) {
+      setFontSize(edFont);
+    }
+    setExtraSettings((prev) => {
+      const ensureEof =
+        raw.ensure_newline_at_eof_on_save ??
+        raw.insert_final_newline ??
+        raw.ensureNewlineAtEofOnSave;
+      const trimWs =
+        raw.trim_trailing_whitespace_on_save ??
+        raw.trim_trailing_whitespace ??
+        raw.trimTrailingWhitespaceOnSave;
+      const tabSz = raw.tabSize ?? raw.tab_size;
+      const wrapVal = raw.wordWrap ?? raw.word_wrap;
+      return {
+        chatFontSize:
+          typeof raw.chatFontSize === "number" &&
+          raw.chatFontSize >= 12 &&
+          raw.chatFontSize <= 18
+            ? raw.chatFontSize
+            : prev.chatFontSize,
+        terminalFontSize:
+          typeof raw.terminalFontSize === "number" &&
+          raw.terminalFontSize >= 11 &&
+          raw.terminalFontSize <= 18
+            ? raw.terminalFontSize
+            : prev.terminalFontSize,
+        tabSize: tabSz === 4 ? 4 : tabSz === 2 ? 2 : prev.tabSize,
+        wordWrap: typeof wrapVal === "boolean" ? wrapVal : prev.wordWrap,
+        autoSaveOnBlur:
+          typeof raw.autoSaveOnBlur === "boolean" ? raw.autoSaveOnBlur : prev.autoSaveOnBlur,
+        ensureNewlineAtEofOnSave:
+          typeof ensureEof === "boolean" ? ensureEof : prev.ensureNewlineAtEofOnSave,
+        trimTrailingWhitespaceOnSave:
+          typeof trimWs === "boolean" ? trimWs : prev.trimTrailingWhitespaceOnSave,
+        autoApproveAgent:
+          typeof raw.autoApproveAgent === "boolean"
+            ? raw.autoApproveAgent
+            : prev.autoApproveAgent,
+      };
+    });
+  }, []);
+
+  const reloadUserSettingsFile = useCallback(
+    async (notify = false) => {
+      try {
+        const res = await settingsLoad();
+        settingsFilePathRef.current = res.path;
+        setSettingsFilePath(res.path);
+        applyUserSettingsJson(res.settings);
+        settingsJsonLoadedRef.current = true;
+        if (notify) showToast("Đã tải lại settings.json");
+      } catch {
+        // ignore if unavailable
+      }
+    },
+    [applyUserSettingsJson, showToast]
+  );
+
+  useEffect(() => {
+    void reloadUserSettingsFile(false);
+  }, [reloadUserSettingsFile]);
+
   const saveTabByPath = useCallback(
     async (targetPath: string, silent = false) => {
       const tab = tabsRef.current.find((t) => t.path === targetPath);
       if (!tab || tab.isImageTab || tab.isMediaTab || tab.content === tab.savedContent) return;
       const contentSnapshot = tab.content;
+      const cfg = extraSettingsRef.current;
+      let formatted = contentSnapshot;
+      if (formatted.length > 0) {
+        if (cfg.trimTrailingWhitespaceOnSave) {
+          formatted = formatted
+            .split("\n")
+            .map((ln) => ln.replace(/[ \t]+$/g, ""))
+            .join("\n");
+        }
+        if (cfg.ensureNewlineAtEofOnSave && !formatted.endsWith("\n")) {
+          formatted = `${formatted}\n`;
+        }
+      }
+      const didFormat = formatted !== contentSnapshot;
+
       try {
-        const newMtime = await writeFileText(tab.path, contentSnapshot);
+        const newMtime = await writeFileText(tab.path, formatted);
         setTabs((prev) =>
           prev.map((t) =>
             t.path === tab.path
               ? {
                   ...t,
-                  savedContent: t.content === contentSnapshot ? contentSnapshot : t.savedContent,
+                  content: didFormat && t.content === contentSnapshot ? formatted : t.content,
+                  savedContent:
+                    t.content === contentSnapshot || t.content === formatted
+                      ? formatted
+                      : t.savedContent,
                   mtime: newMtime,
                 }
               : t
           )
         );
+        if (didFormat) {
+          setContentSyncSeq((n) => n + 1);
+        }
         if (!silent) showToast(`Saved ${tab.name}`);
         setGitRefreshSeq((n) => n + 1);
         if (packagesDirRef.current && isSubpathOf(tab.path, packagesDirRef.current)) {
           void reloadPackages();
+        }
+        if (settingsFilePathRef.current && isSamePath(tab.path, settingsFilePathRef.current)) {
+          void reloadUserSettingsFile(true);
         }
 
         const lspLang = detectLspLanguage(tab.path);
@@ -1749,7 +1862,7 @@ export default function App() {
         if (!silent) showToast(String(err));
       }
     },
-    [showToast]
+    [showToast, reloadUserSettingsFile]
   );
 
   const saveActiveFile = useCallback(async () => {
@@ -2589,8 +2702,25 @@ export default function App() {
       tabSize: next.tabSize,
       wordWrap: next.wordWrap,
       autoSaveOnBlur: next.autoSaveOnBlur,
+      ensureNewlineAtEofOnSave: next.ensureNewlineAtEofOnSave,
+      trimTrailingWhitespaceOnSave: next.trimTrailingWhitespaceOnSave,
       autoApproveAgent: next.autoApproveAgent,
     });
+    if (settingsJsonLoadedRef.current) {
+      void settingsSave({
+        themeName: next.themeName,
+        iconPackId: next.iconPackId || DEFAULT_ICON_PACK_ID,
+        editorFontSize: next.editorFontSize,
+        chatFontSize: next.chatFontSize,
+        terminalFontSize: next.terminalFontSize,
+        tabSize: next.tabSize,
+        wordWrap: next.wordWrap,
+        autoSaveOnBlur: next.autoSaveOnBlur,
+        ensure_newline_at_eof_on_save: next.ensureNewlineAtEofOnSave,
+        trim_trailing_whitespace_on_save: next.trimTrailingWhitespaceOnSave,
+        autoApproveAgent: next.autoApproveAgent,
+      }).catch(() => {});
+    }
   }, []);
 
   const handleResetSettings = useCallback(() => {
@@ -3507,6 +3637,7 @@ export default function App() {
                       filePath={activeTab.path}
                       content={activeTab.content}
                       version={activeTab.version}
+                      contentSyncSeq={contentSyncSeq}
                       themeName={themeName}
                       themeRevision={packagesRevision}
                       fontSize={fontSize}
@@ -3973,6 +4104,7 @@ export default function App() {
         <SettingsModal
           open={settingsModalOpen}
           settings={ideSettings}
+          settingsFilePath={settingsFilePath}
           workspaceDir={workspaceDir}
           packagesBundle={packagesBundle}
           packagesRevision={packagesRevision}
