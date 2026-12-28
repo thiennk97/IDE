@@ -67,6 +67,7 @@ import {
   onLspDiagnostics,
   onWorkspaceFsChanged,
   packagesList,
+  pickSaveFilePath,
   pickWorkspaceFolder,
   readFileText,
   renamePath,
@@ -249,6 +250,7 @@ interface OpenTab {
   mtime: number;
   version: number;
   docVersion: number;
+  isUntitled?: boolean;
   isImageTab?: boolean;
   imageMimeType?: string;
   imageSizeBytes?: number;
@@ -772,29 +774,39 @@ export default function App() {
   }, []);
 
   const filesReqSeqRef = useRef(0);
+  const rootReqSeqRef = useRef<Map<string, number>>(new Map());
   const lastFilesRefreshAtRef = useRef(0);
   const watcherActiveRef = useRef(false);
   const lastInternalSaveRef = useRef<{ path: string; at: number }>({ path: "", at: 0 });
   const workspaceFilesByRootRef = useRef<Map<string, QuickOpenEntry[]>>(new Map());
   const workspaceFilesSetRef = useRef<Set<string>>(new Set());
 
-  const commitWorkspaceFilesFromCache = useCallback((validDirs: string[]) => {
-    const seen = new Set<string>();
-    const merged: QuickOpenEntry[] = [];
-    for (const dir of validDirs) {
-      const bucket = workspaceFilesByRootRef.current.get(dir);
-      if (!bucket) continue;
-      for (let i = 0; i < bucket.length; i++) {
-        const item = bucket[i];
-        if (!seen.has(item.absPath)) {
-          seen.add(item.absPath);
-          merged.push(item);
+  const normIndexPathKey = useCallback((p: string) => {
+    const clean = stripTrailingSep(p).replace(/\\/g, "/");
+    return isMac ? clean : clean.toLowerCase();
+  }, []);
+
+  const commitWorkspaceFilesFromCache = useCallback(
+    (validDirs: string[]) => {
+      const seen = new Set<string>();
+      const merged: QuickOpenEntry[] = [];
+      for (const dir of validDirs) {
+        const bucket = workspaceFilesByRootRef.current.get(dir);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const item = bucket[i];
+          const key = normIndexPathKey(item.absPath);
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(item);
+          }
         }
       }
-    }
-    workspaceFilesSetRef.current = seen;
-    setWorkspaceFiles(merged);
-  }, []);
+      workspaceFilesSetRef.current = seen;
+      setWorkspaceFiles(merged);
+    },
+    [normIndexPathKey]
+  );
 
   const refreshWorkspaceFiles = useCallback(
     async (dirs: string[], onlyRoots?: string[]) => {
@@ -802,6 +814,7 @@ export default function App() {
       if (validDirs.length === 0) {
         workspaceFilesByRootRef.current.clear();
         workspaceFilesSetRef.current.clear();
+        rootReqSeqRef.current.clear();
         setWorkspaceFiles([]);
         return;
       }
@@ -813,7 +826,10 @@ export default function App() {
       if (targets.length === 0) return;
 
       const isScoped = Boolean(onlyRoots && onlyRoots.length > 0);
-      const seq = isScoped ? filesReqSeqRef.current : ++filesReqSeqRef.current;
+      const seq = ++filesReqSeqRef.current;
+      for (const dir of targets) {
+        rootReqSeqRef.current.set(dir, seq);
+      }
       lastFilesRefreshAtRef.current = Date.now();
 
       try {
@@ -835,20 +851,26 @@ export default function App() {
             }
           })
         );
-        if (seq !== filesReqSeqRef.current) return;
 
         if (!isScoped) {
           const validSet = new Set(validDirs);
           for (const key of Array.from(workspaceFilesByRootRef.current.keys())) {
             if (!validSet.has(key)) {
               workspaceFilesByRootRef.current.delete(key);
+              rootReqSeqRef.current.delete(key);
             }
           }
         }
+
+        let appliedAny = false;
         for (const { dir, entries } of scanned) {
+          if (rootReqSeqRef.current.get(dir) !== seq) continue;
           workspaceFilesByRootRef.current.set(dir, entries);
+          appliedAny = true;
         }
-        commitWorkspaceFilesFromCache(allProjectDirsRef.current.filter(Boolean));
+        if (appliedAny) {
+          commitWorkspaceFilesFromCache(allProjectDirsRef.current.filter(Boolean));
+        }
       } catch {
         // ignore transient errors
       }
@@ -1872,10 +1894,98 @@ export default function App() {
     void reloadUserSettingsFile(false);
   }, [reloadUserSettingsFile]);
 
+  const untitledSeqRef = useRef(0);
+  const createUntitledTab = useCallback(() => {
+    autoSaveRef.current?.();
+    const nextNum = ++untitledSeqRef.current;
+    const name = `Untitled-${nextNum}`;
+    const virtualPath = `untitled://${name}`;
+    const draftTab: OpenTab = {
+      path: virtualPath,
+      name,
+      content: "",
+      savedContent: "",
+      mtime: 0,
+      version: 1,
+      docVersion: 1,
+      isUntitled: true,
+    };
+    setTabs((prev) => [...prev, draftTab]);
+    setActiveTabPath(virtualPath);
+    setDiffView(null);
+    setShowingFindResults(false);
+  }, []);
+
   const saveTabByPath = useCallback(
     async (targetPath: string, silent = false) => {
       const tab = tabsRef.current.find((t) => t.path === targetPath);
-      if (!tab || tab.isImageTab || tab.isMediaTab || tab.content === tab.savedContent) return;
+      if (!tab || tab.isImageTab || tab.isMediaTab) return;
+      if (tab.isUntitled) {
+        if (silent) return;
+        const defaultSavePath = workspaceDirRef.current
+          ? joinPath(workspaceDirRef.current, `${tab.name}.txt`)
+          : `${tab.name}.txt`;
+        const chosenPath = await pickSaveFilePath(defaultSavePath);
+        if (!chosenPath) return;
+
+        const contentSnapshot = tab.content;
+        const cfg = extraSettingsRef.current;
+        let formatted = contentSnapshot;
+        if (formatted.length > 0) {
+          if (cfg.trimTrailingWhitespaceOnSave) {
+            formatted = formatted
+              .split("\n")
+              .map((ln) => ln.replace(/[ \t]+$/g, ""))
+              .join("\n");
+          }
+          if (cfg.ensureNewlineAtEofOnSave && !formatted.endsWith("\n")) {
+            formatted = `${formatted}\n`;
+          }
+        }
+        const didFormat = formatted !== contentSnapshot;
+
+        try {
+          lastInternalSaveRef.current = { path: chosenPath, at: Date.now() };
+          const newMtime = await writeFileText(chosenPath, formatted);
+          lastInternalSaveRef.current = { path: chosenPath, at: Date.now() };
+          const newName = pathBasename(chosenPath) || tab.name;
+          setTabs((prev) => {
+            const withoutDup = prev.filter(
+              (t) => t.path === tab.path || !isSamePath(t.path, chosenPath)
+            );
+            return withoutDup.map((t) =>
+              t.path === tab.path
+                ? {
+                    ...t,
+                    path: chosenPath,
+                    name: newName,
+                    isUntitled: false,
+                    content: didFormat && t.content === contentSnapshot ? formatted : t.content,
+                    savedContent:
+                      t.content === contentSnapshot || t.content === formatted
+                        ? formatted
+                        : t.savedContent,
+                    mtime: newMtime,
+                  }
+                : t
+            );
+          });
+          if (activeTabPathRef.current === tab.path) {
+            setActiveTabPath(chosenPath);
+          }
+          setSplitTabPath((cur) => (cur === tab.path ? chosenPath : cur));
+          if (didFormat) {
+            setContentSyncSeq((n) => n + 1);
+          }
+          showToast(`Saved ${newName}`);
+          setTreeRefreshSeq((n) => n + 1);
+          setGitRefreshSeq((n) => n + 1);
+        } catch (err) {
+          showToast(String(err));
+        }
+        return;
+      }
+      if (tab.content === tab.savedContent) return;
       const contentSnapshot = tab.content;
       const cfg = extraSettingsRef.current;
       let formatted = contentSnapshot;
@@ -2381,6 +2491,7 @@ export default function App() {
 
       await Promise.all(
         snapshotTabs.map(async (tab) => {
+          if (tab.isUntitled) return;
           const isDirty = tab.content !== tab.savedContent;
           if (isDirty && !forceReload) return;
           try {
@@ -2522,30 +2633,37 @@ export default function App() {
         }
       }
 
-      // 2. Upsert newly created files in-memory; existing paths (atomic saves) skip re-indexing completely
+      // 2. Upsert newly created files in-memory; also catch FSEvents coalesced Modify(Data) on brand-new files
       const atomicSavedExistingPaths: string[] = [];
-      if (ev.upsertFiles.length > 0) {
-        // Prefer longest matching project root if projects are nested
-        const sortedDirs = [...validDirs].sort((a, b) => b.length - a.length);
-        for (const absPath of ev.upsertFiles) {
-          if (workspaceFilesSetRef.current.has(absPath)) {
-            atomicSavedExistingPaths.push(absPath);
-            continue;
-          }
-          const owner = sortedDirs.find((dir) => isSubpathOf(absPath, dir));
-          if (!owner) continue;
-          const relPath = relativePathFrom(owner, absPath);
-          const projName = labels.get(owner) || pathBasename(owner);
-          let bucket = workspaceFilesByRootRef.current.get(owner);
-          if (!bucket) {
-            bucket = [];
-            workspaceFilesByRootRef.current.set(owner, bucket);
-          }
-          bucket.push({ absPath, relPath, projectName: projName });
-          workspaceFilesSetRef.current.add(absPath);
-          indexChanged = true;
-          genuinelyAddedOrRemoved = true;
+      const sortedDirs = [...validDirs].sort((a, b) => b.length - a.length);
+      const tryInsertNewFile = (absPath: string): boolean => {
+        const key = normIndexPathKey(absPath);
+        if (workspaceFilesSetRef.current.has(key)) {
+          return false;
         }
+        const owner = sortedDirs.find((dir) => isSubpathOf(absPath, dir));
+        if (!owner) return false;
+        const relPath = relativePathFrom(owner, absPath);
+        const projName = labels.get(owner) || pathBasename(owner);
+        let bucket = workspaceFilesByRootRef.current.get(owner);
+        if (!bucket) {
+          bucket = [];
+          workspaceFilesByRootRef.current.set(owner, bucket);
+        }
+        bucket.push({ absPath, relPath, projectName: projName });
+        workspaceFilesSetRef.current.add(key);
+        indexChanged = true;
+        genuinelyAddedOrRemoved = true;
+        return true;
+      };
+
+      for (const absPath of ev.upsertFiles) {
+        if (!tryInsertNewFile(absPath)) {
+          atomicSavedExistingPaths.push(absPath);
+        }
+      }
+      for (const absPath of ev.contentPaths) {
+        tryInsertNewFile(absPath);
       }
 
       if (indexChanged) {
@@ -2600,6 +2718,7 @@ export default function App() {
   }, [
     computeProjectLabels,
     commitWorkspaceFilesFromCache,
+    normIndexPathKey,
     refreshWorkspaceFiles,
     syncOpenTabsFromDisk,
   ]);
@@ -2784,6 +2903,9 @@ export default function App() {
           e.preventDefault();
           closeTab(activeTabPathRef.current);
         }
+      } else if (key === "n" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        createUntitledTab();
       } else if (key === "s" && !e.shiftKey) {
         e.preventDefault();
         void saveActiveFile();
@@ -2801,7 +2923,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
+  }, [closeTab, createUntitledTab, saveActiveFile, navigateBack, navigateForward, toggleSplitEditor]);
 
   // Native macOS menu bar events (Cmd+Z/Shift+Z for non-CodeMirror inputs, Cmd+S, Cmd+W)
   useEffect(() => {
@@ -2817,6 +2939,8 @@ export default function App() {
         } catch {
           // ignore
         }
+      } else if (action === "new-file") {
+        createUntitledTab();
       } else if (action === "save") {
         void saveActiveFile();
       } else if (action === "close-tab") {
@@ -2837,7 +2961,7 @@ export default function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [closeTab, saveActiveFile]);
+  }, [closeTab, createUntitledTab, saveActiveFile]);
 
   const applyPackagesBundle = useCallback((bundle: PackagesBundle) => {
     packagesDirRef.current = bundle.packagesDir;

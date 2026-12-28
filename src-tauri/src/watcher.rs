@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
@@ -40,13 +40,31 @@ impl WorkspaceFsChangedPayload {
 struct WatchedRoot {
     original: PathBuf,
     canonical: PathBuf,
-    gitignore: Option<Gitignore>,
+    gitignore: RwLock<Option<Gitignore>>,
 }
 
 impl WatchedRoot {
+    fn load_gitignore(canonical: &Path) -> Option<Gitignore> {
+        let gi_path = canonical.join(".gitignore");
+        if gi_path.is_file() {
+            let (gi, _err) = Gitignore::new(gi_path);
+            Some(gi)
+        } else {
+            None
+        }
+    }
+
+    fn reload_gitignore(&self) {
+        if let Ok(mut guard) = self.gitignore.write() {
+            *guard = Self::load_gitignore(&self.canonical);
+        }
+    }
+
     fn is_gitignored(&self, path: &Path, is_dir: bool) -> bool {
-        if let Some(ref gi) = self.gitignore {
-            return gi.matched_path_or_any_parents(path, is_dir).is_ignore();
+        if let Ok(guard) = self.gitignore.read() {
+            if let Some(ref gi) = *guard {
+                return gi.matched_path_or_any_parents(path, is_dir).is_ignore();
+            }
         }
         false
     }
@@ -253,6 +271,7 @@ impl WorkspaceWatcherState {
 enum PathDisposition {
     Workspace,
     GitignoreFile,
+    GitHeadChange,
     GitState,
     Ignore,
 }
@@ -293,8 +312,11 @@ fn classify_rel_path(rel: &Path) -> PathDisposition {
         let first = after[0];
         if matches!(
             first,
-            "HEAD" | "index" | "MERGE_HEAD" | "REBASE_HEAD" | "CHERRY_PICK_HEAD" | "FETCH_HEAD"
+            "HEAD" | "MERGE_HEAD" | "REBASE_HEAD" | "CHERRY_PICK_HEAD"
         ) {
+            return PathDisposition::GitHeadChange;
+        }
+        if matches!(first, "index" | "FETCH_HEAD") {
             return PathDisposition::GitState;
         }
         if first == "refs" && !after.last().map(|s| s.ends_with(".lock")).unwrap_or(false) {
@@ -357,10 +379,19 @@ fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> 
         };
         match classify_rel_path(rel) {
             PathDisposition::Ignore => {}
+            PathDisposition::GitHeadChange => {
+                // Branch switch / checkout / merge / rebase -> rescan ONLY this repo so Cmd+P stays 100% synced
+                batch.git_changed = true;
+                batch.rescan_roots.insert(root_idx);
+                batch.tree_changed = true;
+            }
             PathDisposition::GitState => {
                 batch.git_changed = true;
             }
             PathDisposition::GitignoreFile => {
+                if let Some(root) = roots.get(root_idx) {
+                    root.reload_gitignore();
+                }
                 batch.rescan_roots.insert(root_idx);
                 batch.tree_changed = true;
             }
@@ -402,13 +433,7 @@ fn build_watched_roots(roots: Vec<String>) -> Vec<WatchedRoot> {
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let gi_path = canonical.join(".gitignore");
-        let gitignore = if gi_path.is_file() {
-            let (gi, _err) = Gitignore::new(gi_path);
-            Some(gi)
-        } else {
-            None
-        };
+        let gitignore = RwLock::new(WatchedRoot::load_gitignore(&canonical));
         out.push(WatchedRoot {
             original,
             canonical,

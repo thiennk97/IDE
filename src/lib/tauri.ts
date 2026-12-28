@@ -1,7 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 export { convertFileSrc };
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 export interface FileEntry {
   name: string;
@@ -300,6 +300,14 @@ export const pickFilesToAttach = async (defaultPath?: string): Promise<string[]>
   if (Array.isArray(selected)) return selected;
   if (typeof selected === "string") return [selected];
   return [];
+};
+
+export const pickSaveFilePath = async (defaultPath?: string): Promise<string | null> => {
+  const selected = await save({
+    defaultPath,
+    title: "Save File As",
+  });
+  return typeof selected === "string" ? selected : null;
 };
 
 export const listDir = (path: string) => invoke<FileEntry[]>("list_dir", { path });

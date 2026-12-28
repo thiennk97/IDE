@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Nâng cấp index tìm kiếm Cmd+P đa luồng (WalkParallel, trần 80.000 file/dự án + luôn gộp tab đang mở), OS File Watcher real-time patch in-memory O(1) (tự lọc .gitignore, bỏ qua rescan khi atomic save, chỉ rescan đúng dự án bị đổi hàng loạt), lọc env lồng khi chạy agy/claude/codex, và tối ưu hiển thị số thread đang chạy ngay trên tab Agent."
+          BODY="MatchBoxIDE ${TAG} — Thêm phím tắt Cmd+N tạo nhanh file nháp (Untitled) với hộp thoại Save As khi bấm Cmd+S, sửa tự động re-index ngay khi git checkout/đổi nhánh và reload .gitignore live, vá race condition khi quét nhiều dự án."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

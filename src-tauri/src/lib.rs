@@ -39,6 +39,9 @@ pub fn run() {
                     .quit()
                     .build()?;
 
+                let new_file_item = MenuItemBuilder::with_id("menu-new-file", "New File")
+                    .accelerator("CmdOrCtrl+N")
+                    .build(app)?;
                 let save_item = MenuItemBuilder::with_id("menu-save", "Save")
                     .accelerator("CmdOrCtrl+S")
                     .build(app)?;
@@ -50,6 +53,7 @@ pub fn run() {
                     .build(app)?;
 
                 let file_menu = SubmenuBuilder::new(app, "File")
+                    .item(&new_file_item)
                     .item(&save_item)
                     .item(&close_tab_item)
                     .separator()
@@ -100,6 +104,9 @@ pub fn run() {
                         }
                         "menu-redo" => {
                             let _ = app_handle.emit("menu-action", "redo");
+                        }
+                        "menu-new-file" => {
+                            let _ = app_handle.emit("menu-action", "new-file");
                         }
                         "menu-save" => {
                             let _ = app_handle.emit("menu-action", "save");
