@@ -28,6 +28,8 @@ interface TermInstance {
   container: HTMLDivElement;
 }
 
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
 export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   open,
   workspaceDir,
@@ -200,6 +202,138 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         void termWrite(id, data);
       });
 
+      // Full native terminal keyboard shortcuts (macOS & Windows/Linux)
+      xterm.attachCustomKeyEventHandler((ev) => {
+        if (ev.type !== "keydown") return true;
+        const key = ev.key.toLowerCase();
+        const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
+
+        // Pass global IDE shortcuts through to window without xterm eating them
+        if (
+          (ev.metaKey || ev.ctrlKey) &&
+          !ev.altKey &&
+          (key === "`" ||
+            key === "j" ||
+            key === "p" ||
+            key === "," ||
+            (ev.shiftKey && key === "f"))
+        ) {
+          return false;
+        }
+
+        // Clear terminal: Cmd+K (macOS) / Ctrl+K or Ctrl+Shift+K (Win/Linux)
+        if (mod && !ev.altKey && key === "k" && (IS_MAC ? !ev.shiftKey : true)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          xterm.clear();
+          return false;
+        }
+
+        // Copy: Cmd+C (macOS), Ctrl+Shift+C (Win/Linux), or Ctrl+C when text is selected (Win/Linux)
+        if (
+          !ev.altKey &&
+          key === "c" &&
+          ((IS_MAC && ev.metaKey && !ev.ctrlKey && !ev.shiftKey) ||
+            (!IS_MAC && ev.ctrlKey && ev.shiftKey) ||
+            (!IS_MAC && ev.ctrlKey && !ev.shiftKey && xterm.hasSelection()))
+        ) {
+          if (xterm.hasSelection()) {
+            const sel = xterm.getSelection();
+            if (sel) {
+              void navigator.clipboard.writeText(sel).catch(() => {});
+            }
+            xterm.clearSelection();
+            ev.preventDefault();
+            ev.stopPropagation();
+            return false;
+          }
+          // On macOS Cmd+C with no selection: don't send anything to PTY
+          if (IS_MAC && ev.metaKey) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            return false;
+          }
+          return true;
+        }
+
+        // Paste: Cmd+V (macOS) or Ctrl+V / Ctrl+Shift+V (Win/Linux)
+        if (
+          !ev.altKey &&
+          key === "v" &&
+          ((IS_MAC && ev.metaKey && !ev.ctrlKey && !ev.shiftKey) ||
+            (!IS_MAC && ev.ctrlKey))
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (text) xterm.paste(text);
+            })
+            .catch(() => {});
+          return false;
+        }
+
+        // Select All: Cmd+A (macOS) or Ctrl+Shift+A (Win/Linux) — keep Ctrl+A for shell beginning-of-line
+        if (
+          !ev.altKey &&
+          key === "a" &&
+          ((IS_MAC && ev.metaKey && !ev.ctrlKey && !ev.shiftKey) ||
+            (!IS_MAC && ev.ctrlKey && ev.shiftKey))
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          xterm.selectAll();
+          return false;
+        }
+
+        // macOS line editing & navigation shortcuts (Cmd+Backspace, Cmd+Left/Right)
+        if (IS_MAC && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+          if (ev.key === "Backspace") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void termWrite(id, "\x15");
+            return false;
+          }
+          if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void termWrite(id, "\x01");
+            return false;
+          }
+          if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void termWrite(id, "\x05");
+            return false;
+          }
+        }
+
+        // Word navigation & word delete (Option/Alt + Left/Right/Backspace)
+        if (ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey) {
+          if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void termWrite(id, "\x1bb");
+            return false;
+          }
+          if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void termWrite(id, "\x1bf");
+            return false;
+          }
+          if (ev.key === "Backspace") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void termWrite(id, "\x17");
+            return false;
+          }
+        }
+
+        return true;
+      });
+
       for (const other of Object.values(instancesRef.current)) {
         other.container.style.display = "none";
       }
@@ -353,7 +487,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             type="button"
             className="icon-btn"
             onClick={clearActiveTerminal}
-            title="Xoá màn hình Terminal"
+            title={`Xoá màn hình Terminal (${IS_MAC ? "⌘K" : "Ctrl+K"})`}
           >
             <Trash2 size={12} />
           </button>

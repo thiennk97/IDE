@@ -2762,7 +2762,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
       if (e.key.toLowerCase() !== "k") return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest(".terminal-panel, .xterm")) return;
+      if (target?.closest(".terminal-panel, .terminal-drawer, .xterm")) return;
       e.preventDefault();
       void handleClearCurrentSessionRef.current();
     };

@@ -417,6 +417,7 @@ export default function App() {
   const [newThreadSeq, setNewThreadSeq] = useState(0);
 
   const [extraSettings, setExtraSettings] = useState<{
+    sidebarFontSize: number;
     chatFontSize: number;
     terminalFontSize: number;
     tabSize: 2 | 4;
@@ -431,6 +432,12 @@ export default function App() {
       if (raw) {
         const p = JSON.parse(raw);
         return {
+          sidebarFontSize:
+            typeof p.sidebarFontSize === "number" &&
+            p.sidebarFontSize >= 11 &&
+            p.sidebarFontSize <= 18
+              ? p.sidebarFontSize
+              : DEFAULT_IDE_SETTINGS.sidebarFontSize,
           chatFontSize:
             typeof p.chatFontSize === "number" && p.chatFontSize >= 12 && p.chatFontSize <= 18
               ? p.chatFontSize
@@ -456,6 +463,7 @@ export default function App() {
       // ignore
     }
     return {
+      sidebarFontSize: DEFAULT_IDE_SETTINGS.sidebarFontSize,
       chatFontSize: DEFAULT_IDE_SETTINGS.chatFontSize,
       terminalFontSize: DEFAULT_IDE_SETTINGS.terminalFontSize,
       tabSize: DEFAULT_IDE_SETTINGS.tabSize,
@@ -614,7 +622,6 @@ export default function App() {
   updateStatusRef.current = updateStatus;
   const updateInfoRef = useRef<AvailableUpdateInfo | null>(updateInfo);
   updateInfoRef.current = updateInfo;
-  const autoPromptedVersionRef = useRef<string | null>(null);
   const [depsList, setDepsList] = useState<DepStatus[]>([]);
   const [depsLoading, setDepsLoading] = useState(false);
   const [depsInstalling, setDepsInstalling] = useState(false);
@@ -1352,13 +1359,8 @@ export default function App() {
           body: update.body,
         });
         setUpdateStatus("available");
-        if (!manual) {
-          showToast(`Có bản cập nhật MatchBoxIDE v${update.version}`);
-          if (autoPromptedVersionRef.current !== update.version) {
-            autoPromptedVersionRef.current = update.version;
-            setUpdateModalOpen(true);
-          }
-        }
+        // Keep update non-intrusive: only highlight the bottom-right version button
+        // so the user can click it whenever they want to open the update modal.
       } else {
         pendingUpdateRef.current = null;
         setUpdateInfo(null);
@@ -1845,7 +1847,12 @@ export default function App() {
         raw.trimTrailingWhitespaceOnSave;
       const tabSz = raw.tabSize ?? raw.tab_size;
       const wrapVal = raw.wordWrap ?? raw.word_wrap;
+      const sidebarSz = raw.sidebarFontSize ?? raw.sidebar_font_size;
       return {
+        sidebarFontSize:
+          typeof sidebarSz === "number" && sidebarSz >= 11 && sidebarSz <= 18
+            ? sidebarSz
+            : prev.sidebarFontSize,
         chatFontSize:
           typeof raw.chatFontSize === "number" &&
           raw.chatFontSize >= 12 &&
@@ -3022,6 +3029,7 @@ export default function App() {
     setIconPackId(next.iconPackId || DEFAULT_ICON_PACK_ID);
     setFontSize(next.editorFontSize);
     setExtraSettings({
+      sidebarFontSize: next.sidebarFontSize,
       chatFontSize: next.chatFontSize,
       terminalFontSize: next.terminalFontSize,
       tabSize: next.tabSize,
@@ -3036,6 +3044,7 @@ export default function App() {
         themeName: next.themeName,
         iconPackId: next.iconPackId || DEFAULT_ICON_PACK_ID,
         editorFontSize: next.editorFontSize,
+        sidebarFontSize: next.sidebarFontSize,
         chatFontSize: next.chatFontSize,
         terminalFontSize: next.terminalFontSize,
         tabSize: next.tabSize,
@@ -3373,7 +3382,13 @@ export default function App() {
       ref={ideShellRef}
       className="ide-shell"
       data-theme={themeName}
-      style={{ "--chat-font-size": `${extraSettings.chatFontSize}px` } as React.CSSProperties}
+      style={
+        {
+          "--chat-font-size": `${extraSettings.chatFontSize}px`,
+          "--sidebar-font-size": `${extraSettings.sidebarFontSize}px`,
+          "--sidebar-row-height": `${Math.round(extraSettings.sidebarFontSize * 1.85 + 2)}px`,
+        } as React.CSSProperties
+      }
     >
       <header
         className={`topbar ${isMac ? "topbar-mac-overlay" : "topbar-win-frameless"}`}
@@ -3399,16 +3414,6 @@ export default function App() {
         />
 
         <div className="topbar-right">
-          {updateInfo && (
-            <button
-              className="topbar-btn update-ready-btn"
-              onClick={() => setUpdateModalOpen(true)}
-              title={`Có bản cập nhật mới MatchBoxIDE v${updateInfo.version} — bấm để cập nhật ngay`}
-            >
-              <ArrowUpCircle size={13} />
-              <span>Update v{updateInfo.version}</span>
-            </button>
-          )}
           {activeTab && activeTab.content !== activeTab.savedContent && (
             <button className="topbar-btn accent" onClick={saveActiveFile} title={`Save (${MOD_LABEL}+S)`}>
               <Save size={13} />

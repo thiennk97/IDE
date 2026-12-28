@@ -4109,15 +4109,15 @@ body,
 
 /* Larger, clearer Left Sidebar Folders & Files */
 .project-header {
-  height: 30px !important;
+  height: calc(var(--sidebar-row-height, 27px) + 3px) !important;
   padding: 0 8px !important;
-  font-size: 12.5px !important;
+  font-size: calc(var(--sidebar-font-size, 13.5px) - 1px) !important;
   font-weight: 700 !important;
   color: var(--text) !important;
 }
 
 .tree-row {
-  height: 27px !important;
+  height: var(--sidebar-row-height, 27px) !important;
   gap: 7px !important;
   padding-right: 10px !important;
 }
@@ -4135,7 +4135,7 @@ body,
 }
 
 .tree-label {
-  font-size: 13.5px !important;
+  font-size: var(--sidebar-font-size, 13.5px) !important;
   font-weight: 450;
   color: #e4eaf2;
 }

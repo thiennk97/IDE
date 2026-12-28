@@ -43,6 +43,7 @@ export interface IdeSettings {
   themeName: EditorThemeName;
   iconPackId: string;
   editorFontSize: number;
+  sidebarFontSize: number;
   chatFontSize: number;
   terminalFontSize: number;
   tabSize: 2 | 4;
@@ -57,6 +58,7 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   themeName: "mariana",
   iconPackId: DEFAULT_ICON_PACK_ID,
   editorFontSize: 14,
+  sidebarFontSize: 13.5,
   chatFontSize: 14.5,
   terminalFontSize: 13,
   tabSize: 2,
@@ -851,6 +853,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     step={1}
                     value={settings.editorFontSize}
                     onChange={(e) => patch("editorFontSize", Number(e.target.value))}
+                    className="settings-range"
+                  />
+                </div>
+
+                <div className="settings-row">
+                  <div className="settings-info">
+                    <div className="settings-label">Cỡ chữ cây thư mục ({settings.sidebarFontSize}px)</div>
+                    <div className="settings-desc">Kích thước chữ tên file & thư mục ở sidebar bên trái</div>
+                  </div>
+                  <input
+                    type="range"
+                    min={11}
+                    max={18}
+                    step={0.5}
+                    value={settings.sidebarFontSize}
+                    onChange={(e) => patch("sidebarFontSize", Number(e.target.value))}
                     className="settings-range"
                   />
                 </div>
