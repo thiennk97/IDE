@@ -308,10 +308,12 @@ export const listWorkspaceFiles = (root: string, maxFiles = 80000) =>
   invoke<string[]>("list_workspace_files", { root, maxFiles });
 
 export interface WorkspaceFsChangedPayload {
-  structural: boolean;
-  content: boolean;
+  upsertFiles: string[];
+  removedPaths: string[];
+  rescanRoots: string[];
+  contentPaths: string[];
+  treeChanged: boolean;
   gitChanged: boolean;
-  paths: string[];
 }
 
 export const watchWorkspaceDirs = (roots: string[]) =>

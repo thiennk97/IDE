@@ -749,66 +749,112 @@ export default function App() {
     }
     return out;
   }, [projects, workspaceDir]);
+  const allProjectDirsRef = useRef<string[]>(allProjectDirs);
+  allProjectDirsRef.current = allProjectDirs;
+
+  const computeProjectLabels = useCallback((validDirs: string[]) => {
+    const baseCounts = new Map<string, number>();
+    for (const dir of validDirs) {
+      const b = pathBasename(dir);
+      baseCounts.set(b, (baseCounts.get(b) || 0) + 1);
+    }
+    const labels = new Map<string, string>();
+    for (const dir of validDirs) {
+      const b = pathBasename(dir);
+      if ((baseCounts.get(b) || 0) > 1) {
+        const parent = pathBasename(pathDirname(dir));
+        labels.set(dir, parent ? `${parent}/${b}` : b);
+      } else {
+        labels.set(dir, b);
+      }
+    }
+    return labels;
+  }, []);
 
   const filesReqSeqRef = useRef(0);
   const lastFilesRefreshAtRef = useRef(0);
   const watcherActiveRef = useRef(false);
   const lastInternalSaveRef = useRef<{ path: string; at: number }>({ path: "", at: 0 });
-  const refreshWorkspaceFiles = useCallback(async (dirs: string[]) => {
-    const seq = ++filesReqSeqRef.current;
-    const validDirs = dirs.filter(Boolean);
-    if (validDirs.length === 0) {
-      setWorkspaceFiles([]);
-      return;
-    }
-    lastFilesRefreshAtRef.current = Date.now();
-    try {
-      // Disambiguate duplicate folder basenames (e.g. "work/app" vs "personal/app")
-      const baseCounts = new Map<string, number>();
-      for (const dir of validDirs) {
-        const b = pathBasename(dir);
-        baseCounts.set(b, (baseCounts.get(b) || 0) + 1);
-      }
-      const labelForDir = (dir: string): string => {
-        const b = pathBasename(dir);
-        if ((baseCounts.get(b) || 0) > 1) {
-          const parent = pathBasename(pathDirname(dir));
-          return parent ? `${parent}/${b}` : b;
-        }
-        return b;
-      };
+  const workspaceFilesByRootRef = useRef<Map<string, QuickOpenEntry[]>>(new Map());
+  const workspaceFilesSetRef = useRef<Set<string>>(new Set());
 
-      const results = await Promise.all(
-        validDirs.map(async (dir) => {
-          try {
-            const list = await listWorkspaceFiles(dir);
-            const projName = labelForDir(dir);
-            return list.map<QuickOpenEntry>((relPath) => ({
-              absPath: joinPath(dir, relPath),
-              relPath,
-              projectName: projName,
-            }));
-          } catch {
-            return [] as QuickOpenEntry[];
-          }
-        })
-      );
-      if (seq !== filesReqSeqRef.current) return;
-      const seen = new Set<string>();
-      const merged: QuickOpenEntry[] = [];
-      for (const batch of results) {
-        for (const item of batch) {
-          if (!seen.has(item.absPath)) {
-            seen.add(item.absPath);
-            merged.push(item);
-          }
+  const commitWorkspaceFilesFromCache = useCallback((validDirs: string[]) => {
+    const seen = new Set<string>();
+    const merged: QuickOpenEntry[] = [];
+    for (const dir of validDirs) {
+      const bucket = workspaceFilesByRootRef.current.get(dir);
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        const item = bucket[i];
+        if (!seen.has(item.absPath)) {
+          seen.add(item.absPath);
+          merged.push(item);
         }
       }
-      setWorkspaceFiles(merged);
-    } catch {
-      // ignore transient errors
     }
+    workspaceFilesSetRef.current = seen;
+    setWorkspaceFiles(merged);
   }, []);
+
+  const refreshWorkspaceFiles = useCallback(
+    async (dirs: string[], onlyRoots?: string[]) => {
+      const validDirs = dirs.filter(Boolean);
+      if (validDirs.length === 0) {
+        workspaceFilesByRootRef.current.clear();
+        workspaceFilesSetRef.current.clear();
+        setWorkspaceFiles([]);
+        return;
+      }
+
+      const targets =
+        onlyRoots && onlyRoots.length > 0
+          ? validDirs.filter((d) => onlyRoots.some((r) => isSamePath(d, r)))
+          : validDirs;
+      if (targets.length === 0) return;
+
+      const isScoped = Boolean(onlyRoots && onlyRoots.length > 0);
+      const seq = isScoped ? filesReqSeqRef.current : ++filesReqSeqRef.current;
+      lastFilesRefreshAtRef.current = Date.now();
+
+      try {
+        const labels = computeProjectLabels(validDirs);
+
+        const scanned = await Promise.all(
+          targets.map(async (dir) => {
+            try {
+              const list = await listWorkspaceFiles(dir);
+              const projName = labels.get(dir) || pathBasename(dir);
+              const entries = list.map<QuickOpenEntry>((relPath) => ({
+                absPath: joinPath(dir, relPath),
+                relPath,
+                projectName: projName,
+              }));
+              return { dir, entries };
+            } catch {
+              return { dir, entries: [] as QuickOpenEntry[] };
+            }
+          })
+        );
+        if (seq !== filesReqSeqRef.current) return;
+
+        if (!isScoped) {
+          const validSet = new Set(validDirs);
+          for (const key of Array.from(workspaceFilesByRootRef.current.keys())) {
+            if (!validSet.has(key)) {
+              workspaceFilesByRootRef.current.delete(key);
+            }
+          }
+        }
+        for (const { dir, entries } of scanned) {
+          workspaceFilesByRootRef.current.set(dir, entries);
+        }
+        commitWorkspaceFilesFromCache(allProjectDirsRef.current.filter(Boolean));
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [computeProjectLabels, commitWorkspaceFilesFromCache]
+  );
 
   useEffect(() => {
     void refreshWorkspaceFiles(allProjectDirs);
@@ -2302,7 +2348,10 @@ export default function App() {
   }, [switchActiveProject]);
 
   const syncOpenTabsFromDisk = useCallback(
-    async (forceReload = false, opts?: { fromFocus?: boolean; fromWatcher?: boolean }) => {
+    async (
+      forceReload = false,
+      opts?: { fromFocus?: boolean; fromWatcher?: boolean; onlyPaths?: string[] }
+    ) => {
       const now = Date.now();
       if (!opts?.fromWatcher) {
         if (!opts?.fromFocus || now - lastQuotaFetchAtRef.current >= 15_000) {
@@ -2318,7 +2367,13 @@ export default function App() {
         }
       }
 
-      const snapshotTabs = tabsRef.current;
+      const rawSnapshotTabs = tabsRef.current;
+      const snapshotTabs =
+        opts?.onlyPaths && opts.onlyPaths.length > 0
+          ? rawSnapshotTabs.filter((tab) =>
+              opts.onlyPaths!.some((p) => isSamePath(tab.path, p))
+            )
+          : rawSnapshotTabs;
       if (snapshotTabs.length === 0) return;
 
       const updates = new Map<string, Partial<OpenTab>>();
@@ -2432,38 +2487,105 @@ export default function App() {
   );
 
   const handleAgentTurnComplete = useCallback(() => {
-    setFilesRefreshSeq((n) => n + 1);
-    void syncOpenTabsFromDisk(false);
+    if (!watcherActiveRef.current) {
+      setFilesRefreshSeq((n) => n + 1);
+    }
+    void syncOpenTabsFromDisk(false, { fromFocus: watcherActiveRef.current });
   }, [syncOpenTabsFromDisk]);
 
-  // Real-time OS File Watcher events: update QuickOpen index, Sidebar FileTree, Git status, and clean open tabs
+  // Real-time OS File Watcher events: O(1) in-memory patching, scoped single-project rescan, zero-rescan atomic saves
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void onWorkspaceFsChanged((ev) => {
       if (disposed) return;
-      if (ev.structural) {
-        setFilesRefreshSeq((n) => n + 1);
-        setTreeRefreshSeq((n) => n + 1);
-        setGitRefreshSeq((n) => n + 1);
-        void syncOpenTabsFromDisk(false, { fromWatcher: true });
-        return;
+
+      const validDirs = allProjectDirsRef.current.filter(Boolean);
+      const labels = computeProjectLabels(validDirs);
+      let indexChanged = false;
+      let genuinelyAddedOrRemoved = false;
+
+      // 1. Remove deleted files or entire deleted subtrees in-memory
+      if (ev.removedPaths.length > 0) {
+        for (const [rootDir, bucket] of workspaceFilesByRootRef.current.entries()) {
+          const nextBucket = bucket.filter(
+            (entry) =>
+              !ev.removedPaths.some(
+                (rp) => isSamePath(entry.absPath, rp) || isSubpathOf(entry.absPath, rp)
+              )
+          );
+          if (nextBucket.length !== bucket.length) {
+            workspaceFilesByRootRef.current.set(rootDir, nextBucket);
+            indexChanged = true;
+            genuinelyAddedOrRemoved = true;
+          }
+        }
       }
-      if (ev.gitChanged) {
-        setGitRefreshSeq((n) => n + 1);
-        void syncOpenTabsFromDisk(false, { fromWatcher: true });
-        return;
+
+      // 2. Upsert newly created files in-memory; existing paths (atomic saves) skip re-indexing completely
+      const atomicSavedExistingPaths: string[] = [];
+      if (ev.upsertFiles.length > 0) {
+        // Prefer longest matching project root if projects are nested
+        const sortedDirs = [...validDirs].sort((a, b) => b.length - a.length);
+        for (const absPath of ev.upsertFiles) {
+          if (workspaceFilesSetRef.current.has(absPath)) {
+            atomicSavedExistingPaths.push(absPath);
+            continue;
+          }
+          const owner = sortedDirs.find((dir) => isSubpathOf(absPath, dir));
+          if (!owner) continue;
+          const relPath = relativePathFrom(owner, absPath);
+          const projName = labels.get(owner) || pathBasename(owner);
+          let bucket = workspaceFilesByRootRef.current.get(owner);
+          if (!bucket) {
+            bucket = [];
+            workspaceFilesByRootRef.current.set(owner, bucket);
+          }
+          bucket.push({ absPath, relPath, projectName: projName });
+          workspaceFilesSetRef.current.add(absPath);
+          indexChanged = true;
+          genuinelyAddedOrRemoved = true;
+        }
       }
-      if (ev.content) {
+
+      if (indexChanged) {
+        commitWorkspaceFilesFromCache(validDirs);
+      }
+
+      // 3. Scoped WalkParallel rescan ONLY for affected project root(s) (bulk git checkout / folder move / .gitignore edit)
+      if (ev.rescanRoots.length > 0) {
+        void refreshWorkspaceFiles(validDirs, ev.rescanRoots);
+      }
+
+      const shouldRefreshTree =
+        ev.treeChanged || genuinelyAddedOrRemoved || ev.rescanRoots.length > 0;
+      const allContentPaths =
+        atomicSavedExistingPaths.length > 0
+          ? [...ev.contentPaths, ...atomicSavedExistingPaths]
+          : ev.contentPaths;
+
+      // Suppress redundant work for our own recent Cmd+S saves
+      if (!shouldRefreshTree && !ev.gitChanged && allContentPaths.length > 0) {
         const recentSave = lastInternalSaveRef.current;
         const isOwnRecentSave =
           recentSave.path &&
           Date.now() - recentSave.at < 1000 &&
-          ev.paths.length > 0 &&
-          ev.paths.every((p) => isSamePath(p, recentSave.path));
+          allContentPaths.every((p) => isSamePath(p, recentSave.path));
         if (isOwnRecentSave) return;
+      }
+
+      if (shouldRefreshTree) {
+        setTreeRefreshSeq((n) => n + 1);
+      }
+      if (shouldRefreshTree || ev.gitChanged || allContentPaths.length > 0) {
         setGitRefreshSeq((n) => n + 1);
+      }
+
+      // Live reload clean open tabs: check all tabs on branch/bulk switch, or ONLY matching tab(s) on file edit
+      if (ev.gitChanged || ev.rescanRoots.length > 0) {
         void syncOpenTabsFromDisk(false, { fromWatcher: true });
+      } else if (allContentPaths.length > 0) {
+        void syncOpenTabsFromDisk(false, { fromWatcher: true, onlyPaths: allContentPaths });
       }
     })
       .then((fn) => {
@@ -2475,7 +2597,12 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [syncOpenTabsFromDisk]);
+  }, [
+    computeProjectLabels,
+    commitWorkspaceFilesFromCache,
+    refreshWorkspaceFiles,
+    syncOpenTabsFromDisk,
+  ]);
 
   // Refresh open tabs & git status when window regains focus (catches git checkout/restore from terminal)
   useEffect(() => {

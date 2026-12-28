@@ -1,61 +1,221 @@
 use crate::fs_ops::{is_ignored_dir_name, is_ignored_file_name};
+use ignore::gitignore::Gitignore;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
 const MAX_COALESCE_WINDOW: Duration = Duration::from_millis(1200);
-const MAX_EMITTED_PATHS: usize = 32;
+const MAX_INCREMENTAL_PATHS: usize = 64;
+const MAX_CONTENT_PATHS: usize = 64;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceFsChangedPayload {
-    pub structural: bool,
-    pub content: bool,
+    pub upsert_files: Vec<String>,
+    pub removed_paths: Vec<String>,
+    pub rescan_roots: Vec<String>,
+    pub content_paths: Vec<String>,
+    pub tree_changed: bool,
     pub git_changed: bool,
-    pub paths: Vec<String>,
+}
+
+impl WorkspaceFsChangedPayload {
+    fn is_empty(&self) -> bool {
+        self.upsert_files.is_empty()
+            && self.removed_paths.is_empty()
+            && self.rescan_roots.is_empty()
+            && self.content_paths.is_empty()
+            && !self.tree_changed
+            && !self.git_changed
+    }
+}
+
+struct WatchedRoot {
+    original: PathBuf,
+    canonical: PathBuf,
+    gitignore: Option<Gitignore>,
+}
+
+impl WatchedRoot {
+    fn is_gitignored(&self, path: &Path, is_dir: bool) -> bool {
+        if let Some(ref gi) = self.gitignore {
+            return gi.matched_path_or_any_parents(path, is_dir).is_ignore();
+        }
+        false
+    }
+
+    fn remap_to_original(&self, path: &Path) -> String {
+        if let Ok(rel) = path.strip_prefix(&self.canonical) {
+            return self.original.join(rel).to_string_lossy().to_string();
+        }
+        path.to_string_lossy().to_string()
+    }
 }
 
 #[derive(Default)]
 struct PendingBatch {
-    structural: bool,
-    content: bool,
+    structural_by_root: HashMap<usize, Vec<PathBuf>>,
+    structural_seen: HashSet<PathBuf>,
+    content_by_root: HashMap<usize, Vec<PathBuf>>,
+    content_seen: HashSet<PathBuf>,
+    rescan_roots: HashSet<usize>,
+    tree_changed: bool,
     git_changed: bool,
-    paths: Vec<String>,
-    seen_paths: HashSet<String>,
 }
 
 impl PendingBatch {
     fn is_empty(&self) -> bool {
-        !self.structural && !self.content && !self.git_changed
+        self.structural_by_root.is_empty()
+            && self.content_by_root.is_empty()
+            && self.rescan_roots.is_empty()
+            && !self.tree_changed
+            && !self.git_changed
+    }
+
+    fn push_structural(&mut self, root_idx: usize, path: PathBuf) {
+        if self.rescan_roots.contains(&root_idx) {
+            return;
+        }
+        let bucket = self.structural_by_root.entry(root_idx).or_default();
+        if bucket.len() >= MAX_INCREMENTAL_PATHS {
+            // Bulk structural storm (e.g., git checkout / rm -rf) -> switch ONLY this root to scoped rescan
+            self.rescan_roots.insert(root_idx);
+            self.tree_changed = true;
+            bucket.clear();
+            return;
+        }
+        if self.structural_seen.insert(path.clone()) {
+            bucket.push(path);
+        }
+    }
+
+    fn push_content(&mut self, root_idx: usize, path: PathBuf) {
+        if self.content_seen.len() >= MAX_CONTENT_PATHS {
+            return;
+        }
+        if self.content_seen.insert(path.clone()) {
+            self.content_by_root.entry(root_idx).or_default().push(path);
+        }
     }
 
     fn merge(&mut self, other: PendingBatch) {
-        self.structural |= other.structural;
-        self.content |= other.content;
+        self.tree_changed |= other.tree_changed;
         self.git_changed |= other.git_changed;
-        for p in other.paths {
-            if self.paths.len() >= MAX_EMITTED_PATHS {
-                break;
+        for root_idx in other.rescan_roots {
+            self.rescan_roots.insert(root_idx);
+            self.structural_by_root.remove(&root_idx);
+        }
+        for (root_idx, paths) in other.structural_by_root {
+            for p in paths {
+                self.push_structural(root_idx, p);
             }
-            if self.seen_paths.insert(p.clone()) {
-                self.paths.push(p);
+        }
+        for (root_idx, paths) in other.content_by_root {
+            for p in paths {
+                self.push_content(root_idx, p);
             }
         }
     }
 
-    fn into_payload(self) -> WorkspaceFsChangedPayload {
+    fn finalize(mut self, roots: &[WatchedRoot]) -> WorkspaceFsChangedPayload {
+        let mut upsert_files = Vec::new();
+        let mut upsert_seen = HashSet::new();
+        let mut removed_paths = Vec::new();
+        let mut removed_seen = HashSet::new();
+        let mut content_paths = Vec::new();
+        let mut content_seen = HashSet::new();
+        let mut tree_changed = self.tree_changed;
+
+        // Inspect structural candidates on disk AFTER debounce settles:
+        // - Existing file -> upsert_files (frontend deduplicates in O(1), making atomic saves zero-rescan!)
+        // - Missing path -> removed_paths (deleted file or deleted directory)
+        // - Non-empty dir -> scoped rescan for ONLY that project root
+        for (root_idx, paths) in self.structural_by_root {
+            if self.rescan_roots.contains(&root_idx) {
+                continue;
+            }
+            let Some(root) = roots.get(root_idx) else {
+                continue;
+            };
+            for abs_path in paths {
+                match std::fs::symlink_metadata(&abs_path) {
+                    Ok(meta) => {
+                        if meta.is_file() {
+                            if root.is_gitignored(&abs_path, false) {
+                                continue;
+                            }
+                            let mapped = root.remap_to_original(&abs_path);
+                            if upsert_seen.insert(mapped.clone()) {
+                                upsert_files.push(mapped);
+                            }
+                        } else if meta.is_dir() {
+                            if root.is_gitignored(&abs_path, true) {
+                                continue;
+                            }
+                            tree_changed = true;
+                            let has_children = std::fs::read_dir(&abs_path)
+                                .map(|mut it| it.next().is_some())
+                                .unwrap_or(false);
+                            if has_children {
+                                self.rescan_roots.insert(root_idx);
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Path no longer exists on disk (file or folder deleted / renamed away)
+                        let mapped = root.remap_to_original(&abs_path);
+                        if removed_seen.insert(mapped.clone()) {
+                            removed_paths.push(mapped);
+                        }
+                        tree_changed = true;
+                    }
+                }
+            }
+        }
+
+        for (root_idx, paths) in self.content_by_root {
+            let Some(root) = roots.get(root_idx) else {
+                continue;
+            };
+            for abs_path in paths {
+                if let Ok(meta) = std::fs::symlink_metadata(&abs_path) {
+                    if !meta.is_file() || root.is_gitignored(&abs_path, false) {
+                        continue;
+                    }
+                    let mapped = root.remap_to_original(&abs_path);
+                    if content_seen.insert(mapped.clone()) {
+                        content_paths.push(mapped);
+                    }
+                }
+            }
+        }
+
+        let mut rescan_roots: Vec<String> = self
+            .rescan_roots
+            .into_iter()
+            .filter_map(|idx| roots.get(idx))
+            .map(|r| r.original.to_string_lossy().to_string())
+            .collect();
+        rescan_roots.sort();
+        if !rescan_roots.is_empty() {
+            tree_changed = true;
+        }
+
         WorkspaceFsChangedPayload {
-            structural: self.structural,
-            content: self.content,
+            upsert_files,
+            removed_paths,
+            rescan_roots,
+            content_paths,
+            tree_changed,
             git_changed: self.git_changed,
-            paths: self.paths,
         }
     }
 }
@@ -66,7 +226,7 @@ enum WatcherMsg {
 }
 
 struct ActiveWatcher {
-    roots: Vec<PathBuf>,
+    root_keys: Vec<(PathBuf, PathBuf)>,
     _watcher: RecommendedWatcher,
     stop_tx: Sender<WatcherMsg>,
 }
@@ -92,16 +252,25 @@ impl WorkspaceWatcherState {
 
 enum PathDisposition {
     Workspace,
+    GitignoreFile,
     GitState,
     Ignore,
 }
 
-fn classify_path(path: &Path, roots: &[PathBuf]) -> PathDisposition {
-    let rel = roots
-        .iter()
-        .find_map(|r| path.strip_prefix(r).ok())
-        .unwrap_or(path);
+fn find_owning_root<'a>(path: &'a Path, roots: &[WatchedRoot]) -> Option<(usize, &'a Path)> {
+    let mut best: Option<(usize, &Path, usize)> = None;
+    for (idx, root) in roots.iter().enumerate() {
+        if let Ok(rel) = path.strip_prefix(&root.canonical) {
+            let depth = root.canonical.components().count();
+            if best.map(|(_, _, d)| depth > d).unwrap_or(true) {
+                best = Some((idx, rel, depth));
+            }
+        }
+    }
+    best.map(|(idx, rel, _)| (idx, rel))
+}
 
+fn classify_rel_path(rel: &Path) -> PathDisposition {
     let mut comps: Vec<&str> = Vec::new();
     for c in rel.components() {
         if let Component::Normal(os) = c {
@@ -145,6 +314,9 @@ fn classify_path(path: &Path, roots: &[PathBuf]) -> PathDisposition {
     }
 
     if let Some(last) = comps.last() {
+        if *last == ".gitignore" {
+            return PathDisposition::GitignoreFile;
+        }
         if is_ignored_file_name(last)
             || last.ends_with(".swp")
             || last.ends_with(".swo")
@@ -158,41 +330,52 @@ fn classify_path(path: &Path, roots: &[PathBuf]) -> PathDisposition {
     PathDisposition::Workspace
 }
 
-fn classify_event(event: &Event, roots: &[PathBuf]) -> Option<PendingBatch> {
-    let (is_structural, is_content) = match &event.kind {
+fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> {
+    enum KindClass {
+        Structural,
+        Content,
+        Rescan,
+    }
+
+    let kind_class = match &event.kind {
         EventKind::Access(_) | EventKind::Other => return None,
         EventKind::Modify(ModifyKind::Metadata(_)) => return None,
+        EventKind::Any => KindClass::Rescan,
         EventKind::Create(_)
         | EventKind::Remove(_)
-        | EventKind::Modify(ModifyKind::Name(_))
-        | EventKind::Any => (true, false),
+        | EventKind::Modify(ModifyKind::Name(_)) => KindClass::Structural,
         EventKind::Modify(ModifyKind::Data(_))
         | EventKind::Modify(ModifyKind::Any)
-        | EventKind::Modify(ModifyKind::Other) => (false, true),
+        | EventKind::Modify(ModifyKind::Other) => KindClass::Content,
     };
 
     let mut batch = PendingBatch::default();
 
     for path in &event.paths {
-        match classify_path(path, roots) {
+        let Some((root_idx, rel)) = find_owning_root(path, roots) else {
+            continue;
+        };
+        match classify_rel_path(rel) {
             PathDisposition::Ignore => {}
             PathDisposition::GitState => {
                 batch.git_changed = true;
             }
-            PathDisposition::Workspace => {
-                if is_structural {
-                    batch.structural = true;
-                }
-                if is_content {
-                    batch.content = true;
-                }
-                if batch.paths.len() < MAX_EMITTED_PATHS {
-                    let s = path.to_string_lossy().to_string();
-                    if batch.seen_paths.insert(s.clone()) {
-                        batch.paths.push(s);
-                    }
-                }
+            PathDisposition::GitignoreFile => {
+                batch.rescan_roots.insert(root_idx);
+                batch.tree_changed = true;
             }
+            PathDisposition::Workspace => match kind_class {
+                KindClass::Rescan => {
+                    batch.rescan_roots.insert(root_idx);
+                    batch.tree_changed = true;
+                }
+                KindClass::Structural => {
+                    batch.push_structural(root_idx, path.clone());
+                }
+                KindClass::Content => {
+                    batch.push_content(root_idx, path.clone());
+                }
+            },
         }
     }
 
@@ -203,7 +386,7 @@ fn classify_event(event: &Event, roots: &[PathBuf]) -> Option<PendingBatch> {
     }
 }
 
-fn normalize_roots(roots: Vec<String>) -> Vec<PathBuf> {
+fn build_watched_roots(roots: Vec<String>) -> Vec<WatchedRoot> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in roots {
@@ -211,16 +394,28 @@ fn normalize_roots(roots: Vec<String>) -> Vec<PathBuf> {
         if trimmed.is_empty() {
             continue;
         }
-        let p = PathBuf::from(trimmed);
-        if !p.is_dir() {
+        let original = PathBuf::from(trimmed);
+        if !original.is_dir() {
             continue;
         }
-        let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-        if seen.insert(canonical.clone()) {
-            out.push(canonical);
+        let canonical = std::fs::canonicalize(&original).unwrap_or_else(|_| original.clone());
+        if !seen.insert(canonical.clone()) {
+            continue;
         }
+        let gi_path = canonical.join(".gitignore");
+        let gitignore = if gi_path.is_file() {
+            let (gi, _err) = Gitignore::new(gi_path);
+            Some(gi)
+        } else {
+            None
+        };
+        out.push(WatchedRoot {
+            original,
+            canonical,
+            gitignore,
+        });
     }
-    out.sort();
+    out.sort_by(|a, b| a.canonical.cmp(&b.canonical));
     out
 }
 
@@ -230,7 +425,11 @@ pub async fn watch_workspace_dirs(
     state: State<'_, WorkspaceWatcherState>,
     roots: Vec<String>,
 ) -> Result<usize, String> {
-    let normalized = normalize_roots(roots);
+    let watched_roots = build_watched_roots(roots);
+    let root_keys: Vec<(PathBuf, PathBuf)> = watched_roots
+        .iter()
+        .map(|r| (r.original.clone(), r.canonical.clone()))
+        .collect();
 
     let mut guard = state
         .inner
@@ -238,21 +437,22 @@ pub async fn watch_workspace_dirs(
         .map_err(|_| "Workspace watcher state lock poisoned".to_string())?;
 
     if let Some(existing) = guard.as_ref() {
-        if existing.roots == normalized {
-            return Ok(existing.roots.len());
+        if existing.root_keys == root_keys {
+            return Ok(existing.root_keys.len());
         }
     }
 
     // Stop previous watcher before creating the new one
     guard.take();
 
-    if normalized.is_empty() {
+    if watched_roots.is_empty() {
         return Ok(0);
     }
 
+    let shared_roots = Arc::new(watched_roots);
     let (tx, rx) = mpsc::channel::<WatcherMsg>();
     let cb_tx = tx.clone();
-    let cb_roots = normalized.clone();
+    let cb_roots = Arc::clone(&shared_roots);
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
@@ -264,15 +464,15 @@ pub async fn watch_workspace_dirs(
     .map_err(|e| format!("Failed to initialize file watcher: {}", e))?;
 
     let mut watched_count = 0usize;
-    for root in &normalized {
-        match watcher.watch(root, RecursiveMode::Recursive) {
+    for root in shared_roots.iter() {
+        match watcher.watch(&root.canonical, RecursiveMode::Recursive) {
             Ok(()) => {
                 watched_count += 1;
             }
             Err(err) => {
                 eprintln!(
                     "[watcher] Failed to watch {}: {}",
-                    root.display(),
+                    root.canonical.display(),
                     err
                 );
             }
@@ -284,6 +484,7 @@ pub async fn watch_workspace_dirs(
     }
 
     let app_handle = app.clone();
+    let thread_roots = Arc::clone(&shared_roots);
     std::thread::Builder::new()
         .name("matchbox-fs-watcher".to_string())
         .spawn(move || {
@@ -309,15 +510,16 @@ pub async fn watch_workspace_dirs(
                     }
                 }
 
-                if !pending.is_empty() {
-                    let _ = app_handle.emit("workspace-fs-changed", pending.into_payload());
+                let payload = pending.finalize(&thread_roots);
+                if !payload.is_empty() {
+                    let _ = app_handle.emit("workspace-fs-changed", payload);
                 }
             }
         })
         .map_err(|e| format!("Failed to spawn watcher debounce thread: {}", e))?;
 
     *guard = Some(ActiveWatcher {
-        roots: normalized,
+        root_keys,
         _watcher: watcher,
         stop_tx: tx,
     });
