@@ -8,13 +8,15 @@ import {
 import { FileIcon } from "./FileIcon";
 import { pathBasename, pathDirname } from "../lib/pathUtils";
 import { renderHighlightedLine } from "./FindResultsView";
+import type { SearchHighlightSpec } from "./EditorPane";
 
 interface SearchPanelProps {
   rootPath: string;
   focusTrigger: number;
   presetWhere?: { glob: string; seq: number } | null;
   presetQuery?: { query: string; seq: number } | null;
-  onSelectMatch: (path: string, line: number) => void;
+  onSelectMatch: (path: string, line: number, highlight?: SearchHighlightSpec) => void;
+  onSearchHighlightChange?: (highlight: SearchHighlightSpec | null) => void;
   onOpenFindResultsTab: (opts: Omit<SearchOptions, "root">) => void;
 }
 
@@ -24,6 +26,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   presetWhere,
   presetQuery,
   onSelectMatch,
+  onSearchHighlightChange,
   onOpenFindResultsTab,
 }) => {
   const [query, setQuery] = useState("");
@@ -76,6 +79,9 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
       setResponse(null);
       setSearching(false);
       setError(null);
+      if (!trimmed) {
+        onSearchHighlightChange?.(null);
+      }
       return;
     }
 
@@ -105,7 +111,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
     }, 160);
 
     return () => window.clearTimeout(timer);
-  }, [rootPath, query, includeGlob, caseSensitive, useRegex, wholeWord]);
+  }, [rootPath, query, includeGlob, caseSensitive, useRegex, wholeWord, onSearchHighlightChange]);
 
   const handleSubmitEnter = (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,7 +145,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             type="button"
             className={`case-btn ${caseSensitive ? "active" : ""}`}
             onClick={() => setCaseSensitive((v) => !v)}
-            title="Match Case"
+            title="Phân biệt hoa/thường (Match Case)"
           >
             Aa
           </button>
@@ -147,7 +153,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             type="button"
             className={`case-btn ${wholeWord ? "active" : ""}`}
             onClick={() => setWholeWord((v) => !v)}
-            title="Whole Word"
+            title="Tìm chính xác nguyên từ (Whole Word — không dính tiền tố/hậu tố)"
           >
             \b
           </button>
@@ -155,7 +161,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
             type="button"
             className={`case-btn ${useRegex ? "active" : ""}`}
             onClick={() => setUseRegex((v) => !v)}
-            title="Regular Expression"
+            title="Biểu thức chính quy (Regular Expression)"
           >
             .*
           </button>
@@ -223,7 +229,16 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                   <div
                     key={`${group.path}:${ln.line}`}
                     className="search-match-row"
-                    onClick={() => onSelectMatch(group.path, ln.line)}
+                    onClick={() => {
+                      const trimmed = query.trim();
+                      onSelectMatch(
+                        group.path,
+                        ln.line,
+                        trimmed
+                          ? { query: trimmed, caseSensitive, useRegex, wholeWord }
+                          : undefined
+                      );
+                    }}
                   >
                     <span className="search-line-badge">{ln.line}</span>
                     <span className="search-row-text">

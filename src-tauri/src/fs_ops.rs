@@ -620,6 +620,46 @@ fn byte_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
     text[..idx].encode_utf16().count()
 }
 
+fn is_strict_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
+/// Strict whole-word boundary check on a UTF-8 byte slice `[start_b..end_b]` inside `text`.
+/// Unlike ripgrep's `-w` (which treats `-` as a word boundary so `foo` matches `foo-bar`
+/// and `user-id` matches `data-user-id` / `user-id-2`), this rejects hyphen/underscore/alnum
+/// neighbours on whichever side of the match starts/ends with an identifier character.
+fn passes_strict_whole_word(text: &str, start_b: usize, end_b: usize) -> bool {
+    if start_b > end_b || end_b > text.len()
+        || !text.is_char_boundary(start_b)
+        || !text.is_char_boundary(end_b)
+    {
+        return false;
+    }
+    let matched = &text[start_b..end_b];
+    if matched.is_empty() {
+        return false;
+    }
+    if let Some(first_ch) = matched.chars().next() {
+        if is_strict_word_char(first_ch) {
+            if let Some(prev_ch) = text[..start_b].chars().next_back() {
+                if is_strict_word_char(prev_ch) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(last_ch) = matched.chars().next_back() {
+        if is_strict_word_char(last_ch) {
+            if let Some(next_ch) = text[end_b..].chars().next() {
+                if is_strict_word_char(next_ch) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 #[tauri::command]
 pub async fn search_workspace(
     state: State<'_, SearchState>,
@@ -658,19 +698,27 @@ pub async fn search_workspace(
     let limit = max_matches.unwrap_or(200);
     let ctx = context_lines.unwrap_or(0).min(3);
     let per_file_limit = if ctx > 0 { 40 } else { 12 };
+    let is_regex = use_regex.unwrap_or(false);
+    let is_whole_word = whole_word.unwrap_or(false);
+    let rg_max_count = if is_whole_word && !is_regex {
+        per_file_limit * 6
+    } else {
+        per_file_limit
+    };
 
     let root_path = Path::new(&root);
     let mut cmd = AsyncCommand::new(resolve_rg());
     crate::deps::configure_tokio_command(&mut cmd);
     cmd.env("PATH", crate::deps::build_enriched_path())
         .current_dir(root_path);
-    cmd.arg("--json")
+    cmd.arg("--no-config")
+        .arg("--json")
         .arg("--mmap")
         .arg("--max-columns")
         .arg("280")
         .arg("--max-columns-preview")
         .arg("--max-count")
-        .arg(per_file_limit.to_string())
+        .arg(rg_max_count.to_string())
         .arg("--max-filesize")
         .arg("1M")
         .arg("--glob")
@@ -694,13 +742,13 @@ pub async fn search_workspace(
         .arg("--glob")
         .arg("!*.map");
 
-    if !use_regex.unwrap_or(false) {
+    if !is_regex {
         cmd.arg("--fixed-strings");
     }
     if !case_sensitive {
         cmd.arg("--ignore-case");
     }
-    if whole_word.unwrap_or(false) {
+    if is_whole_word {
         cmd.arg("--word-regexp");
     }
     if ctx > 0 {
@@ -878,6 +926,12 @@ pub async fn search_workspace(
                         .filter_map(|s| {
                             let start_b = s["start"].as_u64()? as usize;
                             let end_b = s["end"].as_u64()? as usize;
+                            if is_whole_word
+                                && !is_regex
+                                && !passes_strict_whole_word(&raw_text, start_b, end_b)
+                            {
+                                return None;
+                            }
                             Some((
                                 byte_offset_to_utf16(&raw_text, start_b),
                                 byte_offset_to_utf16(&raw_text, end_b),
@@ -889,6 +943,11 @@ pub async fn search_workspace(
         } else {
             Vec::new()
         };
+
+        // When strict whole-word filter rejects every submatch on this line, drop the line
+        if is_match && is_whole_word && !is_regex && ranges.is_empty() {
+            continue;
+        }
 
         let idx = if let Some(&existing_idx) = group_index.get(&abs_path) {
             existing_idx
@@ -905,6 +964,9 @@ pub async fn search_workspace(
         };
 
         let group = &mut groups[idx];
+        if is_match && group.match_count >= per_file_limit {
+            continue;
+        }
         // Avoid duplicate line entries if context overlaps adjacent matches
         if let Some(last) = group.lines.last_mut() {
             if last.line == line_num {
@@ -952,6 +1014,8 @@ pub async fn search_workspace(
         }
     }
 
+    // Drop any file groups that ended up with 0 matches (e.g. only context lines after strict filtering)
+    groups.retain(|g| g.match_count > 0);
     let total_files = groups.len();
     Ok(SearchResponse {
         query,

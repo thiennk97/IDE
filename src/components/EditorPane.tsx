@@ -58,11 +58,14 @@ import {
   indentUnit,
 } from "@codemirror/language";
 import {
+  SearchQuery,
   highlightSelectionMatches,
   openSearchPanel,
+  search,
   searchKeymap,
   selectNextOccurrence,
   selectSelectionMatches,
+  setSearchQuery,
 } from "@codemirror/search";
 import {
   autocompletion,
@@ -116,6 +119,115 @@ export interface CursorSelectionInfo {
   endLine: number;
   selectedText: string;
 }
+
+export interface SearchHighlightSpec {
+  query: string;
+  caseSensitive: boolean;
+  useRegex: boolean;
+  wholeWord: boolean;
+}
+
+const STRICT_WORD_CHAR_RE = /[\p{L}\p{N}_-]/u;
+
+function isStrictWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && STRICT_WORD_CHAR_RE.test(ch));
+}
+
+function escapeRegExpLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findMatchesInLineText(
+  lineText: string,
+  spec: SearchHighlightSpec
+): Array<[number, number]> {
+  const q = spec.query;
+  if (!q) return [];
+  const results: Array<[number, number]> = [];
+  const flags = spec.caseSensitive ? "gu" : "giu";
+  let regex: RegExp;
+  try {
+    const pattern = spec.useRegex ? q : escapeRegExpLiteral(q);
+    regex = new RegExp(pattern, flags);
+  } catch {
+    return [];
+  }
+  let m: RegExpExecArray | null;
+  let guard = 0;
+  while ((m = regex.exec(lineText)) !== null && guard++ < 200) {
+    const text = m[0];
+    if (text.length === 0) {
+      regex.lastIndex++;
+      continue;
+    }
+    const start = m.index;
+    const end = start + text.length;
+    if (spec.wholeWord && !spec.useRegex) {
+      const firstCh = text[0];
+      const lastCh = text[text.length - 1];
+      if (isStrictWordChar(firstCh) && isStrictWordChar(lineText[start - 1])) {
+        continue;
+      }
+      if (isStrictWordChar(lastCh) && isStrictWordChar(lineText[end])) {
+        continue;
+      }
+    }
+    results.push([start, end]);
+  }
+  return results;
+}
+
+function buildWorkspaceSearchDecorations(
+  state: EditorState,
+  spec: SearchHighlightSpec | null
+): DecorationSet {
+  if (!spec || !spec.query.trim()) return Decoration.none;
+  const mark = Decoration.mark({ class: "cm-workspace-search-match" });
+  const builder = new RangeSetBuilder<Decoration>();
+  const doc = state.doc;
+  const MAX_HIGHLIGHTS = 2000;
+  let count = 0;
+
+  for (let ln = 1; ln <= doc.lines && count < MAX_HIGHLIGHTS; ln++) {
+    const lineObj = doc.line(ln);
+    const hits = findMatchesInLineText(lineObj.text, spec);
+    for (const [s, e] of hits) {
+      if (count >= MAX_HIGHLIGHTS) break;
+      builder.add(lineObj.from + s, lineObj.from + e, mark);
+      count++;
+    }
+  }
+  return builder.finish();
+}
+
+const setWorkspaceSearchEffect = StateEffect.define<SearchHighlightSpec | null>();
+
+const workspaceSearchHighlightField = StateField.define<{
+  spec: SearchHighlightSpec | null;
+  deco: DecorationSet;
+}>({
+  create() {
+    return { spec: null, deco: Decoration.none };
+  },
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setWorkspaceSearchEffect)) {
+        return {
+          spec: e.value,
+          deco: buildWorkspaceSearchDecorations(tr.state, e.value),
+        };
+      }
+    }
+    if (tr.docChanged && value.spec) {
+      return {
+        spec: value.spec,
+        deco: buildWorkspaceSearchDecorations(tr.state, value.spec),
+      };
+    }
+    return value;
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
+});
 
 // Preserve per-file undo/redo history, selection & scroll position across tab switches
 interface CachedEditorSnapshot {
@@ -587,6 +699,7 @@ interface EditorPaneProps {
   tabSize?: number;
   wordWrap?: boolean;
   jumpTarget: { line: number; seq: number } | null;
+  searchHighlight?: SearchHighlightSpec | null;
   gitHunks: GitLineHunk[];
   diagnostics: LspDiagnostic[];
   lspReady: boolean;
@@ -598,6 +711,7 @@ interface EditorPaneProps {
   onNavigateToLocation: (path: string, line: number) => void;
   onShowDefinitions: (symbol: string, defs: SymbolDefinition[]) => void;
   onNotify: (msg: string) => void;
+  onClearSearchHighlight?: () => void;
   onSendToChat?: (filePath: string, startLine: number, endLine: number) => void;
   onFindInProject?: (query: string) => void;
   onShowFileDiff?: (absPath: string) => void;
@@ -633,6 +747,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   tabSize = 2,
   wordWrap = false,
   jumpTarget,
+  searchHighlight = null,
   gitHunks,
   diagnostics,
   lspReady,
@@ -644,6 +759,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onNavigateToLocation,
   onShowDefinitions,
   onNotify,
+  onClearSearchHighlight,
   onSendToChat,
   onFindInProject,
   onShowFileDiff,
@@ -658,6 +774,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const onNavigateRef = useRef(onNavigateToLocation);
   const onShowDefinitionsRef = useRef(onShowDefinitions);
   const onNotifyRef = useRef(onNotify);
+  const onClearSearchHighlightRef = useRef(onClearSearchHighlight);
+  const searchHighlightRef = useRef<SearchHighlightSpec | null>(searchHighlight);
   const workspaceDirRef = useRef(workspaceDir);
   const lspReadyRef = useRef(lspReady);
   const themeNameRef = useRef(themeName);
@@ -693,6 +811,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onNavigateRef.current = onNavigateToLocation;
   onShowDefinitionsRef.current = onShowDefinitions;
   onNotifyRef.current = onNotify;
+  onClearSearchHighlightRef.current = onClearSearchHighlight;
+  searchHighlightRef.current = searchHighlight;
   workspaceDirRef.current = workspaceDir;
   lspReadyRef.current = lspReady;
   themeNameRef.current = themeName;
@@ -1157,6 +1277,11 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               targetView.dispatch({ effects: setGitPeekEffect.of(null) });
               return true;
             }
+            if (targetView.state.field(workspaceSearchHighlightField).spec) {
+              targetView.dispatch({ effects: setWorkspaceSearchEffect.of(null) });
+              onClearSearchHighlightRef.current?.();
+              return true;
+            }
             if (targetView.state.selection.ranges.length > 1) {
               return simplifySelection(targetView);
             }
@@ -1208,6 +1333,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const initialTabSize = tabSizeRef.current;
     const extensions = [
       gitGutterExtension,
+      workspaceSearchHighlightField,
+      search(),
       lineNumbers({
         domEventHandlers: {
           mousedown(targetView, line) {
@@ -1419,19 +1546,53 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     view.dispatch(setDiagnostics(view.state, mapped));
   }, [diagnostics, filePath, version]);
 
-  // Jump to line
+  // Highlight workspace search matches inside the active editor & sync CodeMirror SearchQuery
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const effects: StateEffect<unknown>[] = [
+      setWorkspaceSearchEffect.of(searchHighlight || null),
+    ];
+    if (searchHighlight && searchHighlight.query.trim()) {
+      effects.push(
+        setSearchQuery.of(
+          new SearchQuery({
+            search: searchHighlight.query,
+            caseSensitive: searchHighlight.caseSensitive,
+            regexp: searchHighlight.useRegex,
+            wholeWord: searchHighlight.wholeWord,
+            literal: !searchHighlight.useRegex,
+          })
+        )
+      );
+    }
+    view.dispatch({ effects });
+  }, [searchHighlight, filePath, version]);
+
+  // Jump to line (and select the matched search text on that line when coming from Search)
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpTarget) return;
     const rawLine = Number.isFinite(jumpTarget.line) ? Math.floor(jumpTarget.line) : 1;
     const clamped = Math.max(1, Math.min(rawLine, view.state.doc.lines));
     const lineObj = view.state.doc.line(clamped);
+    const activeSearch = searchHighlightRef.current;
+    let selection: { anchor: number; head?: number } = { anchor: lineObj.from };
+    let scrollPos = lineObj.from;
+    if (activeSearch && activeSearch.query.trim()) {
+      const hits = findMatchesInLineText(lineObj.text, activeSearch);
+      if (hits.length > 0) {
+        const [start, end] = hits[0];
+        selection = { anchor: lineObj.from + start, head: lineObj.from + end };
+        scrollPos = lineObj.from + start;
+      }
+    }
     view.dispatch({
-      selection: { anchor: lineObj.from },
-      effects: EditorView.scrollIntoView(lineObj.from, { y: "center" }),
+      selection,
+      effects: EditorView.scrollIntoView(scrollPos, { y: "center" }),
     });
     view.focus();
-  }, [jumpTarget]);
+  }, [jumpTarget, filePath, version]);
 
   // Clamp right-click context menu inside viewport bounds & dismiss on click/Esc/blur
   useLayoutEffect(() => {

@@ -137,7 +137,11 @@ import {
   type UpdateStatus,
 } from "./components/UpdateModal";
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
-import { EditorPane, type CursorSelectionInfo } from "./components/EditorPane";
+import {
+  EditorPane,
+  type CursorSelectionInfo,
+  type SearchHighlightSpec,
+} from "./components/EditorPane";
 import {
   AgentPanel,
   type LineContextRef,
@@ -261,6 +265,9 @@ interface DiffViewState {
 interface FindResultsTabState {
   response: SearchResponse;
   includeGlob?: string;
+  caseSensitive?: boolean;
+  useRegex?: boolean;
+  wholeWord?: boolean;
 }
 
 const PROJECTS_STORAGE_KEY = "matchbox_ide_projects_v2";
@@ -474,6 +481,15 @@ export default function App() {
   } | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [draggingTabPath, setDraggingTabPath] = useState<string | null>(null);
+  const [tabDropTarget, setTabDropTarget] = useState<{
+    path: string;
+    position: "before" | "after";
+  } | null>(null);
+  const suppressTabClickRef = useRef(false);
+  const [activeSearchHighlight, setActiveSearchHighlight] = useState<SearchHighlightSpec | null>(
+    null
+  );
   const [filePrompt, setFilePrompt] = useState<{
     mode: "new_file" | "new_folder" | "rename";
     targetDir: string;
@@ -1924,13 +1940,125 @@ export default function App() {
         });
         if (res.cancelled) return;
         setDiffView(null);
-        setFindResultsTab({ response: res, includeGlob: opts.includeGlob });
+        setFindResultsTab({
+          response: res,
+          includeGlob: opts.includeGlob,
+          caseSensitive: !!opts.caseSensitive,
+          useRegex: !!opts.useRegex,
+          wholeWord: !!opts.wholeWord,
+        });
+        setActiveSearchHighlight({
+          query: opts.query,
+          caseSensitive: !!opts.caseSensitive,
+          useRegex: !!opts.useRegex,
+          wholeWord: !!opts.wholeWord,
+        });
         setShowingFindResults(true);
       } catch (err) {
         showToast(String(err));
       }
     },
     [workspaceDir, showToast]
+  );
+
+  const handleSelectSearchMatch = useCallback(
+    (p: string, line: number, highlight?: SearchHighlightSpec) => {
+      if (highlight) setActiveSearchHighlight(highlight);
+      void openFile(p, line);
+    },
+    [openFile]
+  );
+
+  // Pointer-based drag-and-drop tab reordering (smooth in Tauri WKWebView, zero conflict with file drop)
+  const startTabDrag = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, tabPath: string) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement).closest(".tab-close")) return;
+      if (tabsRef.current.length < 2) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let isDragging = false;
+      let latestTarget: { path: string; position: "before" | "after" } | null = null;
+
+      const onMouseMove = (ev: MouseEvent) => {
+        if (!isDragging) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+          isDragging = true;
+          setDraggingTabPath(tabPath);
+          document.body.classList.add("tab-dragging");
+        }
+
+        // Auto-scroll tab bar near left/right edge while dragging
+        const scrollEl = tabsScrollRef.current;
+        if (scrollEl) {
+          const sRect = scrollEl.getBoundingClientRect();
+          if (ev.clientX < sRect.left + 32) {
+            scrollEl.scrollLeft -= 14;
+          } else if (ev.clientX > sRect.right - 32) {
+            scrollEl.scrollLeft += 14;
+          }
+        }
+
+        // Resolve drop target among visible tabs
+        const currentTabs = tabsRef.current;
+        let nextTarget: { path: string; position: "before" | "after" } | null = null;
+        for (let i = 0; i < currentTabs.length; i++) {
+          const p = currentTabs[i].path;
+          const el = tabElsRef.current.get(p);
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          const midX = rect.left + rect.width / 2;
+          if (ev.clientX < midX) {
+            nextTarget = { path: p, position: "before" };
+            break;
+          }
+          nextTarget = { path: p, position: "after" };
+        }
+
+        if (nextTarget && nextTarget.path === tabPath) {
+          nextTarget = null;
+        }
+        latestTarget = nextTarget;
+        setTabDropTarget(nextTarget);
+      };
+
+      const onMouseUp = () => {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
+        document.body.classList.remove("tab-dragging");
+
+        if (isDragging) {
+          suppressTabClickRef.current = true;
+          window.setTimeout(() => {
+            suppressTabClickRef.current = false;
+          }, 80);
+
+          const drop = latestTarget;
+          if (drop && drop.path !== tabPath) {
+            setTabs((prev) => {
+              const fromIdx = prev.findIndex((t) => t.path === tabPath);
+              const targetIdx = prev.findIndex((t) => t.path === drop.path);
+              if (fromIdx === -1 || targetIdx === -1) return prev;
+              const next = [...prev];
+              const [moved] = next.splice(fromIdx, 1);
+              let insertIdx = next.findIndex((t) => t.path === drop.path);
+              if (insertIdx === -1) return prev;
+              if (drop.position === "after") insertIdx += 1;
+              next.splice(insertIdx, 0, moved);
+              return next;
+            });
+          }
+        }
+
+        setDraggingTabPath(null);
+        setTabDropTarget(null);
+      };
+
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", onMouseUp);
+    },
+    []
   );
 
   const syncOpenTabsFromDisk = useCallback(
@@ -2982,7 +3110,8 @@ export default function App() {
                   focusTrigger={searchFocusSeq}
                   presetWhere={searchPresetWhere}
                   presetQuery={searchPresetQuery}
-                  onSelectMatch={(p, line) => openFile(p, line)}
+                  onSelectMatch={handleSelectSearchMatch}
+                  onSearchHighlightChange={setActiveSearchHighlight}
                   onOpenFindResultsTab={openFindResultsTab}
                 />
               )}
@@ -3053,6 +3182,9 @@ export default function App() {
                 const isDirty = tab.content !== tab.savedContent;
                 const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
                 const tabGitStatus = gitFileMap[tab.path];
+                const isDragging = draggingTabPath === tab.path;
+                const dropCls =
+                  tabDropTarget?.path === tab.path ? `drop-${tabDropTarget.position}` : "";
                 return (
                   <div
                     key={tab.path}
@@ -3060,8 +3192,10 @@ export default function App() {
                       if (el) tabElsRef.current.set(tab.path, el);
                       else tabElsRef.current.delete(tab.path);
                     }}
-                    className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""}`}
+                    className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""} ${isDragging ? "dragging" : ""} ${dropCls}`}
+                    onMouseDown={(e) => startTabDrag(e, tab.path)}
                     onClick={() => {
+                      if (suppressTabClickRef.current) return;
                       if (activeTabPath && activeTabPath !== tab.path) {
                         autoSaveActiveFile();
                       }
@@ -3182,7 +3316,15 @@ export default function App() {
               <FindResultsView
                 response={findResultsTab.response}
                 includeGlob={findResultsTab.includeGlob}
-                onJumpToMatch={(p, line) => openFile(p, line)}
+                onJumpToMatch={(p, line) => {
+                  setActiveSearchHighlight({
+                    query: findResultsTab.response.query,
+                    caseSensitive: !!findResultsTab.caseSensitive,
+                    useRegex: !!findResultsTab.useRegex,
+                    wholeWord: !!findResultsTab.wholeWord,
+                  });
+                  void openFile(p, line);
+                }}
                 onClose={() => {
                   setFindResultsTab(null);
                   setShowingFindResults(false);
@@ -3237,6 +3379,7 @@ export default function App() {
                       tabSize={extraSettings.tabSize}
                       wordWrap={extraSettings.wordWrap}
                       jumpTarget={jumpTarget}
+                      searchHighlight={activeSearchHighlight}
                       gitHunks={gitHunks}
                       diagnostics={activeDiagnostics}
                       lspReady={activeLspState?.status === "ready"}
@@ -3248,6 +3391,7 @@ export default function App() {
                       onNavigateToLocation={stableOpenFileFromAgent}
                       onShowDefinitions={handleShowDefinitions}
                       onNotify={showToast}
+                      onClearSearchHighlight={() => setActiveSearchHighlight(null)}
                       onSendToChat={handleEditorSendToChat}
                       onFindInProject={handleEditorFindInProject}
                       onShowFileDiff={handleEditorShowFileDiff}
@@ -3292,6 +3436,7 @@ export default function App() {
                           tabSize={extraSettings.tabSize}
                           wordWrap={extraSettings.wordWrap}
                           jumpTarget={null}
+                          searchHighlight={activeSearchHighlight}
                           gitHunks={EMPTY_HUNKS}
                           diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
                           lspReady={false}

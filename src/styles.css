@@ -2318,6 +2318,17 @@ body,
   padding: 0 1px;
 }
 
+.cm-workspace-search-match {
+  background: rgba(249, 174, 88, 0.3);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px rgba(249, 174, 88, 0.78);
+}
+
+[data-theme="daylight"] .cm-workspace-search-match {
+  background: rgba(245, 158, 11, 0.28);
+  box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.72);
+}
+
 /* Sublime-style Find Results Tab */
 .find-results-view {
   display: flex;
@@ -4188,6 +4199,38 @@ body,
   height: 30px !important;
   color: #ffffff !important;
   font-weight: 500;
+}
+
+body.tab-dragging,
+body.tab-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.editor-tab.dragging {
+  opacity: 0.42;
+}
+
+.editor-tab.drop-before::before,
+.editor-tab.drop-after::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--accent-strong);
+  box-shadow: 0 0 6px rgba(255, 138, 76, 0.7);
+  z-index: 5;
+  pointer-events: none;
+}
+
+.editor-tab.drop-before::before {
+  left: -1px;
+}
+
+.editor-tab.drop-after::after {
+  right: -1px;
 }
 
 /* Antigravity 5-Hour & Weekly Quota Status Pill + Popover */
