@@ -1,11 +1,12 @@
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::State;
 use tokio::io::BufReader;
@@ -195,6 +196,72 @@ pub async fn list_dir(path: String) -> Result<Vec<FileEntry>, String> {
     .map_err(|e| format!("List dir failed: {}", e))?
 }
 
+pub(crate) fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "vendor"
+            | "tmp"
+            | "log"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".output"
+            | ".cache"
+            | ".parcel-cache"
+            | ".turbo"
+            | ".svelte-kit"
+            | "coverage"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".venv"
+            | "venv"
+            | ".bundle"
+            | ".ruby-lsp"
+            | ".idea"
+            | "storage"
+    )
+}
+
+pub(crate) fn is_ignored_dir_path(path: &Path, name: &str) -> bool {
+    if matches!(name, "assets" | "packs")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("public")
+    {
+        return true;
+    }
+    is_ignored_dir_name(name)
+}
+
+pub(crate) fn is_ignored_file_name(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db")
+}
+
+struct ParallelFileCollector {
+    root: PathBuf,
+    local: Vec<String>,
+    shared: Arc<StdMutex<Vec<String>>>,
+    count: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl Drop for ParallelFileCollector {
+    fn drop(&mut self) {
+        if self.local.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.append(&mut self.local);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn list_workspace_files(
     root: String,
@@ -202,15 +269,20 @@ pub async fn list_workspace_files(
 ) -> Result<Vec<String>, String> {
     let limit = max_files.unwrap_or(80000);
     tokio::task::spawn_blocking(move || {
-        let root_path = Path::new(&root);
-        let mut files = Vec::new();
+        let root_path = PathBuf::from(&root);
+        let shared_files: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let total_count = Arc::new(AtomicUsize::new(0));
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
 
-        let walker = WalkBuilder::new(root_path)
+        let walker = WalkBuilder::new(&root_path)
             .hidden(false)
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)
             .ignore(true)
+            .threads(threads)
             .filter_entry(|e| {
                 if e.depth() == 0 {
                     return true;
@@ -218,58 +290,47 @@ pub async fn list_workspace_files(
                 let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 let name = e.file_name().to_string_lossy();
                 if is_dir {
-                    if matches!(name.as_ref(), "assets" | "packs")
-                        && e.path()
-                            .parent()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            == Some("public")
-                    {
-                        return false;
-                    }
-                    return !matches!(
-                        name.as_ref(),
-                        ".git"
-                            | "node_modules"
-                            | "target"
-                            | "vendor"
-                            | "tmp"
-                            | "log"
-                            | "dist"
-                            | "build"
-                            | ".next"
-                            | ".nuxt"
-                            | ".output"
-                            | ".cache"
-                            | ".parcel-cache"
-                            | ".turbo"
-                            | ".svelte-kit"
-                            | "coverage"
-                            | "__pycache__"
-                            | ".pytest_cache"
-                            | ".venv"
-                            | "venv"
-                            | ".bundle"
-                            | ".ruby-lsp"
-                            | ".idea"
-                            | "storage"
-                    );
+                    return !is_ignored_dir_path(e.path(), name.as_ref());
                 }
-                name != ".DS_Store"
+                !is_ignored_file_name(name.as_ref())
             })
-            .build();
+            .build_parallel();
 
-        for result in walker.flatten() {
-            if result.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                if let Ok(rel) = result.path().strip_prefix(root_path) {
-                    files.push(rel.to_string_lossy().to_string());
-                    if files.len() >= limit {
-                        break;
+        walker.run(|| {
+            let mut collector = ParallelFileCollector {
+                root: root_path.clone(),
+                local: Vec::with_capacity(256),
+                shared: Arc::clone(&shared_files),
+                count: Arc::clone(&total_count),
+                limit,
+            };
+
+            Box::new(move |result| {
+                if collector.count.load(Ordering::Relaxed) >= collector.limit {
+                    return WalkState::Quit;
+                }
+                if let Ok(entry) = result {
+                    if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        if let Ok(rel) = entry.path().strip_prefix(&collector.root) {
+                            let prev = collector.count.fetch_add(1, Ordering::Relaxed);
+                            if prev >= collector.limit {
+                                return WalkState::Quit;
+                            }
+                            collector.local.push(rel.to_string_lossy().to_string());
+                        }
                     }
                 }
-            }
-        }
+                WalkState::Continue
+            })
+        });
 
+        let mut files = match Arc::try_unwrap(shared_files) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_default(),
+            Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+        };
+        if files.len() > limit {
+            files.truncate(limit);
+        }
         files
     })
     .await

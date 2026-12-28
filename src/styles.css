@@ -4859,19 +4859,6 @@ body.tab-dragging * {
 }
 
 /* Parallel Multi-Thread Tabs & Running Indicator */
-.running-count-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(249, 174, 88, 0.16);
-  border: 1px solid rgba(249, 174, 88, 0.4);
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 600;
-}
-
 .agent-thread-tabs {
   display: flex;
   align-items: center;
@@ -5229,6 +5216,39 @@ body.tab-dragging * {
   background: rgba(255, 138, 76, 0.18);
   color: var(--accent-strong);
   font-weight: 600;
+}
+
+.provider-switch-btn.has-running:not(.active) {
+  color: var(--accent);
+  background: rgba(255, 138, 76, 0.09);
+}
+
+.provider-running-star {
+  flex-shrink: 0;
+}
+
+.provider-running-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 138, 76, 0.24);
+  border: 1px solid rgba(255, 138, 76, 0.45);
+  color: var(--accent-strong);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="daylight"] .provider-running-count {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #b45309;
 }
 
 .codex-auth-banner {

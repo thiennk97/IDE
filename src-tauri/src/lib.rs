@@ -6,6 +6,7 @@ mod lsp;
 mod mcp_config;
 mod packages;
 mod terminal;
+mod watcher;
 
 use acp::AcpState;
 use deps::DepsState;
@@ -13,6 +14,7 @@ use fs_ops::SearchState;
 use lsp::LspState;
 use tauri::{Emitter, Manager};
 use terminal::TerminalState;
+use watcher::WorkspaceWatcherState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -127,6 +129,7 @@ pub fn run() {
         .manage(LspState::default())
         .manage(SearchState::default())
         .manage(TerminalState::default())
+        .manage(WorkspaceWatcherState::default())
         .invoke_handler(tauri::generate_handler![
             deps::deps_check,
             deps::deps_install,
@@ -202,6 +205,7 @@ pub fn run() {
             packages::packages_open_dir,
             packages::settings_load,
             packages::settings_save,
+            watcher::watch_workspace_dirs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MatchBoxIDE")
@@ -210,6 +214,7 @@ pub fn run() {
                 app_handle.state::<AcpState>().kill_all_sync();
                 app_handle.state::<LspState>().kill_all_sync();
                 app_handle.state::<TerminalState>().kill_all_sync();
+                app_handle.state::<WorkspaceWatcherState>().stop_sync();
                 deps::kill_all_managed_pids_sync();
             }
         });

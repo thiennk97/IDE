@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Thêm cài đặt tự động thêm dòng trống cuối file (ensure_newline_at_eof_on_save), xoá khoảng trắng thừa cuối dòng khi lưu, và đồng bộ file cấu hình ~/.matchbox-ide/settings.json tự reload trực tiếp không cần build lại."
+          BODY="MatchBoxIDE ${TAG} — Nâng cấp index tìm kiếm Cmd+P đa luồng (WalkParallel, trần 80.000 file/dự án + luôn gộp tab đang mở), bổ sung OS File Watcher real-time (FSEvents/ReadDirectoryChangesW) tự đồng bộ file mới/xoá/Git/tab đang mở, lọc env lồng khi chạy agy/claude/codex, và tối ưu hiển thị số thread đang chạy ngay trên tab Agent."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

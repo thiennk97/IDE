@@ -304,8 +304,23 @@ export const pickFilesToAttach = async (defaultPath?: string): Promise<string[]>
 
 export const listDir = (path: string) => invoke<FileEntry[]>("list_dir", { path });
 
-export const listWorkspaceFiles = (root: string, maxFiles = 15000) =>
+export const listWorkspaceFiles = (root: string, maxFiles = 80000) =>
   invoke<string[]>("list_workspace_files", { root, maxFiles });
+
+export interface WorkspaceFsChangedPayload {
+  structural: boolean;
+  content: boolean;
+  gitChanged: boolean;
+  paths: string[];
+}
+
+export const watchWorkspaceDirs = (roots: string[]) =>
+  invoke<number>("watch_workspace_dirs", { roots });
+
+export const onWorkspaceFsChanged = (
+  cb: (payload: WorkspaceFsChangedPayload) => void
+): Promise<UnlistenFn> =>
+  listen<WorkspaceFsChangedPayload>("workspace-fs-changed", (e) => cb(e.payload));
 
 export const readFileText = (path: string) => invoke<FileContent>("read_file_text", { path });
 

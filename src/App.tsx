@@ -65,6 +65,7 @@ import {
   lspStopAll,
   onDepsInstallLog,
   onLspDiagnostics,
+  onWorkspaceFsChanged,
   packagesList,
   pickWorkspaceFolder,
   readFileText,
@@ -73,6 +74,7 @@ import {
   searchWorkspace,
   settingsLoad,
   settingsSave,
+  watchWorkspaceDirs,
   writeFileText,
   type AccountQuotaResponse,
   type PackagesBundle,
@@ -749,6 +751,9 @@ export default function App() {
   }, [projects, workspaceDir]);
 
   const filesReqSeqRef = useRef(0);
+  const lastFilesRefreshAtRef = useRef(0);
+  const watcherActiveRef = useRef(false);
+  const lastInternalSaveRef = useRef<{ path: string; at: number }>({ path: "", at: 0 });
   const refreshWorkspaceFiles = useCallback(async (dirs: string[]) => {
     const seq = ++filesReqSeqRef.current;
     const validDirs = dirs.filter(Boolean);
@@ -756,6 +761,7 @@ export default function App() {
       setWorkspaceFiles([]);
       return;
     }
+    lastFilesRefreshAtRef.current = Date.now();
     try {
       // Disambiguate duplicate folder basenames (e.g. "work/app" vs "personal/app")
       const baseCounts = new Map<string, number>();
@@ -807,6 +813,21 @@ export default function App() {
   useEffect(() => {
     void refreshWorkspaceFiles(allProjectDirs);
   }, [allProjectDirs, filesRefreshSeq, refreshWorkspaceFiles]);
+
+  // Keep OS-level File Watcher (FSEvents on macOS / ReadDirectoryChangesW on Windows) synced with open projects
+  useEffect(() => {
+    let cancelled = false;
+    void watchWorkspaceDirs(allProjectDirs)
+      .then((count) => {
+        if (!cancelled) watcherActiveRef.current = count > 0;
+      })
+      .catch(() => {
+        if (!cancelled) watcherActiveRef.current = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [allProjectDirs]);
 
   const gitMetaReqSeqRef = useRef(0);
   const refreshGitMeta = useCallback(async (dir: string) => {
@@ -1826,7 +1847,9 @@ export default function App() {
       const didFormat = formatted !== contentSnapshot;
 
       try {
+        lastInternalSaveRef.current = { path: tab.path, at: Date.now() };
         const newMtime = await writeFileText(tab.path, formatted);
+        lastInternalSaveRef.current = { path: tab.path, at: Date.now() };
         setTabs((prev) =>
           prev.map((t) =>
             t.path === tab.path
@@ -2279,14 +2302,20 @@ export default function App() {
   }, [switchActiveProject]);
 
   const syncOpenTabsFromDisk = useCallback(
-    async (forceReload = false, opts?: { fromFocus?: boolean }) => {
+    async (forceReload = false, opts?: { fromFocus?: boolean; fromWatcher?: boolean }) => {
       const now = Date.now();
-      if (!opts?.fromFocus || now - lastQuotaFetchAtRef.current >= 15_000) {
-        void refreshAccountQuotaRef.current();
-      }
-      if (workspaceDirRef.current) {
-        setTreeRefreshSeq((n) => n + 1);
-        setGitRefreshSeq((n) => n + 1);
+      if (!opts?.fromWatcher) {
+        if (!opts?.fromFocus || now - lastQuotaFetchAtRef.current >= 15_000) {
+          void refreshAccountQuotaRef.current();
+        }
+        if (workspaceDirRef.current) {
+          setTreeRefreshSeq((n) => n + 1);
+          setGitRefreshSeq((n) => n + 1);
+          const filesCooldown = watcherActiveRef.current ? 60_000 : 15_000;
+          if (!opts?.fromFocus || now - lastFilesRefreshAtRef.current >= filesCooldown) {
+            setFilesRefreshSeq((n) => n + 1);
+          }
+        }
       }
 
       const snapshotTabs = tabsRef.current;
@@ -2405,6 +2434,47 @@ export default function App() {
   const handleAgentTurnComplete = useCallback(() => {
     setFilesRefreshSeq((n) => n + 1);
     void syncOpenTabsFromDisk(false);
+  }, [syncOpenTabsFromDisk]);
+
+  // Real-time OS File Watcher events: update QuickOpen index, Sidebar FileTree, Git status, and clean open tabs
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void onWorkspaceFsChanged((ev) => {
+      if (disposed) return;
+      if (ev.structural) {
+        setFilesRefreshSeq((n) => n + 1);
+        setTreeRefreshSeq((n) => n + 1);
+        setGitRefreshSeq((n) => n + 1);
+        void syncOpenTabsFromDisk(false, { fromWatcher: true });
+        return;
+      }
+      if (ev.gitChanged) {
+        setGitRefreshSeq((n) => n + 1);
+        void syncOpenTabsFromDisk(false, { fromWatcher: true });
+        return;
+      }
+      if (ev.content) {
+        const recentSave = lastInternalSaveRef.current;
+        const isOwnRecentSave =
+          recentSave.path &&
+          Date.now() - recentSave.at < 1000 &&
+          ev.paths.length > 0 &&
+          ev.paths.every((p) => isSamePath(p, recentSave.path));
+        if (isOwnRecentSave) return;
+        setGitRefreshSeq((n) => n + 1);
+        void syncOpenTabsFromDisk(false, { fromWatcher: true });
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [syncOpenTabsFromDisk]);
 
   // Refresh open tabs & git status when window regains focus (catches git checkout/restore from terminal)
@@ -2528,6 +2598,10 @@ export default function App() {
         e.preventDefault();
         if (projectsRef.current.length > 0 || workspaceDirRef.current) {
           setQuickOpenVisible(true);
+          const fallbackCooldown = watcherActiveRef.current ? 60_000 : 4_000;
+          if (Date.now() - lastFilesRefreshAtRef.current >= fallbackCooldown) {
+            setFilesRefreshSeq((n) => n + 1);
+          }
         }
       } else if (e.key === "`" || e.code === "Backquote") {
         e.preventDefault();
@@ -2732,6 +2806,28 @@ export default function App() {
     () => (splitTabPath ? tabs.find((t) => t.path === splitTabPath) || null : null),
     [splitTabPath, tabs]
   );
+
+  const quickOpenEntries = useMemo<QuickOpenEntry[]>(() => {
+    if (tabs.length === 0) return workspaceFiles;
+    const seen = new Set<string>();
+    for (let i = 0; i < workspaceFiles.length; i++) {
+      seen.add(workspaceFiles[i].absPath);
+    }
+    const extras: QuickOpenEntry[] = [];
+    for (const tab of tabs) {
+      if (seen.has(tab.path)) continue;
+      seen.add(tab.path);
+      const owner = allProjectDirs.find((dir) => isSubpathOf(tab.path, dir));
+      const relPath = owner ? relativePathFrom(owner, tab.path) : tab.name;
+      const projectName = owner ? pathBasename(owner) : undefined;
+      extras.push({
+        absPath: tab.path,
+        relPath,
+        projectName,
+      });
+    }
+    return extras.length > 0 ? [...extras, ...workspaceFiles] : workspaceFiles;
+  }, [workspaceFiles, tabs, allProjectDirs]);
 
   const activeIsMarkdown = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isMarkdownPath(activeTab.path);
   const activeIsCsv = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isCsvPath(activeTab.path);
@@ -4082,7 +4178,7 @@ export default function App() {
       {quickOpenVisible && (
         <QuickOpenModal
           open={quickOpenVisible}
-          entries={workspaceFiles}
+          entries={quickOpenEntries}
           projectCount={allProjectDirs.length}
           openTabPaths={tabs.map((t) => t.path)}
           activeTabPath={activeTabPath}

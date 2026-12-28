@@ -30,7 +30,6 @@ import {
   Terminal,
   Undo2,
   Upload,
-  UserCircle2,
   X,
   XCircle,
 } from "lucide-react";
@@ -2936,19 +2935,48 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     }
   }, [newThreadTrigger]);
 
-  const bgRunningByProvider = useMemo(() => {
-    const active: Record<AgentProvider, boolean> = {
-      antigravity: false,
-      codex: false,
-      claude: false,
+  const runningCountByProvider = useMemo<Record<AgentProvider, number>>(() => {
+    const sets: Record<AgentProvider, Set<string>> = {
+      antigravity: new Set<string>(),
+      codex: new Set<string>(),
+      claude: new Set<string>(),
     };
+    const assigned = new Set<string>();
     for (const ctx of Object.values(contextViewsRef.current)) {
-      if (ctx.openThreadIds.some((sid) => threadsById[sid]?.isStreaming)) {
-        active[ctx.provider] = true;
+      for (const sid of ctx.openThreadIds) {
+        if (threadsById[sid]?.isStreaming) {
+          sets[ctx.provider].add(sid);
+          assigned.add(sid);
+        }
+      }
+      if (ctx.currentSessionId && threadsById[ctx.currentSessionId]?.isStreaming) {
+        sets[ctx.provider].add(ctx.currentSessionId);
+        assigned.add(ctx.currentSessionId);
       }
     }
-    return active;
-  }, [threadsById]);
+    if (activeContextKeyRef.current === provider) {
+      for (const sid of openThreadIds) {
+        if (threadsById[sid]?.isStreaming) {
+          sets[provider].add(sid);
+          assigned.add(sid);
+        }
+      }
+      if (currentSessionId && threadsById[currentSessionId]?.isStreaming) {
+        sets[provider].add(currentSessionId);
+        assigned.add(currentSessionId);
+      }
+    }
+    for (const t of runningThreads) {
+      if (!assigned.has(t.sessionId)) {
+        sets[provider].add(t.sessionId);
+      }
+    }
+    return {
+      antigravity: sets.antigravity.size,
+      codex: sets.codex.size,
+      claude: sets.claude.size,
+    };
+  }, [threadsById, openThreadIds, currentSessionId, provider, runningThreads]);
 
   const currentModelObj = models.find((m) => m.modelId === currentModelId);
   const currentModelLabel =
@@ -3000,42 +3028,72 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               type="button"
               role="tab"
               aria-selected={provider === "antigravity"}
-              className={`provider-switch-btn ${provider === "antigravity" ? "active" : ""}`}
+              className={`provider-switch-btn ${provider === "antigravity" ? "active" : ""} ${runningCountByProvider.antigravity > 0 ? "has-running" : ""}`}
               onClick={() => provider !== "antigravity" && onProviderChange("antigravity")}
-              title="Dùng Google Antigravity (agy acp)"
+              title={
+                runningCountByProvider.antigravity > 0
+                  ? `Dùng Google Antigravity (agy acp) • ${runningCountByProvider.antigravity} thread đang chạy`
+                  : "Dùng Google Antigravity (agy acp)"
+              }
             >
-              <Sparkles size={11} />
+              {runningCountByProvider.antigravity > 0 ? (
+                <LogoLoading size={12} className="provider-running-star" />
+              ) : (
+                <Sparkles size={11} />
+              )}
               <span>Antigravity</span>
-              {provider !== "antigravity" && bgRunningByProvider.antigravity && (
-                <span className="provider-bg-dot" title="Đang chạy nền" />
+              {runningCountByProvider.antigravity > 0 && (
+                <span className="provider-running-count">
+                  {runningCountByProvider.antigravity}
+                </span>
               )}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={provider === "codex"}
-              className={`provider-switch-btn ${provider === "codex" ? "active" : ""}`}
+              className={`provider-switch-btn ${provider === "codex" ? "active" : ""} ${runningCountByProvider.codex > 0 ? "has-running" : ""}`}
               onClick={() => provider !== "codex" && onProviderChange("codex")}
-              title="Dùng OpenAI Codex (codex app-server)"
+              title={
+                runningCountByProvider.codex > 0
+                  ? `Dùng OpenAI Codex (codex app-server) • ${runningCountByProvider.codex} thread đang chạy`
+                  : "Dùng OpenAI Codex (codex app-server)"
+              }
             >
-              <Terminal size={11} />
+              {runningCountByProvider.codex > 0 ? (
+                <LogoLoading size={12} className="provider-running-star" />
+              ) : (
+                <Terminal size={11} />
+              )}
               <span>Codex</span>
-              {provider !== "codex" && bgRunningByProvider.codex && (
-                <span className="provider-bg-dot" title="Đang chạy nền" />
+              {runningCountByProvider.codex > 0 && (
+                <span className="provider-running-count">
+                  {runningCountByProvider.codex}
+                </span>
               )}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={provider === "claude"}
-              className={`provider-switch-btn ${provider === "claude" ? "active" : ""}`}
+              className={`provider-switch-btn ${provider === "claude" ? "active" : ""} ${runningCountByProvider.claude > 0 ? "has-running" : ""}`}
               onClick={() => provider !== "claude" && onProviderChange("claude")}
-              title="Dùng Anthropic Claude Code (claude CLI)"
+              title={
+                runningCountByProvider.claude > 0
+                  ? `Dùng Anthropic Claude Code (claude CLI) • ${runningCountByProvider.claude} thread đang chạy`
+                  : "Dùng Anthropic Claude Code (claude CLI)"
+              }
             >
-              <Bot size={11} />
+              {runningCountByProvider.claude > 0 ? (
+                <LogoLoading size={12} className="provider-running-star" />
+              ) : (
+                <Bot size={11} />
+              )}
               <span>Claude</span>
-              {provider !== "claude" && bgRunningByProvider.claude && (
-                <span className="provider-bg-dot" title="Đang chạy nền" />
+              {runningCountByProvider.claude > 0 && (
+                <span className="provider-running-count">
+                  {runningCountByProvider.claude}
+                </span>
               )}
             </button>
           </div>
@@ -3043,35 +3101,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             className={`acp-dot ${status === "ready" && !isAuthenticated ? "connecting" : status}`}
             title={status === "ready" && !isAuthenticated ? "Chưa đăng nhập" : status}
           />
-          {runningSessionIds.length > 0 && (
-            <span
-              className="running-count-pill"
-              title={`${runningSessionIds.length} agent thread đang chạy song song`}
-            >
-              <LogoLoading size={12} />
-              <span>{runningSessionIds.length} running</span>
-            </span>
-          )}
         </div>
         <div className="agent-header-actions">
-          {usage && (
-            <span className="usage-pill" title="Context window usage">
-              {Math.round(usage.used / 1000)}k/{Math.round(usage.size / 1000)}k
-            </span>
-          )}
-          <button
-            className="icon-btn"
-            onClick={onOpenAccount}
-            title={
-              provider === "codex"
-                ? "Đăng nhập / Quản lý tài khoản Codex (OpenAI)"
-                : provider === "claude"
-                  ? "Đăng nhập / Quản lý tài khoản Claude (Anthropic)"
-                  : "Account / Đổi tài khoản Google"
-            }
-          >
-            <UserCircle2 size={14} />
-          </button>
           <div className="history-picker-wrap" ref={historyMenuRef}>
             <button
               className={`icon-btn ${historyOpen ? "active" : ""}`}
@@ -3222,19 +3253,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             disabled={status !== "ready"}
           >
             <Plus size={14} />
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() => void connectAcp(workspaceDir, provider, true)}
-            title={
-              provider === "codex"
-                ? "Reconnect Codex"
-                : provider === "claude"
-                  ? "Reconnect Claude"
-                  : "Reconnect agy acp"
-            }
-          >
-            <RefreshCw size={12} />
           </button>
         </div>
       </div>

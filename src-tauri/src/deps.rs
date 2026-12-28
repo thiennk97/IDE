@@ -17,11 +17,54 @@ use tokio::process::Command;
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn strip_host_ide_env_vars_std(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if let Some(s) = k.to_str() {
+            if s.starts_with("ANTIGRAVITY_")
+                || matches!(
+                    s,
+                    "AGY_ENABLE_HUB"
+                        | "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP"
+                        | "CLAUDECODE"
+                        | "VSCODE_IPC_HOOK"
+                        | "VSCODE_CRASH_REPORTER_PROCESS_TYPE"
+                        | "VSCODE_CODE_CACHE_PATH"
+                        | "VSCODE_NLS_CONFIG"
+                )
+            {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+}
+
+fn strip_host_ide_env_vars_tokio(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if let Some(s) = k.to_str() {
+            if s.starts_with("ANTIGRAVITY_")
+                || matches!(
+                    s,
+                    "AGY_ENABLE_HUB"
+                        | "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP"
+                        | "CLAUDECODE"
+                        | "VSCODE_IPC_HOOK"
+                        | "VSCODE_CRASH_REPORTER_PROCESS_TYPE"
+                        | "VSCODE_CODE_CACHE_PATH"
+                        | "VSCODE_NLS_CONFIG"
+                )
+            {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+}
+
 pub fn configure_std_command(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    strip_host_ide_env_vars_std(cmd);
     cmd
 }
 
@@ -30,6 +73,7 @@ pub fn configure_tokio_command(cmd: &mut Command) -> &mut Command {
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    strip_host_ide_env_vars_tokio(cmd);
     cmd
 }
 
