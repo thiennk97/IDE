@@ -13,6 +13,7 @@ interface SearchPanelProps {
   rootPath: string;
   focusTrigger: number;
   presetWhere?: { glob: string; seq: number } | null;
+  presetQuery?: { query: string; seq: number } | null;
   onSelectMatch: (path: string, line: number) => void;
   onOpenFindResultsTab: (opts: Omit<SearchOptions, "root">) => void;
 }
@@ -21,6 +22,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
   rootPath,
   focusTrigger,
   presetWhere,
+  presetQuery,
   onSelectMatch,
   onOpenFindResultsTab,
 }) => {
@@ -54,6 +56,17 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
       }, 20);
     }
   }, [presetWhere]);
+
+  useEffect(() => {
+    if (presetQuery) {
+      setQuery(presetQuery.query);
+      setIncludeGlob("");
+      setTimeout(() => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }, 20);
+    }
+  }, [presetQuery]);
 
   // Smooth debounced live-search (160ms) with stale-response suppression
   useEffect(() => {

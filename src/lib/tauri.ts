@@ -113,6 +113,7 @@ export interface GitLineHunk {
 
 export interface GitBlameInfo {
   hash: string;
+  fullHash?: string;
   author: string;
   date: string;
   summary: string;
@@ -383,6 +384,13 @@ export const gitFileGutter = (root: string, absPath: string, liveContent?: strin
 
 export const gitLineBlame = (root: string, absPath: string, line: number) =>
   invoke<GitBlameInfo | null>("git_line_blame", { root, absPath, line });
+
+export const gitShowCommitDiff = (root: string, commitHash: string, absPath?: string) =>
+  invoke<string>("git_show_commit_diff", {
+    root,
+    commitHash,
+    absPath: absPath ?? null,
+  });
 
 export const gitCreateCheckpoints = (roots: string[]) =>
   invoke<GitCheckpoint[]>("git_create_checkpoints", { roots });

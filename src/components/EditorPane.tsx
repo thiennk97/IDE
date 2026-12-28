@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Compartment,
@@ -72,7 +72,21 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
-import { Sparkles, X } from "lucide-react";
+import {
+  AtSign,
+  ClipboardPaste,
+  Code2,
+  Copy,
+  FileCode2,
+  GitCommitHorizontal,
+  GitCompare,
+  History,
+  Scissors,
+  Search,
+  Sparkles,
+  Undo2,
+  X,
+} from "lucide-react";
 import {
   detectLanguageExtension,
   detectLspLanguage,
@@ -82,12 +96,14 @@ import {
 import { createIndentGuidesExtension } from "../lib/indentGuides";
 import { mergeConflictsExtension } from "../lib/mergeConflicts";
 import { renderLspHoverDom } from "../lib/hoverMarkdown";
-import { isMac, pathBasename } from "../lib/pathUtils";
+import { isMac, MOD_SYMBOL, pathBasename, relativePathFrom, SHIFT_SYMBOL } from "../lib/pathUtils";
 import {
   findSymbolDefinitions,
+  gitLineBlame,
   lspCompletion,
   lspDefinition,
   lspHover,
+  type GitBlameInfo,
   type GitLineHunk,
   type LspDiagnostic,
   type SymbolDefinition,
@@ -582,6 +598,28 @@ interface EditorPaneProps {
   onNavigateToLocation: (path: string, line: number) => void;
   onShowDefinitions: (symbol: string, defs: SymbolDefinition[]) => void;
   onNotify: (msg: string) => void;
+  onSendToChat?: (filePath: string, startLine: number, endLine: number) => void;
+  onFindInProject?: (query: string) => void;
+  onShowFileDiff?: (absPath: string) => void;
+  onShowCommitDiff?: (
+    absPath: string,
+    commitHash: string,
+    opts?: { fileOnly?: boolean; subtitle?: string }
+  ) => void;
+}
+
+interface EditorContextMenuState {
+  x: number;
+  y: number;
+  pos: number;
+  lineNo: number;
+  startLine: number;
+  endLine: number;
+  word: string;
+  selectedText: string;
+  hasHunk: boolean;
+  blameLoading: boolean;
+  blame: GitBlameInfo | null;
 }
 
 export const EditorPane: React.FC<EditorPaneProps> = ({
@@ -606,6 +644,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onNavigateToLocation,
   onShowDefinitions,
   onNotify,
+  onSendToChat,
+  onFindInProject,
+  onShowFileDiff,
+  onShowCommitDiff,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -632,6 +674,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const [inlineOpen, setInlineOpen] = useState(false);
   const [inlineInput, setInlineInput] = useState("");
   const inlineInputRef = useRef<HTMLInputElement>(null);
+  const [ctxMenu, setCtxMenu] = useState<EditorContextMenuState | null>(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const ctxMenuRef = useRef<HTMLDivElement>(null);
+  const blameReqSeqRef = useRef(0);
   const latestSelectionRef = useRef<CursorSelectionInfo>({
     line: 1,
     col: 1,
@@ -835,6 +881,73 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     );
 
     const cmdClickDefHandler = EditorView.domEventHandlers({
+      contextmenu(event, targetView) {
+        event.preventDefault();
+        event.stopPropagation();
+
+        const rawPos = targetView.posAtCoords({ x: event.clientX, y: event.clientY });
+        const doc = targetView.state.doc;
+        const mainSel = targetView.state.selection.main;
+        const clickPos = rawPos !== null ? rawPos : mainSel.head;
+
+        // If right-clicking outside current selection, move cursor to clicked position
+        const insideSelection =
+          !mainSel.empty && clickPos >= mainSel.from && clickPos <= mainSel.to;
+        if (!insideSelection && rawPos !== null) {
+          targetView.dispatch({ selection: { anchor: clickPos } });
+        }
+
+        const activeSel = targetView.state.selection.main;
+        const lineObj = doc.lineAt(clickPos);
+        const startLine = doc.lineAt(activeSel.from).number;
+        const endLine = doc.lineAt(activeSel.to).number;
+        const selectedText = activeSel.empty
+          ? ""
+          : targetView.state.sliceDoc(activeSel.from, Math.min(activeSel.to, activeSel.from + 4000));
+        const word = extractWordAtPos(targetView, clickPos);
+        const hasHunk = Boolean(
+          findAnchorHunkForLine(targetView.state.field(gitHunksDataField), lineObj.number)
+        );
+
+        const reqSeq = ++blameReqSeqRef.current;
+        setCtxMenu({
+          x: event.clientX,
+          y: event.clientY,
+          pos: clickPos,
+          lineNo: lineObj.number,
+          startLine,
+          endLine,
+          word,
+          selectedText,
+          hasHunk,
+          blameLoading: true,
+          blame: null,
+        });
+
+        const root = workspaceDirRef.current;
+        const targetFile = latestFilePathRef.current;
+        if (root && targetFile) {
+          void gitLineBlame(root, targetFile, lineObj.number)
+            .then((info) => {
+              if (blameReqSeqRef.current !== reqSeq) return;
+              setCtxMenu((prev) =>
+                prev && prev.lineNo === lineObj.number
+                  ? { ...prev, blameLoading: false, blame: info }
+                  : prev
+              );
+            })
+            .catch(() => {
+              if (blameReqSeqRef.current !== reqSeq) return;
+              setCtxMenu((prev) =>
+                prev && prev.lineNo === lineObj.number ? { ...prev, blameLoading: false } : prev
+              );
+            });
+        } else {
+          setCtxMenu((prev) => (prev ? { ...prev, blameLoading: false } : prev));
+        }
+
+        return true;
+      },
       mousedown(event, targetView) {
         const modClick = isMac ? event.metaKey : event.ctrlKey;
         if (modClick && event.button === 0) {
@@ -1320,6 +1433,99 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     view.focus();
   }, [jumpTarget]);
 
+  // Clamp right-click context menu inside viewport bounds & dismiss on click/Esc/blur
+  useLayoutEffect(() => {
+    if (!ctxMenu) return;
+    const pad = 8;
+    const el = ctxMenuRef.current;
+    const w = el ? el.offsetWidth : 265;
+    const h = el ? el.offsetHeight : 420;
+    const left = Math.max(pad, Math.min(ctxMenu.x, window.innerWidth - w - pad));
+    const top = Math.max(pad, Math.min(ctxMenu.y, window.innerHeight - h - pad));
+    setCtxMenuPos({ left, top });
+  }, [ctxMenu]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (ctxMenuRef.current && ctxMenuRef.current.contains(e.target as Node)) return;
+      setCtxMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxMenu(null);
+    };
+    const onDismiss = () => setCtxMenu(null);
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onDismiss);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onDismiss);
+    };
+  }, [ctxMenu]);
+
+  const copyTextWithToast = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotifyRef.current(`Copied ${label}`);
+    } catch (err) {
+      onNotifyRef.current(`Copy failed: ${String(err)}`);
+    }
+  };
+
+  const handleCtxCopy = async () => {
+    const view = viewRef.current;
+    setCtxMenu(null);
+    if (!view) return;
+    const sel = view.state.selection.main;
+    const text = sel.empty
+      ? view.state.doc.lineAt(sel.head).text + "\n"
+      : view.state.sliceDoc(sel.from, sel.to);
+    await copyTextWithToast(text, sel.empty ? "line" : "selection");
+    view.focus();
+  };
+
+  const handleCtxCut = async () => {
+    const view = viewRef.current;
+    setCtxMenu(null);
+    if (!view) return;
+    const sel = view.state.selection.main;
+    if (sel.empty) {
+      const line = view.state.doc.lineAt(sel.head);
+      const from = line.from;
+      const to = line.to < view.state.doc.length ? line.to + 1 : line.to;
+      await copyTextWithToast(view.state.sliceDoc(from, to), "line");
+      view.dispatch({ changes: { from, to, insert: "" }, userEvent: "delete.cut" });
+    } else {
+      const text = view.state.sliceDoc(sel.from, sel.to);
+      await copyTextWithToast(text, "selection");
+      view.dispatch({ changes: { from: sel.from, to: sel.to, insert: "" }, userEvent: "delete.cut" });
+    }
+    view.focus();
+  };
+
+  const handleCtxPaste = async () => {
+    const view = viewRef.current;
+    setCtxMenu(null);
+    if (!view) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        const sel = view.state.selection.main;
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: text },
+          selection: { anchor: sel.from + text.length },
+          scrollIntoView: true,
+          userEvent: "input.paste",
+        });
+      }
+    } catch (err) {
+      onNotifyRef.current(`Paste failed: ${String(err)}`);
+    }
+    view.focus();
+  };
+
   const submitInline = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = inlineInput.trim();
@@ -1369,6 +1575,280 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         </form>
       )}
       <div className="cm-host" ref={containerRef} />
+
+      {ctxMenu && (() => {
+        const view = viewRef.current;
+        const blame = ctxMenu.blame;
+        const committedHash =
+          blame && blame.hash && blame.hash !== "uncommitted" ? blame.hash : null;
+        const committedFullHash = committedHash ? blame?.fullHash || committedHash : null;
+        const searchSeed = (ctxMenu.selectedText.trim().split(/\r?\n/)[0] || ctxMenu.word).trim();
+        const rangeLabel =
+          ctxMenu.startLine === ctxMenu.endLine
+            ? `L${ctxMenu.lineNo}`
+            : `L${ctxMenu.startLine}-L${ctxMenu.endLine}`;
+        const relFile = workspaceDir ? relativePathFrom(workspaceDir, filePath) : pathBasename(filePath);
+        const pathWithLine =
+          ctxMenu.startLine === ctxMenu.endLine
+            ? `${relFile}:${ctxMenu.lineNo}`
+            : `${relFile}:${ctxMenu.startLine}-${ctxMenu.endLine}`;
+
+        return (
+          <div
+            ref={ctxMenuRef}
+            className="context-menu editor-context-menu"
+            style={{ left: `${ctxMenuPos.left}px`, top: `${ctxMenuPos.top}px` }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {/* Code Navigation & AI */}
+            <button
+              type="button"
+              className="context-menu-item"
+              disabled={!ctxMenu.word || !view}
+              onClick={() => {
+                const pos = ctxMenu.pos;
+                setCtxMenu(null);
+                if (view) void triggerDefinitionAtPos(view, pos);
+              }}
+            >
+              <Code2 size={13} />
+              <span>
+                Go to Definition{ctxMenu.word ? ` (${ctxMenu.word.slice(0, 22)})` : ""}
+              </span>
+              <span className="context-menu-shortcut">F12</span>
+            </button>
+
+            {onFindInProject && (
+              <button
+                type="button"
+                className="context-menu-item"
+                disabled={!searchSeed}
+                onClick={() => {
+                  setCtxMenu(null);
+                  onFindInProject(searchSeed);
+                }}
+              >
+                <Search size={13} />
+                <span>
+                  Find in Project{searchSeed ? ` "${searchSeed.slice(0, 18)}"` : ""}
+                </span>
+                <span className="context-menu-shortcut">{MOD_SYMBOL}{SHIFT_SYMBOL}F</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setCtxMenu(null);
+                setInlineOpen(true);
+                setTimeout(() => inlineInputRef.current?.focus(), 15);
+              }}
+            >
+              <Sparkles size={13} />
+              <span>Ask AI / Inline Edit ({rangeLabel})</span>
+              <span className="context-menu-shortcut">{MOD_SYMBOL}I</span>
+            </button>
+
+            {onSendToChat && (
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  const s = ctxMenu.startLine;
+                  const e = ctxMenu.endLine;
+                  setCtxMenu(null);
+                  onSendToChat(filePath, s, e);
+                }}
+              >
+                <AtSign size={13} />
+                <span>Add to Agent Chat ({rangeLabel})</span>
+                <span className="context-menu-shortcut">{MOD_SYMBOL}L</span>
+              </button>
+            )}
+
+            <div className="context-menu-sep" />
+
+            {/* Git Blame & Diff Section */}
+            <div className="editor-ctx-blame-card">
+              <div className="editor-ctx-blame-top">
+                <GitCommitHorizontal size={12} />
+                {ctxMenu.blameLoading ? (
+                  <span className="editor-ctx-blame-muted">Loading git blame L{ctxMenu.lineNo}...</span>
+                ) : blame ? (
+                  <>
+                    <span className="editor-ctx-blame-hash">{blame.hash}</span>
+                    <span className="editor-ctx-blame-meta">
+                      {blame.author}
+                      {blame.date ? ` · ${blame.date}` : ""}
+                    </span>
+                  </>
+                ) : (
+                  <span className="editor-ctx-blame-muted">Not tracked in Git</span>
+                )}
+              </div>
+              {blame?.summary && (
+                <div className="editor-ctx-blame-summary" title={blame.summary}>
+                  {blame.summary}
+                </div>
+              )}
+            </div>
+
+            {ctxMenu.hasHunk && (
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  const pos = ctxMenu.pos;
+                  setCtxMenu(null);
+                  if (view) toggleGitPeekAtPos(view, pos);
+                }}
+              >
+                <Undo2 size={13} />
+                <span>Peek Inline Diff / Revert Hunk</span>
+              </button>
+            )}
+
+            {onShowFileDiff && (
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  onShowFileDiff(filePath);
+                }}
+              >
+                <GitCompare size={13} />
+                <span>Show Working Diff (File)</span>
+              </button>
+            )}
+
+            {onShowCommitDiff && committedHash && committedFullHash && (
+              <>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    const subtitle = `${blame?.author || ""}${blame?.date ? ` · ${blame.date}` : ""}${blame?.summary ? ` — ${blame.summary}` : ""}`;
+                    setCtxMenu(null);
+                    onShowCommitDiff(filePath, committedFullHash, {
+                      fileOnly: true,
+                      subtitle,
+                    });
+                  }}
+                >
+                  <History size={13} />
+                  <span>Show Commit Diff ({committedHash} · File)</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    const subtitle = `${blame?.author || ""}${blame?.date ? ` · ${blame.date}` : ""}${blame?.summary ? ` — ${blame.summary}` : ""}`;
+                    setCtxMenu(null);
+                    onShowCommitDiff(filePath, committedFullHash, {
+                      fileOnly: false,
+                      subtitle,
+                    });
+                  }}
+                >
+                  <GitCommitHorizontal size={13} />
+                  <span>Show Full Commit ({committedHash})</span>
+                </button>
+              </>
+            )}
+
+            {committedHash && (
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  const hashToCopy = committedHash;
+                  setCtxMenu(null);
+                  void copyTextWithToast(hashToCopy, `commit ${hashToCopy}`);
+                }}
+              >
+                <Copy size={13} />
+                <span>Copy Commit Hash ({committedHash})</span>
+              </button>
+            )}
+
+            {blame && (
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  const detail = `${blame.hash} • ${blame.author}${blame.date ? ` (${blame.date})` : ""}${blame.summary ? ` — ${blame.summary}` : ""}`;
+                  setCtxMenu(null);
+                  void copyTextWithToast(detail, "git blame info");
+                }}
+              >
+                <Copy size={13} />
+                <span>Copy Git Blame Info</span>
+              </button>
+            )}
+
+            <div className="context-menu-sep" />
+
+            {/* Standard Edit & Copy Actions */}
+            <button type="button" className="context-menu-item" onClick={() => void handleCtxCut()}>
+              <Scissors size={13} />
+              <span>Cut</span>
+              <span className="context-menu-shortcut">{MOD_SYMBOL}X</span>
+            </button>
+            <button type="button" className="context-menu-item" onClick={() => void handleCtxCopy()}>
+              <Copy size={13} />
+              <span>Copy</span>
+              <span className="context-menu-shortcut">{MOD_SYMBOL}C</span>
+            </button>
+            <button type="button" className="context-menu-item" onClick={() => void handleCtxPaste()}>
+              <ClipboardPaste size={13} />
+              <span>Paste</span>
+              <span className="context-menu-shortcut">{MOD_SYMBOL}V</span>
+            </button>
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setCtxMenu(null);
+                if (view) {
+                  toggleComment(view);
+                  view.focus();
+                }
+              }}
+            >
+              <Code2 size={13} />
+              <span>Toggle Comment</span>
+              <span className="context-menu-shortcut">{MOD_SYMBOL}/</span>
+            </button>
+
+            <div className="context-menu-sep" />
+
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setCtxMenu(null);
+                void copyTextWithToast(pathWithLine, pathWithLine);
+              }}
+            >
+              <FileCode2 size={13} />
+              <span>Copy Relative Path:{ctxMenu.lineNo}</span>
+            </button>
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setCtxMenu(null);
+                void copyTextWithToast(filePath, "absolute path");
+              }}
+            >
+              <Copy size={13} />
+              <span>Copy Absolute Path</span>
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 };

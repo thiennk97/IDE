@@ -54,6 +54,7 @@ import {
   gitFileDiff,
   gitFileGutter,
   gitLineBlame,
+  gitShowCommitDiff,
   listWorkspaceFiles,
   lspDidChange,
   lspDidOpen,
@@ -252,6 +253,9 @@ interface DiffViewState {
   absPath: string;
   staged: boolean;
   diffText: string;
+  badgeLabel?: string;
+  subtitle?: string;
+  commitHash?: string;
 }
 
 interface FindResultsTabState {
@@ -445,6 +449,10 @@ export default function App() {
   const [searchFocusSeq, setSearchFocusSeq] = useState(0);
   const [searchPresetWhere, setSearchPresetWhere] = useState<{
     glob: string;
+    seq: number;
+  } | null>(null);
+  const [searchPresetQuery, setSearchPresetQuery] = useState<{
+    query: string;
     seq: number;
   } | null>(null);
   const [treeRefreshSeq, setTreeRefreshSeq] = useState(0);
@@ -1833,6 +1841,79 @@ export default function App() {
     }
   };
 
+  const handleEditorShowFileDiff = useCallback(
+    async (absPath: string) => {
+      const ownerRoot = projectsRef.current.find((p) => isSubpathOf(absPath, p)) || workspaceDirRef.current;
+      if (!ownerRoot) return;
+      const relPath = relativePathFrom(ownerRoot, absPath);
+      try {
+        const diffText = await gitFileDiff(ownerRoot, relPath, false);
+        if (!diffText.trim()) {
+          showToast("File chưa có thay đổi nào so với HEAD");
+          return;
+        }
+        setShowingFindResults(false);
+        setDiffView({ relPath, absPath, staged: false, diffText });
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const handleEditorShowCommitDiff = useCallback(
+    async (
+      absPath: string,
+      commitHash: string,
+      opts?: { fileOnly?: boolean; subtitle?: string }
+    ) => {
+      const ownerRoot = projectsRef.current.find((p) => isSubpathOf(absPath, p)) || workspaceDirRef.current;
+      if (!ownerRoot) return;
+      const relPath = relativePathFrom(ownerRoot, absPath);
+      const shortHash = commitHash.slice(0, 7);
+      try {
+        const diffText = await gitShowCommitDiff(
+          ownerRoot,
+          commitHash,
+          opts?.fileOnly ? absPath : undefined
+        );
+        setShowingFindResults(false);
+        setDiffView({
+          relPath: opts?.fileOnly ? relPath : `${pathBasename(ownerRoot)} (Full Commit)`,
+          absPath,
+          staged: false,
+          diffText,
+          badgeLabel: `COMMIT ${shortHash}`,
+          subtitle: opts?.subtitle,
+          commitHash,
+        });
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const handleEditorSendToChat = useCallback(
+    (targetPath: string, startLine: number, endLine: number) => {
+      setShowRight(true);
+      const lineRange = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+      setQueuedContextRef({
+        id: `ref-${Date.now()}`,
+        path: targetPath,
+        lineRange,
+        seq: Date.now(),
+      });
+    },
+    []
+  );
+
+  const handleEditorFindInProject = useCallback((queryText: string) => {
+    setShowLeft(true);
+    setLeftTab("search");
+    setSearchPresetQuery({ query: queryText, seq: Date.now() });
+  }, []);
+
   const openFindResultsTab = useCallback(
     async (opts: Omit<SearchOptions, "root">) => {
       if (!workspaceDir) return;
@@ -2900,6 +2981,7 @@ export default function App() {
                   rootPath={workspaceDir}
                   focusTrigger={searchFocusSeq}
                   presetWhere={searchPresetWhere}
+                  presetQuery={searchPresetQuery}
                   onSelectMatch={(p, line) => openFile(p, line)}
                   onOpenFindResultsTab={openFindResultsTab}
                 />
@@ -3090,6 +3172,9 @@ export default function App() {
                 absPath={diffView.absPath}
                 staged={diffView.staged}
                 diffText={diffView.diffText}
+                badgeLabel={diffView.badgeLabel}
+                subtitle={diffView.subtitle}
+                commitHash={diffView.commitHash}
                 onOpenFile={(p) => openFile(p)}
                 onClose={() => setDiffView(null)}
               />
@@ -3163,6 +3248,10 @@ export default function App() {
                       onNavigateToLocation={stableOpenFileFromAgent}
                       onShowDefinitions={handleShowDefinitions}
                       onNotify={showToast}
+                      onSendToChat={handleEditorSendToChat}
+                      onFindInProject={handleEditorFindInProject}
+                      onShowFileDiff={handleEditorShowFileDiff}
+                      onShowCommitDiff={handleEditorShowCommitDiff}
                     />
                   </div>
                   {splitTab && (
@@ -3214,6 +3303,10 @@ export default function App() {
                           onNavigateToLocation={stableOpenFileFromAgent}
                           onShowDefinitions={handleShowDefinitions}
                           onNotify={showToast}
+                          onSendToChat={handleEditorSendToChat}
+                          onFindInProject={handleEditorFindInProject}
+                          onShowFileDiff={handleEditorShowFileDiff}
+                          onShowCommitDiff={handleEditorShowCommitDiff}
                         />
                       </div>
                     </div>

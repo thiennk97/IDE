@@ -53,6 +53,7 @@ pub struct GitLineHunk {
 #[serde(rename_all = "camelCase")]
 pub struct GitBlameInfo {
     pub hash: String,
+    pub full_hash: String,
     pub author: String,
     pub date: String,
     pub summary: String,
@@ -594,8 +595,20 @@ pub async fn git_line_blame(
         return Ok(None);
     }
     tokio::task::spawn_blocking(move || {
+        // Resolve the actual owning git repo from the file's directory so multi-project files work too
+        let file_dir = Path::new(&abs_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&root);
+        let repo_root = run_git(file_dir, &["rev-parse", "--show-toplevel"])
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| root.clone());
+
         let range = format!("{},{}", line, line);
-        let output = new_git_command(&root)
+        let output = new_git_command(&repo_root)
             .args(["blame", "-L", &range, "--porcelain", "--", &abs_path])
             .output()
             .map_err(|e| format!("git blame failed: {}", e))?;
@@ -614,6 +627,7 @@ pub async fn git_line_blame(
         if hash_full.starts_with("00000000") {
             return Ok(Some(GitBlameInfo {
                 hash: "uncommitted".to_string(),
+                full_hash: String::new(),
                 author: "You".to_string(),
                 date: "Not committed yet".to_string(),
                 summary: String::new(),
@@ -636,6 +650,7 @@ pub async fn git_line_blame(
 
         Ok(Some(GitBlameInfo {
             hash: hash_full.chars().take(7).collect(),
+            full_hash: hash_full.to_string(),
             author,
             date: if author_time > 0 {
                 format_unix_date(author_time)
@@ -647,6 +662,59 @@ pub async fn git_line_blame(
     })
     .await
     .map_err(|e| format!("git_line_blame task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn git_show_commit_diff(
+    root: String,
+    commit_hash: String,
+    abs_path: Option<String>,
+) -> Result<String, String> {
+    let hash = commit_hash.trim().to_string();
+    if hash.is_empty() || hash == "uncommitted" {
+        return Err("Invalid commit hash".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let probe_dir = abs_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent())
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&root);
+        let repo_root = run_git(probe_dir, &["rev-parse", "--show-toplevel"])
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| root.clone());
+
+        let mut args: Vec<String> = vec![
+            "show".to_string(),
+            "--no-color".to_string(),
+            "--stat".to_string(),
+            "--patch".to_string(),
+            hash,
+        ];
+        if let Some(p) = abs_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let rel = Path::new(p)
+                .strip_prefix(&repo_root)
+                .map(|r| r.to_string_lossy().to_string())
+                .unwrap_or_else(|_| p.to_string());
+            args.push("--".to_string());
+            args.push(rel);
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (mut stdout, truncated, ok) =
+            run_git_capped_stdout(&repo_root, &arg_refs, MAX_DIFF_BYTES)?;
+        if !ok {
+            return Err("Could not load commit diff from git".to_string());
+        }
+        if truncated {
+            stdout.push_str("\n\n... [Diff truncated at 2 MB for performance] ...\n");
+        }
+        Ok(stdout)
+    })
+    .await
+    .map_err(|e| format!("git_show_commit_diff task failed: {}", e))?
 }
 
 /// Captures a snapshot of the entire working tree (tracked + non-ignored untracked files)

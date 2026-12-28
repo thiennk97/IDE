@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { FileCode2, X } from "lucide-react";
+import { Check, Copy, FileCode2, X } from "lucide-react";
 
 interface DiffViewerProps {
   relPath: string;
   absPath: string;
   staged: boolean;
   diffText: string;
+  badgeLabel?: string;
+  subtitle?: string;
+  commitHash?: string;
   onOpenFile: (absPath: string) => void;
   onClose: () => void;
 }
@@ -19,9 +22,13 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
   absPath,
   staged,
   diffText,
+  badgeLabel,
+  subtitle,
+  commitHash,
   onOpenFile,
   onClose,
 }) => {
+  const [copiedHash, setCopiedHash] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -91,12 +98,32 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
     <div className="diff-viewer">
       <div className="diff-header">
         <div className="diff-title">
-          <span className={`diff-pill ${staged ? "staged" : "working"}`}>
-            {staged ? "STAGED DIFF" : "WORKING DIFF"}
+          <span className={`diff-pill ${commitHash ? "commit" : staged ? "staged" : "working"}`}>
+            {badgeLabel || (staged ? "STAGED DIFF" : "WORKING DIFF")}
           </span>
           <span className="diff-path">{relPath}</span>
+          {subtitle && (
+            <span className="diff-subtitle" title={subtitle}>
+              {subtitle}
+            </span>
+          )}
         </div>
         <div className="diff-actions">
+          {commitHash && (
+            <button
+              className="topbar-btn"
+              onClick={() => {
+                void navigator.clipboard.writeText(commitHash).then(() => {
+                  setCopiedHash(true);
+                  window.setTimeout(() => setCopiedHash(false), 1500);
+                });
+              }}
+              title={`Copy commit ${commitHash}`}
+            >
+              {copiedHash ? <Check size={12} /> : <Copy size={12} />}
+              <span>{copiedHash ? "Copied" : commitHash.slice(0, 7)}</span>
+            </button>
+          )}
           <button className="topbar-btn" onClick={() => onOpenFile(absPath)}>
             <FileCode2 size={13} />
             <span>Open File</span>

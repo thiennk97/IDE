@@ -27,7 +27,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Hiện tin nhắn chat ngay lập tức (0ms) + tự cuộn xuống khi gửi, và tăng tốc chụp checkpoint Rollback lên ~50x bằng cách kế thừa .git/index."
+          BODY="MatchBoxIDE ${TAG} — Thêm Right-Click Context Menu cho Editor: Go to Definition, Find in Project, Ask AI / Add to Chat, live Git Blame theo dòng, Show Working/Commit Diff, Copy Commit Hash & Copy Relative Path:Line."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

@@ -157,6 +157,7 @@ pub fn run() {
             git_ops::git_commit,
             git_ops::git_file_gutter,
             git_ops::git_line_blame,
+            git_ops::git_show_commit_diff,
             git_ops::git_create_checkpoints,
             git_ops::git_checkpoint_diff,
             git_ops::git_restore_checkpoints,
