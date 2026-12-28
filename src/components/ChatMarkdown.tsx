@@ -22,6 +22,13 @@ const CODE_TOKEN_REGEX =
 const INLINE_MD_SOURCE =
   "(\\[[^\\]]+\\]\\([^)]+\\)|`[^`]+`|\\*\\*[^*]+\\*\\*|~~[^~]+~~|\\*[^*\\n]+\\*|@\\[[^\\]]+\\])";
 
+// Hoisted per-recursion-depth RegExp instances so renderInline never allocates a new RegExp per line.
+const INLINE_MD_REGEX_BY_DEPTH = [
+  new RegExp(INLINE_MD_SOURCE, "g"),
+  new RegExp(INLINE_MD_SOURCE, "g"),
+  new RegExp(INLINE_MD_SOURCE, "g"),
+];
+
 const HASH_COMMENT_LANGS = new Set([
   "ruby",
   "rb",
@@ -118,6 +125,10 @@ function highlightCodeLine(line: string, langLower: string): React.ReactNode {
   return parts.length > 0 ? parts : " ";
 }
 
+const CodeLine: React.FC<{ line: string; langLower: string }> = React.memo(({ line, langLower }) => (
+  <div className="md-code-line">{highlightCodeLine(line, langLower)}</div>
+));
+
 const CodeBlock: React.FC<{ lang: string; code: string }> = React.memo(({ lang, code }) => {
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -132,16 +143,14 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = React.memo(({ lang, 
     };
   }, []);
 
-  // Memoize highlighted code lines so clicking "Copy" is O(1) and never re-tokenizes code
-  const renderedLines = useMemo(() => {
-    const lower = displayLang.toLowerCase();
-    const lines = trimmedCode.split("\n");
-    return lines.map((ln, idx) => (
-      <div key={idx} className="md-code-line">
-        {highlightCodeLine(ln, lower)}
-      </div>
-    ));
-  }, [trimmedCode, displayLang]);
+  // Split into memoized CodeLine rows so streaming appends only tokenize the newly updated tail line
+  // and clicking "Copy" is O(1).
+  const lowerLang = displayLang.toLowerCase();
+  const lines = useMemo(() => trimmedCode.split("\n"), [trimmedCode]);
+  const renderedLines = useMemo(
+    () => lines.map((ln, idx) => <CodeLine key={idx} line={ln} langLower={lowerLang} />),
+    [lines, lowerLang]
+  );
 
   const handleCopy = async () => {
     try {
@@ -181,8 +190,9 @@ function renderInline(
   onOpenFile: (absPath: string, line?: number) => void,
   depth = 0
 ): React.ReactNode[] {
-  // Note: recursive call inside **bold** needs its own RegExp instance (only for bold nesting)
-  const inlineRegex = new RegExp(INLINE_MD_SOURCE, "g");
+  const inlineRegex =
+    INLINE_MD_REGEX_BY_DEPTH[depth] ?? new RegExp(INLINE_MD_SOURCE, "g");
+  inlineRegex.lastIndex = 0;
 
   const nodes: React.ReactNode[] = [];
   let lastIdx = 0;

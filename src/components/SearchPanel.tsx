@@ -20,7 +20,7 @@ interface SearchPanelProps {
   onOpenFindResultsTab: (opts: Omit<SearchOptions, "root">) => void;
 }
 
-export const SearchPanel: React.FC<SearchPanelProps> = ({
+export const SearchPanel: React.FC<SearchPanelProps> = React.memo(({
   rootPath,
   focusTrigger,
   presetWhere,
@@ -242,10 +242,7 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
                   >
                     <span className="search-line-badge">{ln.line}</span>
                     <span className="search-row-text">
-                      {renderHighlightedLine({
-                        ...ln,
-                        text: ln.text,
-                      })}
+                      {renderHighlightedLine(ln)}
                     </span>
                   </div>
                 ))}
@@ -255,4 +252,4 @@ export const SearchPanel: React.FC<SearchPanelProps> = ({
       </div>
     </div>
   );
-};
+});

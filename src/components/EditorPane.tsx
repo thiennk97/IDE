@@ -737,7 +737,7 @@ interface EditorContextMenuState {
   blame: GitBlameInfo | null;
 }
 
-export const EditorPane: React.FC<EditorPaneProps> = ({
+export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   workspaceDir,
   filePath,
   content,
@@ -1502,27 +1502,33 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     });
   }, [wordWrap]);
 
-  // Sync formatted buffer back into CodeMirror on save (e.g. EOF newline / trim trailing spaces) without resetting cursor
+  // Sync formatted buffer back into CodeMirror on save (e.g. EOF newline / trim trailing spaces) without resetting cursor.
+  // Track content in a ref and guard by lastSyncedSeqRef so normal keystrokes never trigger a redundant full doc.toString() compare.
+  const latestContentPropRef = useRef(content);
+  latestContentPropRef.current = content;
+  const lastSyncedSeqRef = useRef(0);
   useEffect(() => {
-    if (!contentSyncSeq) return;
+    if (!contentSyncSeq || contentSyncSeq === lastSyncedSeqRef.current) return;
+    lastSyncedSeqRef.current = contentSyncSeq;
     const view = viewRef.current;
     if (!view) return;
+    const nextContent = latestContentPropRef.current;
     const curDoc = view.state.doc.toString();
-    if (curDoc === content) return;
-    if (content === `${curDoc}\n`) {
+    if (curDoc === nextContent) return;
+    if (nextContent === `${curDoc}\n`) {
       view.dispatch({
         changes: { from: view.state.doc.length, to: view.state.doc.length, insert: "\n" },
       });
       return;
     }
     const sel = view.state.selection.main;
-    const anchor = Math.min(sel.anchor, content.length);
-    const head = Math.min(sel.head, content.length);
+    const anchor = Math.min(sel.anchor, nextContent.length);
+    const head = Math.min(sel.head, nextContent.length);
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: content },
+      changes: { from: 0, to: view.state.doc.length, insert: nextContent },
       selection: { anchor, head },
     });
-  }, [contentSyncSeq, content]);
+  }, [contentSyncSeq]);
 
   // Apply Git gutter hunks
   useEffect(() => {
@@ -2036,4 +2042,4 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       })()}
     </div>
   );
-};
+});

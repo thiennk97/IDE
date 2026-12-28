@@ -303,6 +303,57 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
+/// Cancel-safe variant of `read_bounded_line` safe for use inside `tokio::select!`.
+///
+/// `buf` and `total_read` preserve partially consumed bytes across cancellation so a
+/// timer branch firing mid-line never truncates or drops bytes. Once a full line
+/// (or EOF) completes, `buf` is reset (shrinking oversized buffers > 64 KB back to
+/// 4 KB to avoid sticky high-water-mark RAM retention) and `*total_read` is zeroed.
+pub async fn read_bounded_line_resumable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    total_read: &mut usize,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if *total_read == 0 && buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            *total_read += nl_pos + 1;
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(available.len());
+                buf.extend_from_slice(&available[..take]);
+            }
+            let len = available.len();
+            *total_read += len;
+            reader.consume(len);
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let line = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    if buf.capacity() > 64 * 1024 {
+        buf.shrink_to(4096);
+    }
+    *total_read = 0;
+    Ok(Some(line))
+}
+
 #[derive(Default)]
 pub struct DepsState {
     pub installing: AtomicBool,

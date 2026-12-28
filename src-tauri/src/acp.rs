@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -202,9 +202,36 @@ impl AgyWorker {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut line_buf = Vec::with_capacity(4096);
-            while let Ok(Some(line)) =
-                crate::deps::read_bounded_line(&mut reader, &mut line_buf, MAX_ACP_LINE_BYTES).await
-            {
+            let mut line_total_read = 0usize;
+            let mut coalescer = StreamDeltaCoalescer::new(reader_app.clone());
+            loop {
+                let maybe_line = if let Some(deadline) = coalescer.flush_deadline() {
+                    tokio::select! {
+                        biased;
+                        res = crate::deps::read_bounded_line_resumable(
+                            &mut reader,
+                            &mut line_buf,
+                            &mut line_total_read,
+                            MAX_ACP_LINE_BYTES,
+                        ) => res,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            coalescer.flush();
+                            continue;
+                        }
+                    }
+                } else {
+                    crate::deps::read_bounded_line_resumable(
+                        &mut reader,
+                        &mut line_buf,
+                        &mut line_total_read,
+                        MAX_ACP_LINE_BYTES,
+                    )
+                    .await
+                };
+
+                let Ok(Some(line)) = maybe_line else {
+                    break;
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -218,6 +245,7 @@ impl AgyWorker {
 
                 match (has_method, raw_id) {
                     (None, Some(_)) => {
+                        coalescer.flush();
                         if let Some(id) = num_id {
                             let tx = {
                                 let mut map = reader_pending.lock().await;
@@ -230,10 +258,17 @@ impl AgyWorker {
                     }
                     (Some("session/update"), _) => {
                         if let Some(params) = msg.get("params") {
-                            let _ = reader_app.emit("acp-update", params);
+                            if let Some((sid, kind, text)) = extract_coalesceable_acp_delta(params)
+                            {
+                                coalescer.push(sid, kind, text);
+                            } else {
+                                coalescer.flush();
+                                let _ = reader_app.emit("acp-update", params);
+                            }
                         }
                     }
                     (Some("session/request_permission"), Some(req_id)) => {
+                        coalescer.flush();
                         let option_id = msg["params"]["options"]
                             .as_array()
                             .and_then(|opts| {
@@ -271,6 +306,7 @@ impl AgyWorker {
                         });
                     }
                     (Some(unknown_method), Some(req_id)) => {
+                        coalescer.flush();
                         let resp = json!({
                             "jsonrpc": "2.0",
                             "id": req_id.clone(),
@@ -287,6 +323,7 @@ impl AgyWorker {
                     _ => {}
                 }
             }
+            coalescer.flush();
             // Mark worker closed & unblock all pending callers immediately
             let was_closed = reader_closed.swap(true, Ordering::SeqCst);
             {
@@ -1019,58 +1056,151 @@ fn read_bounded_line_sync<R: std::io::BufRead>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
-struct StreamDeltaCoalescer {
-    app: AppHandle,
+const STREAM_COALESCE_WINDOW: Duration = Duration::from_millis(24);
+const STREAM_COALESCE_MAX_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoalescedDelta {
+    session_id: String,
+    kind: &'static str,
+    text: String,
+}
+
+struct DeltaCoalescerCore {
     session_id: String,
     kind: &'static str,
     buf: String,
-    last_flush: Instant,
+    first_buffered_at: Option<tokio::time::Instant>,
+}
+
+impl DeltaCoalescerCore {
+    fn new() -> Self {
+        Self {
+            session_id: String::new(),
+            kind: "",
+            buf: String::new(),
+            first_buffered_at: None,
+        }
+    }
+
+    fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.first_buffered_at.map(|t| t + STREAM_COALESCE_WINDOW)
+    }
+
+    fn push(&mut self, session_id: &str, kind: &'static str, text: &str) -> Vec<CoalescedDelta> {
+        let mut emitted = Vec::new();
+        if text.is_empty() {
+            return emitted;
+        }
+        if !self.buf.is_empty() && (self.session_id != session_id || self.kind != kind) {
+            if let Some(d) = self.take_flush() {
+                emitted.push(d);
+            }
+        }
+        if self.buf.is_empty() {
+            self.session_id.clear();
+            self.session_id.push_str(session_id);
+            self.kind = kind;
+            self.first_buffered_at = Some(tokio::time::Instant::now());
+        }
+        self.buf.push_str(text);
+        let expired = self
+            .first_buffered_at
+            .map(|t| t.elapsed() >= STREAM_COALESCE_WINDOW)
+            .unwrap_or(false);
+        if self.buf.len() >= STREAM_COALESCE_MAX_BYTES || expired {
+            if let Some(d) = self.take_flush() {
+                emitted.push(d);
+            }
+        }
+        emitted
+    }
+
+    fn take_flush(&mut self) -> Option<CoalescedDelta> {
+        if self.buf.is_empty() {
+            self.first_buffered_at = None;
+            return None;
+        }
+        let text = std::mem::take(&mut self.buf);
+        self.first_buffered_at = None;
+        Some(CoalescedDelta {
+            session_id: self.session_id.clone(),
+            kind: self.kind,
+            text,
+        })
+    }
+}
+
+/// Returns `Some((session_id, kind, text))` only when `params` is a pure text/thought delta
+/// with no extra fields, guaranteeing coalescing never drops or alters any ACP metadata.
+fn extract_coalesceable_acp_delta(params: &Value) -> Option<(&str, &'static str, &str)> {
+    let params_obj = params.as_object()?;
+    if params_obj.len() != 2 {
+        return None;
+    }
+    let sid = params_obj.get("sessionId")?.as_str()?;
+    let upd_obj = params_obj.get("update")?.as_object()?;
+    if upd_obj.len() != 2 {
+        return None;
+    }
+    let kind: &'static str = match upd_obj.get("sessionUpdate")?.as_str()? {
+        "agent_message_chunk" => "agent_message_chunk",
+        "agent_thought_chunk" => "agent_thought_chunk",
+        _ => return None,
+    };
+    let content_obj = upd_obj.get("content")?.as_object()?;
+    let text = content_obj.get("text")?.as_str()?;
+    if text.is_empty() {
+        return None;
+    }
+    if content_obj.len() == 2 {
+        if content_obj.get("type").and_then(|v| v.as_str()) != Some("text") {
+            return None;
+        }
+    } else if content_obj.len() != 1 {
+        return None;
+    }
+    Some((sid, kind, text))
+}
+
+struct StreamDeltaCoalescer {
+    app: AppHandle,
+    core: DeltaCoalescerCore,
 }
 
 impl StreamDeltaCoalescer {
     fn new(app: AppHandle) -> Self {
         Self {
             app,
-            session_id: String::new(),
-            kind: "",
-            buf: String::new(),
-            last_flush: Instant::now(),
+            core: DeltaCoalescerCore::new(),
         }
     }
 
+    fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.core.flush_deadline()
+    }
+
+    fn emit_delta(&self, d: CoalescedDelta) {
+        emit_acp_chunk(
+            &self.app,
+            &d.session_id,
+            json!({
+                "sessionUpdate": d.kind,
+                "content": { "type": "text", "text": d.text }
+            }),
+        );
+    }
+
     fn push(&mut self, session_id: &str, kind: &'static str, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.buf.is_empty() && (self.session_id != session_id || self.kind != kind) {
-            self.flush();
-        }
-        if self.buf.is_empty() {
-            self.session_id.clear();
-            self.session_id.push_str(session_id);
-            self.kind = kind;
-            self.last_flush = Instant::now();
-        }
-        self.buf.push_str(text);
-        if self.buf.len() >= 4096 || self.last_flush.elapsed() >= Duration::from_millis(24) {
-            self.flush();
+        for d in self.core.push(session_id, kind, text) {
+            self.emit_delta(d);
         }
     }
 
     fn flush(&mut self) {
-        if self.buf.is_empty() {
-            return;
+        if let Some(d) = self.core.take_flush() {
+            self.emit_delta(d);
         }
-        let text = std::mem::take(&mut self.buf);
-        emit_acp_chunk(
-            &self.app,
-            &self.session_id,
-            json!({
-                "sessionUpdate": self.kind,
-                "content": { "type": "text", "text": text }
-            }),
-        );
-        self.last_flush = Instant::now();
     }
 }
 
@@ -2084,10 +2214,36 @@ async fn start_codex_app_server(
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut line_buf = Vec::with_capacity(4096);
+        let mut line_total_read = 0usize;
         let mut coalescer = StreamDeltaCoalescer::new(reader_app.clone());
-        while let Ok(Some(line)) =
-            crate::deps::read_bounded_line(&mut reader, &mut line_buf, MAX_ACP_LINE_BYTES).await
-        {
+        loop {
+            let maybe_line = if let Some(deadline) = coalescer.flush_deadline() {
+                tokio::select! {
+                    biased;
+                    res = crate::deps::read_bounded_line_resumable(
+                        &mut reader,
+                        &mut line_buf,
+                        &mut line_total_read,
+                        MAX_ACP_LINE_BYTES,
+                    ) => res,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        coalescer.flush();
+                        continue;
+                    }
+                }
+            } else {
+                crate::deps::read_bounded_line_resumable(
+                    &mut reader,
+                    &mut line_buf,
+                    &mut line_total_read,
+                    MAX_ACP_LINE_BYTES,
+                )
+                .await
+            };
+
+            let Ok(Some(line)) = maybe_line else {
+                break;
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -2102,6 +2258,7 @@ async fn start_codex_app_server(
             match (method, raw_id) {
                 // Response to our request
                 (None, Some(_)) => {
+                    coalescer.flush();
                     if let Some(id) = num_id {
                         let tx = {
                             let mut map = reader_pending.lock().await;
@@ -4149,9 +4306,35 @@ pub async fn acp_prompt(
             if let Some(out) = stdout {
                 let mut reader = BufReader::new(out);
                 let mut buf = Vec::with_capacity(4096);
-                while let Ok(Some(line)) =
-                    crate::deps::read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES).await
-                {
+                let mut total_read = 0usize;
+                loop {
+                    let maybe_line = if let Some(deadline) = coalescer.flush_deadline() {
+                        tokio::select! {
+                            biased;
+                            res = crate::deps::read_bounded_line_resumable(
+                                &mut reader,
+                                &mut buf,
+                                &mut total_read,
+                                MAX_ACP_LINE_BYTES,
+                            ) => res,
+                            _ = tokio::time::sleep_until(deadline) => {
+                                coalescer.flush();
+                                continue;
+                            }
+                        }
+                    } else {
+                        crate::deps::read_bounded_line_resumable(
+                            &mut reader,
+                            &mut buf,
+                            &mut total_read,
+                            MAX_ACP_LINE_BYTES,
+                        )
+                        .await
+                    };
+
+                    let Ok(Some(line)) = maybe_line else {
+                        break;
+                    };
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -5379,4 +5562,165 @@ pub async fn acp_fetch_quota(
         description,
         groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn coalescer_merges_same_session_and_kind_and_flushes_on_switch() {
+        let mut c = DeltaCoalescerCore::new();
+        assert!(c.flush_deadline().is_none());
+
+        assert!(c.push("s1", "agent_message_chunk", "Hello ").is_empty());
+        assert!(c.flush_deadline().is_some());
+        assert!(c.push("s1", "agent_message_chunk", "world").is_empty());
+
+        // Switching kind flushes previous chunk in order
+        let out = c.push("s1", "agent_thought_chunk", "thinking...");
+        assert_eq!(
+            out,
+            vec![CoalescedDelta {
+                session_id: "s1".into(),
+                kind: "agent_message_chunk",
+                text: "Hello world".into(),
+            }]
+        );
+
+        // Switching session flushes previous chunk in order
+        let out2 = c.push("s2", "agent_message_chunk", "other");
+        assert_eq!(
+            out2,
+            vec![CoalescedDelta {
+                session_id: "s1".into(),
+                kind: "agent_thought_chunk",
+                text: "thinking...".into(),
+            }]
+        );
+
+        assert_eq!(
+            c.take_flush(),
+            Some(CoalescedDelta {
+                session_id: "s2".into(),
+                kind: "agent_message_chunk",
+                text: "other".into(),
+            })
+        );
+        assert!(c.flush_deadline().is_none());
+        assert!(c.take_flush().is_none());
+    }
+
+    #[test]
+    fn coalescer_flushes_immediately_at_byte_cap() {
+        let mut c = DeltaCoalescerCore::new();
+        let big = "a".repeat(STREAM_COALESCE_MAX_BYTES);
+        let out = c.push("s1", "agent_message_chunk", &big);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text.len(), STREAM_COALESCE_MAX_BYTES);
+        assert!(c.flush_deadline().is_none());
+    }
+
+    #[test]
+    fn extract_coalesceable_delta_preserves_non_standard_events() {
+        let std_msg = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hi" }
+            }
+        });
+        assert_eq!(
+            extract_coalesceable_acp_delta(&std_msg),
+            Some(("s1", "agent_message_chunk", "hi"))
+        );
+
+        // Extra metadata must NOT be coalesced (forwarded verbatim)
+        let extra = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hi", "annotations": [] }
+            }
+        });
+        assert_eq!(extract_coalesceable_acp_delta(&extra), None);
+
+        // Tool call must NOT be coalesced
+        let tool = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t1",
+                "title": "Read file"
+            }
+        });
+        assert_eq!(extract_coalesceable_acp_delta(&tool), None);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_resumable_survives_cancellation_and_shrinks() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            // Send first half of a large line, pause so select timer fires, then finish line
+            let part1 = "x".repeat(40_000);
+            let part2 = "y".repeat(40_000);
+            tx.write_all(part1.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tx.write_all(part2.as_bytes()).await.unwrap();
+            tx.write_all(b"\nsecond\r\n").await.unwrap();
+            tx.shutdown().await.unwrap();
+        });
+
+        let mut reader = BufReader::new(rx);
+        let mut buf = Vec::with_capacity(4096);
+        let mut total_read = 0usize;
+        let mut timer_fired = false;
+
+        let line1 = loop {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+            tokio::select! {
+                biased;
+                res = crate::deps::read_bounded_line_resumable(
+                    &mut reader,
+                    &mut buf,
+                    &mut total_read,
+                    MAX_ACP_LINE_BYTES,
+                ) => {
+                    break res.unwrap().unwrap();
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    timer_fired = true;
+                }
+            }
+        };
+
+        assert!(timer_fired, "select timer should have interrupted mid-line");
+        assert_eq!(line1.len(), 80_000);
+        assert!(line1.starts_with("xxxx"));
+        assert!(line1.ends_with("yyyy"));
+        // Buffer must have shrunk from >64KB back down to <= 4KB
+        assert!(buf.capacity() <= 8192, "capacity stayed high: {}", buf.capacity());
+
+        let line2 = crate::deps::read_bounded_line_resumable(
+            &mut reader,
+            &mut buf,
+            &mut total_read,
+            MAX_ACP_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(line2.as_deref(), Some("second"));
+
+        let eof = crate::deps::read_bounded_line_resumable(
+            &mut reader,
+            &mut buf,
+            &mut total_read,
+            MAX_ACP_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(eof, None);
+        writer.await.unwrap();
+    }
 }

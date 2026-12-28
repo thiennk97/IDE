@@ -13,7 +13,7 @@ interface FileTreeProps {
   activeFilePath: string | null;
   gitFileMap: Record<string, GitDecorStatus>;
   gitDirtyDirs: Set<string>;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (path: string, rootPath?: string) => void;
   onContextMenuEntry: (e: React.MouseEvent, entry: FileEntry, rootPath: string) => void;
   refreshTrigger: number;
 }
@@ -25,7 +25,7 @@ interface TreeNodeProps {
   activeFilePath: string | null;
   gitFileMap: Record<string, GitDecorStatus>;
   gitDirtyDirs: Set<string>;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (path: string, rootPath?: string) => void;
   onContextMenuEntry: (e: React.MouseEvent, entry: FileEntry, rootPath: string) => void;
   refreshTrigger: number;
 }
@@ -127,7 +127,7 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
 
     const toggleDir = async () => {
       if (!entry.isDir) {
-        onSelectFile(entry.path);
+        onSelectFile(entry.path, rootPath);
         return;
       }
       const next = !expanded;

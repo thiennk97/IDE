@@ -854,7 +854,7 @@ function createEmptyThread(
   };
 }
 
-export const AgentPanel: React.FC<AgentPanelProps> = ({
+export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   workspaceDir,
   openProjects = [],
   provider,
@@ -970,7 +970,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const pendingDeltasRef = useRef<
     Record<string, Record<string, { text: string; thoughts: string }>>
   >({});
-  const deltaFlushRafRef = useRef<number | null>(null);
+  const deltaFlushTimerRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const scrollNowRaf1Ref = useRef<number | null>(null);
   const scrollNowRaf2Ref = useRef<number | null>(null);
@@ -1037,9 +1037,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, []);
 
   const flushPendingDeltas = useCallback(() => {
-    if (deltaFlushRafRef.current !== null) {
-      cancelAnimationFrame(deltaFlushRafRef.current);
-      deltaFlushRafRef.current = null;
+    if (deltaFlushTimerRef.current !== null) {
+      window.clearTimeout(deltaFlushTimerRef.current);
+      deltaFlushTimerRef.current = null;
     }
     const batch = pendingDeltasRef.current;
     const sids = Object.keys(batch);
@@ -1073,12 +1073,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     });
   }, []);
 
+  // Coalesce streaming text/thought deltas at ~20Hz (50ms) instead of 60Hz rAF so React
+  // reconciliation and Markdown parsing stay smooth on long threads without sacrificing responsiveness.
   const scheduleDeltaFlush = useCallback(() => {
-    if (deltaFlushRafRef.current !== null) return;
-    deltaFlushRafRef.current = requestAnimationFrame(() => {
-      deltaFlushRafRef.current = null;
+    if (deltaFlushTimerRef.current !== null) return;
+    deltaFlushTimerRef.current = window.setTimeout(() => {
+      deltaFlushTimerRef.current = null;
       flushPendingDeltas();
-    });
+    }, 50);
   }, [flushPendingDeltas]);
 
   const handleToggleThought = useCallback((msgId: string) => {
@@ -1953,9 +1955,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       disposed = true;
       unlistenUpdate?.();
       unlistenDisconnect?.();
-      if (deltaFlushRafRef.current !== null) {
-        cancelAnimationFrame(deltaFlushRafRef.current);
-        deltaFlushRafRef.current = null;
+      if (deltaFlushTimerRef.current !== null) {
+        window.clearTimeout(deltaFlushTimerRef.current);
+        deltaFlushTimerRef.current = null;
       }
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
@@ -2142,6 +2144,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     try {
       await acpPrompt(finalPrompt, item.files, inlineImgs, sessionId);
     } catch (err) {
+      flushPendingDeltas();
       updateThread(sessionId, (t) => ({
         ...t,
         messages: t.messages.map((m) =>
@@ -3041,7 +3044,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               ) : (
                 <Sparkles size={11} />
               )}
-              <span>Antigravity</span>
+              <span className="provider-label-full">Antigravity</span>
+              <span className="provider-label-short" aria-hidden="true">AGY</span>
               {runningCountByProvider.antigravity > 0 && (
                 <span className="provider-running-count">
                   {runningCountByProvider.antigravity}
@@ -3065,7 +3069,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               ) : (
                 <Terminal size={11} />
               )}
-              <span>Codex</span>
+              <span className="provider-label">Codex</span>
               {runningCountByProvider.codex > 0 && (
                 <span className="provider-running-count">
                   {runningCountByProvider.codex}
@@ -3089,7 +3093,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               ) : (
                 <Bot size={11} />
               )}
-              <span>Claude</span>
+              <span className="provider-label">Claude</span>
               {runningCountByProvider.claude > 0 && (
                 <span className="provider-running-count">
                   {runningCountByProvider.claude}
@@ -3885,4 +3889,4 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       )}
     </div>
   );
-};
+});

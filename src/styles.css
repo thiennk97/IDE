@@ -1206,6 +1206,8 @@ body,
 }
 
 .agent-header {
+  position: relative;
+  z-index: 20;
   height: 30px;
   padding: 0 10px;
   background: var(--bg-tabbar);
@@ -1213,12 +1215,16 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
+  container-type: inline-size;
+  container-name: agent-header;
 }
 
 .agent-title {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-weight: 600;
   font-size: 12px;
 }
@@ -1234,6 +1240,7 @@ body,
 .acp-dot {
   width: 7px;
   height: 7px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: var(--text-muted);
 }
@@ -1254,6 +1261,7 @@ body,
   display: flex;
   align-items: center;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .agent-toolbar {
@@ -4609,7 +4617,7 @@ body.tab-dragging * {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 310px;
+  width: min(310px, calc(100cqi - 12px));
   max-height: 400px;
   background: var(--bg-sidebar);
   border: 1px solid var(--border-light);
@@ -5194,6 +5202,7 @@ body.tab-dragging * {
   border-radius: 6px;
   padding: 2px;
   gap: 2px;
+  min-width: 0;
 }
 
 .provider-switch-btn {
@@ -5208,8 +5217,54 @@ body.tab-dragging * {
   color: var(--text-muted);
   font-size: 10.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
+}
+
+.provider-label-short {
+  display: none;
+}
+
+/* Responsive AgentPanel header when right sidebar is dragged narrow */
+@container agent-header (max-width: 385px) {
+  .agent-title {
+    gap: 4px;
+  }
+
+  .provider-switch-btn {
+    padding: 0 5px;
+    gap: 3px;
+  }
+
+  .provider-label-full {
+    display: none;
+  }
+
+  .provider-label-short {
+    display: inline;
+  }
+}
+
+@container agent-header (max-width: 325px) {
+  .provider-switch-btn:not(.active) {
+    padding: 0 5px;
+    gap: 2px;
+  }
+
+  .provider-switch-btn:not(.active) .provider-label,
+  .provider-switch-btn:not(.active) .provider-label-short {
+    display: none;
+  }
+
+  .agent-header-actions {
+    gap: 1px;
+  }
+
+  .agent-header-actions .icon-btn {
+    padding: 3px 4px;
+  }
 }
 
 .provider-switch-btn:hover:not(.active) {

@@ -165,7 +165,7 @@ const GitChangedLists: React.FC<GitChangedListsProps> = React.memo(
   }
 );
 
-export const GitPanel: React.FC<GitPanelProps> = ({
+export const GitPanel: React.FC<GitPanelProps> = React.memo(({
   rootPath,
   refreshTrigger,
   onSelectDiff,
@@ -330,4 +330,4 @@ export const GitPanel: React.FC<GitPanelProps> = ({
       />
     </div>
   );
-};
+});

@@ -30,7 +30,7 @@ interface TermInstance {
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
-export const TerminalPanel: React.FC<TerminalPanelProps> = ({
+export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
   open,
   workspaceDir,
   height,
@@ -506,4 +506,4 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       <div className="terminal-stage" ref={stageRef} />
     </div>
   );
-};
+});

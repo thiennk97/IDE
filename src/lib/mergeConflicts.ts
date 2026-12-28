@@ -19,56 +19,85 @@ type ConflictChoice = "current" | "incoming" | "both" | "base";
 
 const MAX_CONFLICT_BLOCKS = 100;
 
-function findMergeConflicts(doc: Text): ConflictBlock[] {
-  const blocks: ConflictBlock[] = [];
-  let lineNo = 1;
-  const total = doc.lines;
+function isConflictMarkerLine(text: string): boolean {
+  if (text.length < 7) return false;
+  const c = text.charCodeAt(0);
+  // '<' (60), '|' (124), '=' (61), '>' (62)
+  if (c === 60) return text.startsWith("<<<<<<<");
+  if (c === 61) return text.startsWith("=======");
+  if (c === 62) return text.startsWith(">>>>>>>");
+  if (c === 124) return text.startsWith("|||||||");
+  return false;
+}
 
-  while (lineNo <= total && blocks.length < MAX_CONFLICT_BLOCKS) {
-    const startText = doc.line(lineNo).text;
-    if (!startText.startsWith("<<<<<<<")) {
-      lineNo++;
+interface ConflictScanResult {
+  blocks: ConflictBlock[];
+  hasAnyMarker: boolean;
+}
+
+function findMergeConflicts(doc: Text): ConflictScanResult {
+  const blocks: ConflictBlock[] = [];
+  let hasAnyMarker = false;
+  let pendingStart: {
+    lineNo: number;
+    currentLabel: string;
+    baseLine: number | null;
+    sepLine: number | null;
+  } | null = null;
+
+  let lineNo = 0;
+  const iter = doc.iterLines();
+  while (!iter.next().done) {
+    lineNo++;
+    const text = iter.value;
+    if (text.length < 7) continue;
+    const c = text.charCodeAt(0);
+    if (c === 60 && text.startsWith("<<<<<<<")) {
+      hasAnyMarker = true;
+      // Start (or restart after nested/broken) conflict block
+      pendingStart = {
+        lineNo,
+        currentLabel: text.slice(7).trim() || "Current",
+        baseLine: null,
+        sepLine: null,
+      };
       continue;
     }
-
-    const currentLabel = startText.slice(7).trim() || "Current";
-    let baseLine: number | null = null;
-    let sepLine: number | null = null;
-    let endLine: number | null = null;
-
-    for (let j = lineNo + 1; j <= total; j++) {
-      const t = doc.line(j).text;
-      if (t.startsWith("<<<<<<<")) {
-        // Nested/broken start marker; restart scanning from j
-        break;
+    if (c === 124 && text.startsWith("|||||||")) {
+      hasAnyMarker = true;
+      if (pendingStart !== null && pendingStart.sepLine === null && pendingStart.baseLine === null) {
+        pendingStart.baseLine = lineNo;
       }
-      if (sepLine === null && baseLine === null && t.startsWith("|||||||")) {
-        baseLine = j;
-      } else if (sepLine === null && t.startsWith("=======")) {
-        sepLine = j;
-      } else if (sepLine !== null && t.startsWith(">>>>>>>")) {
-        endLine = j;
-        break;
-      }
+      continue;
     }
-
-    if (sepLine !== null && endLine !== null) {
-      const incomingLabel = doc.line(endLine).text.slice(7).trim() || "Incoming";
-      blocks.push({
-        startLine: lineNo,
-        baseLine,
-        sepLine,
-        endLine,
-        currentLabel,
-        incomingLabel,
-      });
-      lineNo = endLine + 1;
-    } else {
-      lineNo++;
+    if (c === 61 && text.startsWith("=======")) {
+      hasAnyMarker = true;
+      if (pendingStart !== null && pendingStart.sepLine === null) {
+        pendingStart.sepLine = lineNo;
+      }
+      continue;
+    }
+    if (c === 62 && text.startsWith(">>>>>>>")) {
+      hasAnyMarker = true;
+      if (pendingStart !== null && pendingStart.sepLine !== null) {
+        const incomingLabel = text.slice(7).trim() || "Incoming";
+        blocks.push({
+          startLine: pendingStart.lineNo,
+          baseLine: pendingStart.baseLine,
+          sepLine: pendingStart.sepLine,
+          endLine: lineNo,
+          currentLabel: pendingStart.currentLabel,
+          incomingLabel,
+        });
+        pendingStart = null;
+        if (blocks.length >= MAX_CONFLICT_BLOCKS) {
+          break;
+        }
+      }
     }
   }
 
-  return blocks;
+  return { blocks, hasAnyMarker };
 }
 
 function sliceLineRange(doc: Text, fromLine: number, toLine: number): string[] {
@@ -196,9 +225,14 @@ const decoMarkerSep = Decoration.line({ class: "cm-conflict-marker-sep" });
 const decoIncoming = Decoration.line({ class: "cm-conflict-incoming" });
 const decoMarkerIncoming = Decoration.line({ class: "cm-conflict-marker-incoming" });
 
-function buildConflictDecorations(doc: Text): DecorationSet {
-  const blocks = findMergeConflicts(doc);
-  if (blocks.length === 0) return Decoration.none;
+interface MergeConflictsState {
+  decorations: DecorationSet;
+  hasAnyMarker: boolean;
+}
+
+function buildConflictState(doc: Text): MergeConflictsState {
+  const { blocks, hasAnyMarker } = findMergeConflicts(doc);
+  if (blocks.length === 0) return { decorations: Decoration.none, hasAnyMarker };
 
   const builder = new RangeSetBuilder<Decoration>();
   for (const block of blocks) {
@@ -241,18 +275,37 @@ function buildConflictDecorations(doc: Text): DecorationSet {
     builder.add(endPos, endPos, decoMarkerIncoming);
   }
 
-  return builder.finish();
+  return { decorations: builder.finish(), hasAnyMarker: true };
 }
 
-const mergeConflictsField = StateField.define<DecorationSet>({
+const mergeConflictsField = StateField.define<MergeConflictsState>({
   create(state) {
-    return buildConflictDecorations(state.doc);
+    return buildConflictState(state.doc);
   },
   update(value, tr) {
     if (!tr.docChanged) return value;
-    return buildConflictDecorations(tr.state.doc);
+    // Fast path: if the document had zero conflict markers before this edit,
+    // only inspect lines touched by the transaction.
+    if (!value.hasAnyMarker) {
+      let touchedMarker = false;
+      const doc = tr.state.doc;
+      tr.changes.iterChangedRanges((_fromA, _toA, fromB, toB) => {
+        if (touchedMarker) return;
+        const startLine = doc.lineAt(fromB).number;
+        const endLine = doc.lineAt(toB).number;
+        const iter = doc.iterLines(startLine, endLine + 1);
+        while (!iter.next().done) {
+          if (isConflictMarkerLine(iter.value)) {
+            touchedMarker = true;
+            break;
+          }
+        }
+      });
+      if (!touchedMarker) return value;
+    }
+    return buildConflictState(tr.state.doc);
   },
-  provide: (f) => EditorView.decorations.from(f),
+  provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
 });
 
 export const mergeConflictsExtension: Extension = mergeConflictsField;

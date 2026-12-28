@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -189,6 +189,109 @@ const EMPTY_DIAGNOSTICS: LspDiagnostic[] = [];
 const EMPTY_HUNKS: GitLineHunk[] = [];
 const NOOP_CURSOR = () => {};
 const EMPTY_COMMANDS: PaletteCommand[] = [];
+
+const INITIAL_CURSOR_INFO: CursorSelectionInfo = {
+  line: 1,
+  col: 1,
+  startLine: 1,
+  endLine: 1,
+  selectedText: "",
+};
+
+interface CursorStore {
+  get: () => CursorSelectionInfo;
+  set: (info: CursorSelectionInfo) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createCursorStore(): CursorStore {
+  let current = INITIAL_CURSOR_INFO;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set: (next) => {
+      if (
+        current.line === next.line &&
+        current.col === next.col &&
+        current.startLine === next.startLine &&
+        current.endLine === next.endLine &&
+        current.selectedText === next.selectedText
+      ) {
+        return;
+      }
+      current = next;
+      listeners.forEach((l) => l());
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const StatusCursor: React.FC<{ store: CursorStore }> = React.memo(({ store }) => {
+  const cursor = useSyncExternalStore(store.subscribe, store.get, store.get);
+  return (
+    <span className="status-item">
+      Ln {cursor.line}, Col {cursor.col}
+    </span>
+  );
+});
+
+const StatusLineBlame: React.FC<{
+  store: CursorStore;
+  projects: string[];
+  workspaceDir: string;
+  activeTabPath: string | null;
+  activeIsBinary: boolean;
+  gitRefreshSeq: number;
+}> = React.memo(({ store, projects, workspaceDir, activeTabPath, activeIsBinary, gitRefreshSeq }) => {
+  const cursorLine = useSyncExternalStore(
+    store.subscribe,
+    () => store.get().line,
+    () => INITIAL_CURSOR_INFO.line
+  );
+  const [lineBlame, setLineBlame] = useState<GitBlameInfo | null>(null);
+
+  useEffect(() => {
+    if (!activeTabPath || activeIsBinary || !cursorLine) {
+      setLineBlame(null);
+      return;
+    }
+    const ownerRoot = projects.find((p) => isSubpathOf(activeTabPath, p)) || workspaceDir;
+    if (!ownerRoot) {
+      setLineBlame(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      gitLineBlame(ownerRoot, activeTabPath, cursorLine)
+        .then((info) => {
+          if (!cancelled) setLineBlame(info);
+        })
+        .catch(() => {
+          if (!cancelled) setLineBlame(null);
+        });
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [projects, workspaceDir, activeTabPath, activeIsBinary, cursorLine, gitRefreshSeq]);
+
+  if (!lineBlame) return null;
+  return (
+    <span
+      className="status-blame"
+      title={`${lineBlame.hash} • ${lineBlame.author} (${lineBlame.date}) ${lineBlame.summary}`}
+    >
+      {lineBlame.author}, {lineBlame.date}
+      {lineBlame.summary ? ` — ${lineBlame.summary}` : ""}
+    </span>
+  );
+});
 
 function safeGetStorage(key: string): string | null {
   try {
@@ -587,17 +690,18 @@ export default function App() {
   const [findResultsTab, setFindResultsTab] = useState<FindResultsTabState | null>(null);
   const [showingFindResults, setShowingFindResults] = useState(false);
   const [jumpTarget, setJumpTarget] = useState<{ line: number; seq: number } | null>(null);
-  const [cursorInfo, setCursorInfo] = useState<CursorSelectionInfo>({
-    line: 1,
-    col: 1,
-    startLine: 1,
-    endLine: 1,
-    selectedText: "",
-  });
+  const cursorStoreRef = useRef<CursorStore | null>(null);
+  if (!cursorStoreRef.current) {
+    cursorStoreRef.current = createCursorStore();
+  }
+  const cursorInfoRef = useRef<CursorSelectionInfo>(cursorStoreRef.current.get());
+  const handleCursorChange = useCallback((info: CursorSelectionInfo) => {
+    cursorInfoRef.current = info;
+    cursorStoreRef.current?.set(info);
+  }, []);
 
-  // Git gutter & blame
+  // Git gutter
   const [gitHunks, setGitHunks] = useState<GitLineHunk[]>([]);
-  const [lineBlame, setLineBlame] = useState<GitBlameInfo | null>(null);
 
   // LSP state
   const [lspServers, setLspServers] = useState<
@@ -615,8 +719,6 @@ export default function App() {
   tabsRef.current = tabs;
   const activeTabPathRef = useRef(activeTabPath);
   activeTabPathRef.current = activeTabPath;
-  const cursorInfoRef = useRef(cursorInfo);
-  cursorInfoRef.current = cursorInfo;
   const lspServersRef = useRef(lspServers);
   lspServersRef.current = lspServers;
   const workspaceDirRef = useRef(workspaceDir);
@@ -1570,33 +1672,6 @@ export default function App() {
     };
   }, [refreshActiveGutter, activeTabPath, activeIsBinary, activeTabContent, gitRefreshSeq]);
 
-  // Debounced Git Blame for current cursor line
-  useEffect(() => {
-    if (!activeTabPath || activeIsBinary || !cursorInfo.line) {
-      setLineBlame(null);
-      return;
-    }
-    const ownerRoot = projects.find((p) => isSubpathOf(activeTabPath, p)) || workspaceDir;
-    if (!ownerRoot) {
-      setLineBlame(null);
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      gitLineBlame(ownerRoot, activeTabPath, cursorInfo.line)
-        .then((info) => {
-          if (!cancelled) setLineBlame(info);
-        })
-        .catch(() => {
-          if (!cancelled) setLineBlame(null);
-        });
-    }, 280);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [projects, workspaceDir, activeTabPath, activeIsBinary, cursorInfo.line, gitRefreshSeq]);
-
   const refreshDeps = useCallback(async () => {
     setDepsLoading(true);
     try {
@@ -2233,16 +2308,53 @@ export default function App() {
     }
   }, [splitTabPath, tabs]);
 
-  const openGitDiff = async (relPath: string, absPath: string, staged: boolean) => {
-    if (!workspaceDir) return;
-    try {
-      const diffText = await gitFileDiff(workspaceDir, relPath, staged);
-      setShowingFindResults(false);
-      setDiffView({ relPath, absPath, staged, diffText });
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const openGitDiff = useCallback(
+    async (relPath: string, absPath: string, staged: boolean) => {
+      const root = workspaceDirRef.current;
+      if (!root) return;
+      try {
+        const diffText = await gitFileDiff(root, relPath, staged);
+        setShowingFindResults(false);
+        setDiffView({ relPath, absPath, staged, diffText });
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const handleFileTreeSelectFile = useCallback(
+    (p: string, projDir?: string) => {
+      void openFile(p, undefined, projDir);
+    },
+    [openFile]
+  );
+
+  const handleFileTreeContextMenu = useCallback(
+    (e: React.MouseEvent, entry: FileEntry, root: string) => {
+      openContextMenu(e, entry, root, false);
+    },
+    [openContextMenu]
+  );
+
+  const handleGitOpenFile = useCallback(
+    (p: string) => {
+      void openFile(p);
+    },
+    [openFile]
+  );
+
+  const handleClearSearchHighlight = useCallback(() => {
+    setActiveSearchHighlight(null);
+  }, []);
+
+  const handleCloseTerminal = useCallback(() => {
+    setShowTerminal(false);
+  }, []);
+
+  const handleStartTerminalResize = useCallback(() => {
+    setResizingSide("terminal");
+  }, []);
 
   const handleEditorShowFileDiff = useCallback(
     async (absPath: string) => {
@@ -2682,6 +2794,15 @@ export default function App() {
       }
     },
     []
+  );
+
+  const handleGitMutated = useCallback(
+    (msg?: string) => {
+      if (msg) showToast(msg);
+      setFilesRefreshSeq((n) => n + 1);
+      void syncOpenTabsFromDisk(true);
+    },
+    [showToast, syncOpenTabsFromDisk]
   );
 
   const handleAgentTurnComplete = useCallback(() => {
@@ -3151,7 +3272,7 @@ export default function App() {
   );
 
   const quickOpenEntries = useMemo<QuickOpenEntry[]>(() => {
-    if (tabs.length === 0) return workspaceFiles;
+    if (!quickOpenVisible || tabs.length === 0) return workspaceFiles;
     const seen = new Set<string>();
     for (let i = 0; i < workspaceFiles.length; i++) {
       seen.add(workspaceFiles[i].absPath);
@@ -3170,7 +3291,7 @@ export default function App() {
       });
     }
     return extras.length > 0 ? [...extras, ...workspaceFiles] : workspaceFiles;
-  }, [workspaceFiles, tabs, allProjectDirs]);
+  }, [quickOpenVisible, workspaceFiles, tabs, allProjectDirs]);
 
   const activeIsMarkdown = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isMarkdownPath(activeTab.path);
   const activeIsCsv = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isCsvPath(activeTab.path);
@@ -3779,10 +3900,8 @@ export default function App() {
                               activeFilePath={activeTabPath}
                               gitFileMap={isActiveProject ? gitFileMap : EMPTY_GIT_MAP}
                               gitDirtyDirs={isActiveProject ? gitDirtyDirs : EMPTY_DIR_SET}
-                              onSelectFile={(p) => openFile(p, undefined, projDir)}
-                              onContextMenuEntry={(e, entry, root) =>
-                                openContextMenu(e, entry, root, false)
-                              }
+                              onSelectFile={handleFileTreeSelectFile}
+                              onContextMenuEntry={handleFileTreeContextMenu}
                               refreshTrigger={treeRefreshSeq}
                             />
                           )}
@@ -3808,12 +3927,8 @@ export default function App() {
                   rootPath={workspaceDir}
                   refreshTrigger={gitRefreshSeq}
                   onSelectDiff={openGitDiff}
-                  onOpenFile={(p) => openFile(p)}
-                  onGitMutated={(msg) => {
-                    if (msg) showToast(msg);
-                    setFilesRefreshSeq((n) => n + 1);
-                    void syncOpenTabsFromDisk(true);
-                  }}
+                  onOpenFile={handleGitOpenFile}
+                  onGitMutated={handleGitMutated}
                 />
               )}
             </div>
@@ -4094,12 +4209,12 @@ export default function App() {
                       onChange={handleEditorChange}
                       onSave={saveActiveFile}
                       onBlurSave={autoSaveActiveFile}
-                      onCursorChange={setCursorInfo}
+                      onCursorChange={handleCursorChange}
                       onInlineAgentPrompt={handleInlineAgentPrompt}
                       onNavigateToLocation={stableOpenFileFromAgent}
                       onShowDefinitions={handleShowDefinitions}
                       onNotify={showToast}
-                      onClearSearchHighlight={() => setActiveSearchHighlight(null)}
+                      onClearSearchHighlight={handleClearSearchHighlight}
                       onSendToChat={handleEditorSendToChat}
                       onFindInProject={handleEditorFindInProject}
                       onShowFileDiff={handleEditorShowFileDiff}
@@ -4198,8 +4313,8 @@ export default function App() {
                   workspaceDir={workspaceDir}
                   height={terminalHeight}
                   fontSize={extraSettings.terminalFontSize}
-                  onClose={() => setShowTerminal(false)}
-                  onStartResize={() => setResizingSide("terminal")}
+                  onClose={handleCloseTerminal}
+                  onStartResize={handleStartTerminalResize}
                 />
               </Suspense>
             )}
@@ -4442,15 +4557,14 @@ export default function App() {
               )}
             </span>
           )}
-          {lineBlame && (
-            <span
-              className="status-blame"
-              title={`${lineBlame.hash} • ${lineBlame.author} (${lineBlame.date}) ${lineBlame.summary}`}
-            >
-              {lineBlame.author}, {lineBlame.date}
-              {lineBlame.summary ? ` — ${lineBlame.summary}` : ""}
-            </span>
-          )}
+          <StatusLineBlame
+            store={cursorStoreRef.current}
+            projects={projects}
+            workspaceDir={workspaceDir}
+            activeTabPath={activeTabPath}
+            activeIsBinary={activeIsBinary}
+            gitRefreshSeq={gitRefreshSeq}
+          />
         </div>
 
         <div className="status-right">
@@ -4473,9 +4587,7 @@ export default function App() {
           </button>
           {activeTab && (
             <>
-              <span className="status-item">
-                Ln {cursorInfo.line}, Col {cursorInfo.col}
-              </span>
+              <StatusCursor store={cursorStoreRef.current} />
               <span className="status-item">{detectLanguageLabel(activeTab.path)}</span>
             </>
           )}
