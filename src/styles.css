@@ -8435,3 +8435,52 @@ body.tab-dragging * {
 .ide-shell[data-ui-style="modern"] ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.34);
 }
+
+/* Editor Column Ruler */
+.cm-content.cm-has-ruler {
+  background-image: linear-gradient(
+    to right,
+    var(--cm-ruler-color, color-mix(in srgb, var(--cm-indent-guide-active, rgba(255, 255, 255, 0.24)) 58%, transparent)) 0,
+    var(--cm-ruler-color, color-mix(in srgb, var(--cm-indent-guide-active, rgba(255, 255, 255, 0.24)) 58%, transparent)) 1px,
+    transparent 1px
+  );
+  background-position: var(--cm-ruler-x, 120ch) 0;
+  background-size: 1px 100%;
+  background-repeat: no-repeat;
+}
+
+[data-theme="daylight"] .cm-content.cm-has-ruler {
+  --cm-ruler-color: rgba(31, 35, 40, 0.14);
+}
+
+.settings-row.disabled-row {
+  opacity: 0.5;
+}
+
+.settings-ruler-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-number-input {
+  width: 62px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-editor);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.settings-number-input:focus {
+  outline: none;
+  border-color: var(--accent-strong);
+}
+
+.settings-number-input:disabled {
+  cursor: not-allowed;
+}

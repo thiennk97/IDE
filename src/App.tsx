@@ -579,6 +579,8 @@ export default function App() {
     terminalFontSize: number;
     tabSize: 2 | 4;
     wordWrap: boolean;
+    rulerEnabled: boolean;
+    rulerColumn: number;
     autoComplete: boolean;
     autoCompleteOnTyping: boolean;
     autoCompleteDelayMs: number;
@@ -612,6 +614,11 @@ export default function App() {
               : DEFAULT_IDE_SETTINGS.terminalFontSize,
           tabSize: p.tabSize === 4 ? 4 : 2,
           wordWrap: !!p.wordWrap,
+          rulerEnabled: !!p.rulerEnabled,
+          rulerColumn:
+            typeof p.rulerColumn === "number" && p.rulerColumn >= 40 && p.rulerColumn <= 200
+              ? Math.round(p.rulerColumn)
+              : DEFAULT_IDE_SETTINGS.rulerColumn,
           autoComplete:
             typeof p.autoComplete === "boolean"
               ? p.autoComplete
@@ -651,6 +658,8 @@ export default function App() {
       terminalFontSize: DEFAULT_IDE_SETTINGS.terminalFontSize,
       tabSize: DEFAULT_IDE_SETTINGS.tabSize,
       wordWrap: DEFAULT_IDE_SETTINGS.wordWrap,
+      rulerEnabled: DEFAULT_IDE_SETTINGS.rulerEnabled,
+      rulerColumn: DEFAULT_IDE_SETTINGS.rulerColumn,
       autoComplete: DEFAULT_IDE_SETTINGS.autoComplete,
       autoCompleteOnTyping: DEFAULT_IDE_SETTINGS.autoCompleteOnTyping,
       autoCompleteDelayMs: DEFAULT_IDE_SETTINGS.autoCompleteDelayMs,
@@ -2159,6 +2168,16 @@ export default function App() {
         raw.trimTrailingWhitespaceOnSave;
       const tabSz = raw.tabSize ?? raw.tab_size;
       const wrapVal = raw.wordWrap ?? raw.word_wrap;
+      const rulerEnabledVal =
+        raw.ruler_enabled ??
+        raw.rulerEnabled ??
+        (Array.isArray(raw.rulers) && raw.rulers.length > 0 ? true : undefined);
+      const rulerColVal =
+        raw.ruler_column ??
+        raw.rulerColumn ??
+        (Array.isArray(raw.rulers) && typeof raw.rulers[0] === "number"
+          ? raw.rulers[0]
+          : undefined);
       const autoCompleteVal = raw.auto_complete ?? raw.autocomplete ?? raw.autoComplete;
       const autoCompleteTypingVal =
         raw.auto_complete_on_typing ?? raw.autocomplete_on_typing ?? raw.autoCompleteOnTyping;
@@ -2196,6 +2215,12 @@ export default function App() {
             : prev.terminalFontSize,
         tabSize: tabSz === 4 ? 4 : tabSz === 2 ? 2 : prev.tabSize,
         wordWrap: typeof wrapVal === "boolean" ? wrapVal : prev.wordWrap,
+        rulerEnabled:
+          typeof rulerEnabledVal === "boolean" ? rulerEnabledVal : prev.rulerEnabled,
+        rulerColumn:
+          typeof rulerColVal === "number" && rulerColVal >= 40 && rulerColVal <= 200
+            ? Math.round(rulerColVal)
+            : prev.rulerColumn,
         autoComplete:
           typeof autoCompleteVal === "boolean" ? autoCompleteVal : prev.autoComplete,
         autoCompleteOnTyping:
@@ -3522,6 +3547,11 @@ export default function App() {
       terminalFontSize: next.terminalFontSize,
       tabSize: next.tabSize,
       wordWrap: next.wordWrap,
+      rulerEnabled: !!next.rulerEnabled,
+      rulerColumn:
+        typeof next.rulerColumn === "number" && next.rulerColumn >= 40 && next.rulerColumn <= 200
+          ? Math.round(next.rulerColumn)
+          : DEFAULT_IDE_SETTINGS.rulerColumn,
       autoComplete: next.autoComplete,
       autoCompleteOnTyping: next.autoCompleteOnTyping,
       autoCompleteDelayMs: next.autoCompleteDelayMs,
@@ -3542,6 +3572,11 @@ export default function App() {
         terminalFontSize: next.terminalFontSize,
         tabSize: next.tabSize,
         wordWrap: next.wordWrap,
+        ruler_enabled: !!next.rulerEnabled,
+        ruler_column:
+          typeof next.rulerColumn === "number" && next.rulerColumn >= 40 && next.rulerColumn <= 200
+            ? Math.round(next.rulerColumn)
+            : DEFAULT_IDE_SETTINGS.rulerColumn,
         auto_complete: next.autoComplete,
         auto_complete_on_typing: next.autoCompleteOnTyping,
         auto_complete_delay_ms: next.autoCompleteDelayMs,
@@ -3708,6 +3743,16 @@ export default function App() {
         keywords: "wrap lines",
         action: () =>
           patchIdeSettingsRef.current({ wordWrap: !ideSettingsRef.current.wordWrap }),
+      },
+      {
+        id: "toggle-ruler",
+        category: "Editor",
+        label: extraSettings.rulerEnabled
+          ? `Hide Editor Ruler (${extraSettings.rulerColumn})`
+          : `Show Editor Ruler (${extraSettings.rulerColumn})`,
+        keywords: "ruler column guide line length",
+        action: () =>
+          patchIdeSettingsRef.current({ rulerEnabled: !ideSettingsRef.current.rulerEnabled }),
       },
       {
         id: "toggle-left",
@@ -3893,6 +3938,8 @@ export default function App() {
     closeSavedTabs,
     closeAllTabs,
     extraSettings.wordWrap,
+    extraSettings.rulerEnabled,
+    extraSettings.rulerColumn,
     showLeft,
     showRight,
     activeTab,
@@ -4657,6 +4704,8 @@ export default function App() {
                       fontSize={fontSize}
                       tabSize={extraSettings.tabSize}
                       wordWrap={extraSettings.wordWrap}
+                      rulerEnabled={extraSettings.rulerEnabled}
+                      rulerColumn={extraSettings.rulerColumn}
                       autoComplete={extraSettings.autoComplete}
                       autoCompleteOnTyping={extraSettings.autoCompleteOnTyping}
                       autoCompleteDelayMs={extraSettings.autoCompleteDelayMs}
@@ -4719,6 +4768,8 @@ export default function App() {
                           fontSize={fontSize}
                           tabSize={extraSettings.tabSize}
                           wordWrap={extraSettings.wordWrap}
+                          rulerEnabled={extraSettings.rulerEnabled}
+                          rulerColumn={extraSettings.rulerColumn}
                           autoComplete={extraSettings.autoComplete}
                           autoCompleteOnTyping={extraSettings.autoCompleteOnTyping}
                           autoCompleteDelayMs={extraSettings.autoCompleteDelayMs}

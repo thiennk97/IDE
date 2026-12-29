@@ -340,7 +340,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [rulerColDraft, setRulerColDraft] = useState<string>(String(settings.rulerColumn));
   const missingSetupCount = setupDeps.filter((d) => !d.installed).length;
+
+  useEffect(() => {
+    setRulerColDraft(String(settings.rulerColumn));
+  }, [settings.rulerColumn]);
 
   useEffect(() => {
     if (open) {
@@ -921,6 +926,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="settings-toggle"
                   />
                 </label>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Đường kẻ giới hạn cột (Editor Ruler)</div>
+                    <div className="settings-desc">
+                      <code>ruler_enabled</code> — hiển thị đường kẻ dọc đánh dấu độ dài dòng trong editor
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.rulerEnabled}
+                    onChange={(e) => patch("rulerEnabled", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+
+                <div className={`settings-row ${!settings.rulerEnabled ? "disabled-row" : ""}`}>
+                  <div className="settings-info">
+                    <div className="settings-label">Vị trí cột Ruler ({settings.rulerColumn} ký tự)</div>
+                    <div className="settings-desc">
+                      <code>ruler_column</code> — chọn nhanh 80 / 100 / 120 hoặc nhập số cột (40–200)
+                    </div>
+                  </div>
+                  <div className="settings-ruler-controls">
+                    <div className="settings-segmented">
+                      {[80, 100, 120].map((col) => (
+                        <button
+                          key={col}
+                          type="button"
+                          disabled={!settings.rulerEnabled}
+                          className={settings.rulerColumn === col ? "active" : ""}
+                          onClick={() => patch("rulerColumn", col)}
+                        >
+                          {col}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="number"
+                      min={40}
+                      max={200}
+                      step={1}
+                      disabled={!settings.rulerEnabled}
+                      className="settings-number-input"
+                      value={rulerColDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setRulerColDraft(raw);
+                        const val = Number(raw);
+                        if (raw.trim() !== "" && Number.isFinite(val) && val >= 40 && val <= 200) {
+                          patch("rulerColumn", Math.round(val));
+                        }
+                      }}
+                      onBlur={() => {
+                        const val = Number(rulerColDraft);
+                        const next =
+                          rulerColDraft.trim() !== "" && Number.isFinite(val)
+                            ? Math.max(40, Math.min(200, Math.round(val)))
+                            : settings.rulerColumn;
+                        setRulerColDraft(String(next));
+                        if (next !== settings.rulerColumn) {
+                          patch("rulerColumn", next);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
 
                 <label className="settings-row clickable">
                   <div className="settings-info">

@@ -15,6 +15,8 @@ import {
   type DecorationSet,
   EditorView,
   GutterMarker,
+  ViewPlugin,
+  type ViewUpdate,
   WidgetType,
   crosshairCursor,
   drawSelection,
@@ -686,7 +688,62 @@ const gitGutterExtension = [
 const themeCompartment = new Compartment();
 const tabSizeCompartment = new Compartment();
 const wordWrapCompartment = new Compartment();
+const rulerCompartment = new Compartment();
 const autocompleteCompartment = new Compartment();
+
+function createRulerExtension(enabled: boolean, column: number) {
+  if (!enabled || !Number.isFinite(column) || column < 20) return [];
+  const safeCol = Math.max(20, Math.min(300, Math.round(column)));
+  return ViewPlugin.fromClass(
+    class {
+      private view: EditorView;
+      private measureScheduled = false;
+      private destroyed = false;
+
+      constructor(view: EditorView) {
+        this.view = view;
+        this.view.contentDOM.classList.add("cm-has-ruler");
+        this.scheduleMeasure();
+      }
+
+      update(update: ViewUpdate) {
+        if (update.geometryChanged || update.viewportChanged) {
+          this.scheduleMeasure();
+        }
+      }
+
+      private scheduleMeasure() {
+        if (this.destroyed || this.measureScheduled) return;
+        this.measureScheduled = true;
+        this.view.requestMeasure({
+          read: (view) => {
+            if (this.destroyed) return 0;
+            const cs = window.getComputedStyle(view.contentDOM);
+            const contentPadLeft = parseFloat(cs.paddingLeft) || 0;
+            const firstLine = view.contentDOM.querySelector(".cm-line");
+            const linePadLeft = firstLine
+              ? parseFloat(window.getComputedStyle(firstLine).paddingLeft) || 0
+              : 6;
+            const charWidth = view.defaultCharacterWidth || 8;
+            return Math.round(contentPadLeft + linePadLeft + safeCol * charWidth);
+          },
+          write: (x, view) => {
+            this.measureScheduled = false;
+            if (this.destroyed) return;
+            view.contentDOM.classList.add("cm-has-ruler");
+            view.contentDOM.style.setProperty("--cm-ruler-x", `${x}px`);
+          },
+        });
+      }
+
+      destroy() {
+        this.destroyed = true;
+        this.view.contentDOM.classList.remove("cm-has-ruler");
+        this.view.contentDOM.style.removeProperty("--cm-ruler-x");
+      }
+    }
+  );
+}
 
 const LARGE_FILE_THRESHOLD = 50 * 1024;
 const LARGE_FILE_DEBOUNCE_MS = 120;
@@ -703,6 +760,8 @@ interface EditorPaneProps {
   fontSize: number;
   tabSize?: number;
   wordWrap?: boolean;
+  rulerEnabled?: boolean;
+  rulerColumn?: number;
   autoComplete?: boolean;
   autoCompleteOnTyping?: boolean;
   autoCompleteDelayMs?: number;
@@ -757,6 +816,8 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   fontSize,
   tabSize = 2,
   wordWrap = false,
+  rulerEnabled = false,
+  rulerColumn = 120,
   autoComplete = true,
   autoCompleteOnTyping = true,
   autoCompleteDelayMs = DEFAULT_COMPLETION_DEBOUNCE_MS,
@@ -798,6 +859,8 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const fontSizeRef = useRef(fontSize);
   const tabSizeRef = useRef(tabSize);
   const wordWrapRef = useRef(wordWrap);
+  const rulerEnabledRef = useRef(rulerEnabled);
+  const rulerColumnRef = useRef(rulerColumn);
   const autoCompleteRef = useRef(autoComplete);
   const autoCompleteOnTypingRef = useRef(autoCompleteOnTyping);
   const autoCompleteDelayMsRef = useRef(autoCompleteDelayMs);
@@ -842,6 +905,8 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   fontSizeRef.current = fontSize;
   tabSizeRef.current = tabSize;
   wordWrapRef.current = wordWrap;
+  rulerEnabledRef.current = rulerEnabled;
+  rulerColumnRef.current = rulerColumn;
   autoCompleteRef.current = autoComplete;
   autoCompleteOnTypingRef.current = autoCompleteOnTyping;
   autoCompleteDelayMsRef.current = autoCompleteDelayMs;
@@ -1430,6 +1495,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         indentUnit.of(" ".repeat(initialTabSize)),
       ]),
       wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
+      rulerCompartment.of(createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)),
       indentOnInput(),
       bracketMatching(),
       closeBrackets(),
@@ -1572,6 +1638,15 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       effects: wordWrapCompartment.reconfigure(wordWrap ? EditorView.lineWrapping : []),
     });
   }, [wordWrap]);
+
+  // Reconfigure editor ruler live without recreating EditorView
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: rulerCompartment.reconfigure(createRulerExtension(rulerEnabled, rulerColumn)),
+    });
+  }, [rulerEnabled, rulerColumn]);
 
   // Reconfigure autocompletion live when settings.json / SettingsModal changes
   useEffect(() => {

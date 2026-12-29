@@ -13,6 +13,8 @@ export interface IdeSettings {
   terminalFontSize: number;
   tabSize: 2 | 4;
   wordWrap: boolean;
+  rulerEnabled: boolean;
+  rulerColumn: number;
   autoComplete: boolean;
   autoCompleteOnTyping: boolean;
   autoCompleteDelayMs: number;
@@ -33,6 +35,8 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   terminalFontSize: 13,
   tabSize: 2,
   wordWrap: false,
+  rulerEnabled: false,
+  rulerColumn: 120,
   autoComplete: true,
   autoCompleteOnTyping: true,
   autoCompleteDelayMs: 120,
