@@ -232,6 +232,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
 
       const xterm = new XTerm({
         cursorBlink: true,
+        macOptionClickForcesSelection: true,
         fontSize: fontSizeRef.current,
         fontFamily:
           '"Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas, monospace',
@@ -246,29 +247,50 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
       });
 
       // Full native terminal keyboard shortcuts (macOS & Windows/Linux)
+      // All standard Ctrl+<key> combinations go directly to the PTY so vim, nano,
+      // git commit --amend, less, tmux, fzf, and zsh behave identically to a native terminal.
       xterm.attachCustomKeyEventHandler((ev) => {
         if (ev.type !== "keydown") return true;
         const key = ev.key.toLowerCase();
-        const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
 
-        // Pass global IDE shortcuts through to window without xterm eating them
+        // Toggle Terminal Drawer (Cmd+` / Ctrl+`) -> pass through to window
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key === "`" || ev.code === "Backquote")) {
+          return false;
+        }
+
+        // Pass selected IDE-level shortcuts through to window without blocking Ctrl+keys needed by vim/nano/shell
         if (
-          (ev.metaKey || ev.ctrlKey) &&
+          IS_MAC &&
+          ev.metaKey &&
+          !ev.ctrlKey &&
           !ev.altKey &&
-          (key === "`" ||
-            key === "j" ||
-            key === "p" ||
+          (key === "p" ||
             key === "," ||
-            (ev.shiftKey && key === "f"))
+            key === "b" ||
+            ev.key === "\\" ||
+            (ev.shiftKey && (key === "f" || key === "g")))
+        ) {
+          return false;
+        }
+        if (
+          !IS_MAC &&
+          ev.ctrlKey &&
+          !ev.altKey &&
+          (key === "," || (ev.shiftKey && (key === "p" || key === "f" || key === "g")))
         ) {
           return false;
         }
 
-        // Clear terminal: Cmd+K / Cmd+L (macOS) / Ctrl+K or Ctrl+Shift+K or Ctrl+Shift+L (Win/Linux)
+        // Clear terminal: Cmd+K / Cmd+L (macOS) or Ctrl+Shift+K / Ctrl+Shift+L (Win/Linux)
+        // (Plain Ctrl+K and Ctrl+L always pass through to shell/vim/nano)
         if (
-          (mod && !ev.altKey && key === "k" && (IS_MAC ? !ev.shiftKey : true)) ||
-          (IS_MAC && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === "l") ||
-          (!IS_MAC && ev.ctrlKey && ev.shiftKey && !ev.altKey && key === "l")
+          (IS_MAC &&
+            ev.metaKey &&
+            !ev.ctrlKey &&
+            !ev.altKey &&
+            !ev.shiftKey &&
+            (key === "k" || key === "l")) ||
+          (!IS_MAC && ev.ctrlKey && ev.shiftKey && !ev.altKey && (key === "k" || key === "l"))
         ) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -391,6 +413,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
       if (stageRef.current) {
         stageRef.current.appendChild(container);
         xterm.open(container);
+        window.requestAnimationFrame(() => fitAndSync(id));
       }
 
       const buffered = pendingOutputRef.current[id];
@@ -442,14 +465,28 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
     }
   }, [open, activeId, height]);
 
-  // Fit active terminal on window resize
+  // Fit active terminal on window resize AND container resize (sidebar toggle / pane drag)
   useEffect(() => {
     if (!open) return;
-    const onResize = () => {
-      if (activeIdRef.current) fitAndSync(activeIdRef.current);
+    let rafId = 0;
+    const scheduleFit = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        if (activeIdRef.current) fitAndSync(activeIdRef.current);
+      });
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    window.addEventListener("resize", scheduleFit);
+    let ro: ResizeObserver | null = null;
+    if (stageRef.current && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(scheduleFit);
+      ro.observe(stageRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", scheduleFit);
+      ro?.disconnect();
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
   }, [open]);
 
   const closeTerminalTab = (id: string, e?: React.MouseEvent) => {
@@ -552,7 +589,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
       </div>
 
       {spawnError && <div className="terminal-error">{spawnError}</div>}
-      <div className="terminal-stage" ref={stageRef} />
+      <div
+        className="terminal-stage"
+        ref={stageRef}
+        onMouseDown={(e) => {
+          if (e.target === stageRef.current && activeIdRef.current) {
+            instancesRef.current[activeIdRef.current]?.xterm.focus();
+          }
+        }}
+      />
     </div>
   );
 });

@@ -14,7 +14,7 @@ const TERM_BATCH_WINDOW_MS: u64 = 12;
 struct TerminalSession {
     pid: Option<u32>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer_tx: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
 }
 
@@ -45,6 +45,9 @@ impl TerminalState {
             .map(|mut map| map.drain().map(|(_, s)| s).collect())
             .unwrap_or_default();
         for sess in drained {
+            if let Ok(mut tx) = sess.writer_tx.lock() {
+                tx.take();
+            }
             if let Some(pid) = sess.pid {
                 crate::deps::kill_pid(pid, true);
             }
@@ -153,6 +156,23 @@ pub async fn term_spawn(
         cmd.env("PATH", crate::deps::build_enriched_path());
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        cmd.env("CLICOLOR", "1");
+        cmd.env("TERM_PROGRAM", "MatchBoxIDE");
+        #[cfg(not(windows))]
+        {
+            if std::env::var("LANG")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                cmd.env("LANG", "en_US.UTF-8");
+            }
+            if std::env::var("LC_CTYPE")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                cmd.env("LC_CTYPE", "en_US.UTF-8");
+            }
+        }
 
         let mut child = pair
             .slave
@@ -183,10 +203,22 @@ pub async fn term_spawn(
             crate::deps::register_managed_pid(p);
         }
 
+        // Dedicated FIFO writer thread guarantees strict keystroke / escape-sequence ordering
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut writer = writer;
+            while let Ok(bytes) = writer_rx.recv() {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+
         let session = Arc::new(TerminalSession {
             pid,
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer_tx: Mutex::new(Some(writer_tx)),
             child: Mutex::new(child),
         });
 
@@ -269,6 +301,9 @@ pub async fn term_spawn(
             .ok()
             .and_then(|mut map| map.remove(&id_for_task));
         if let Some(sess) = removed {
+            if let Ok(mut tx) = sess.writer_tx.lock() {
+                tx.take();
+            }
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(mut child) = sess.child.lock() {
                     let _ = child.try_wait();
@@ -300,19 +335,16 @@ pub async fn term_write(
         map.get(&id).cloned()
     };
     if let Some(sess) = sess {
-        tokio::task::spawn_blocking(move || {
-            let mut writer = sess
-                .writer
+        let tx = {
+            let guard = sess
+                .writer_tx
                 .lock()
                 .map_err(|_| "Terminal writer lock poisoned".to_string())?;
-            writer
-                .write_all(data.as_bytes())
-                .map_err(|e| format!("Terminal write failed: {}", e))?;
-            let _ = writer.flush();
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|e| format!("Terminal write task failed: {}", e))??;
+            guard.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(data.into_bytes());
+        }
     }
     Ok(())
 }
@@ -357,6 +389,9 @@ pub async fn term_kill(state: State<'_, TerminalState>, id: String) -> Result<()
         map.remove(&id)
     };
     if let Some(sess) = sess {
+        if let Ok(mut tx) = sess.writer_tx.lock() {
+            tx.take();
+        }
         if let Some(pid) = sess.pid {
             crate::deps::kill_pid_async(pid, true).await;
         }

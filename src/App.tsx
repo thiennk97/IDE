@@ -3223,6 +3223,81 @@ export default function App() {
   // Global Sublime-inspired shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const inTerminal =
+        e.target instanceof Element && !!e.target.closest(".terminal-drawer, .xterm");
+
+      // Toggle Terminal Drawer works everywhere (including inside Terminal): Cmd+` / Ctrl+`
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
+        e.preventDefault();
+        setShowTerminal((v) => !v);
+        return;
+      }
+
+      // When focused inside the Terminal, let all shell/TUI shortcuts (Ctrl+W/B/P/N/L/S/R/C/D/Z/K/U/J/-, Alt+Arrows, etc.)
+      // pass straight through to the PTY so vim, nano, git commit --amend, less, tmux, zsh work natively.
+      if (inTerminal) {
+        const key = e.key.toLowerCase();
+        if (isMac) {
+          if (!e.metaKey || e.ctrlKey || e.altKey) return;
+          if (key === "p" && e.shiftKey) {
+            e.preventDefault();
+            setCommandPaletteVisible((v) => !v);
+          } else if (key === "p" && !e.shiftKey) {
+            e.preventDefault();
+            if (quickOpenVisibleRef.current) {
+              setQuickOpenVisible(false);
+              setEditorFocusSeq((s) => s + 1);
+            } else if (projectsRef.current.length > 0 || workspaceDirRef.current) {
+              setQuickOpenVisible(true);
+              const fallbackCooldown = watcherActiveRef.current ? 60_000 : 4_000;
+              if (Date.now() - lastFilesRefreshAtRef.current >= fallbackCooldown) {
+                setFilesRefreshSeq((n) => n + 1);
+              }
+            }
+          } else if (e.key === "," && !e.shiftKey) {
+            e.preventDefault();
+            setSettingsModalOpen((v) => !v);
+          } else if (e.key === "\\" && !e.shiftKey) {
+            e.preventDefault();
+            toggleSplitEditor();
+          } else if (key === "f" && e.shiftKey) {
+            e.preventDefault();
+            setShowLeft(true);
+            setLeftTab("search");
+            setSearchFocusSeq((n) => n + 1);
+          } else if (key === "g" && e.shiftKey) {
+            e.preventDefault();
+            setShowLeft(true);
+            setLeftTab("git");
+            setGitRefreshSeq((n) => n + 1);
+          } else if (key === "b" && !e.shiftKey) {
+            e.preventDefault();
+            setShowLeft((v) => !v);
+          }
+          return;
+        } else {
+          if (!e.ctrlKey || e.altKey) return;
+          if (key === "p" && e.shiftKey) {
+            e.preventDefault();
+            setCommandPaletteVisible((v) => !v);
+          } else if (key === "f" && e.shiftKey) {
+            e.preventDefault();
+            setShowLeft(true);
+            setLeftTab("search");
+            setSearchFocusSeq((n) => n + 1);
+          } else if (key === "g" && e.shiftKey) {
+            e.preventDefault();
+            setShowLeft(true);
+            setLeftTab("git");
+            setGitRefreshSeq((n) => n + 1);
+          } else if (e.key === "," && !e.shiftKey) {
+            e.preventDefault();
+            setSettingsModalOpen((v) => !v);
+          }
+          return;
+        }
+      }
+
       // Navigate Back & Forward: Ctrl+- / Ctrl+Shift+- on macOS; Alt+Left / Alt+Right on Windows/Linux
       if (isMac && e.ctrlKey && !e.metaKey && (e.key === "-" || e.key === "_")) {
         e.preventDefault();
@@ -3262,9 +3337,6 @@ export default function App() {
             setFilesRefreshSeq((n) => n + 1);
           }
         }
-      } else if (e.key === "`" || e.code === "Backquote") {
-        e.preventDefault();
-        setShowTerminal((v) => !v);
       } else if (e.key === "," && !e.shiftKey) {
         e.preventDefault();
         setSettingsModalOpen((v) => !v);
@@ -3285,9 +3357,6 @@ export default function App() {
         e.preventDefault();
         setShowLeft((v) => !v);
       } else if (key === "l" && !e.shiftKey && !e.altKey) {
-        if (e.target instanceof Element && e.target.closest(".terminal-panel")) {
-          return;
-        }
         e.preventDefault();
         setShowRight(true);
         const curPath = activeTabPathRef.current;
@@ -3356,7 +3425,7 @@ export default function App() {
       const action = event.payload;
       if (action === "undo" || action === "redo") {
         const active = document.activeElement;
-        if (active && active.closest(".cm-editor")) return;
+        if (active && active.closest(".cm-editor, .terminal-drawer, .xterm")) return;
         try {
           document.execCommand(action);
         } catch {

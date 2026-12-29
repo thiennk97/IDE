@@ -8363,8 +8363,12 @@ body.tab-dragging * {
 }
 
 /* 6. Integrated Terminal — Theme-synced Surface */
-.ide-shell[data-ui-style="modern"] .terminal-drawer {
+.ide-shell[data-ui-style="modern"] .terminal-drawer,
+.ide-shell[data-ui-style="modern"] .terminal-stage {
   background: var(--bg-chrome);
+}
+
+.ide-shell[data-ui-style="modern"] .terminal-drawer {
   border-top: 1px solid var(--modern-hairline-strong);
 }
 
