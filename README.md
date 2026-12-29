@@ -2,45 +2,19 @@
 
 Lightweight Sublime-inspired desktop IDE (Tauri 2 + CodeMirror 6) với **Git Source Control**, **LSP (`ruby-lsp` / `typescript-language-server`)**, và tích hợp **Antigravity ACP (`agy acp`) / Codex / Claude** hỗ trợ chạy đa luồng (multi-thread) song song — hoạt động trên cả **macOS** và **Windows**.
 
-## Hướng dẫn sử dụng Multiple Threads (Đa luồng Agent)
+## Multiple Threads (Đa luồng Agent)
+- **Tối đa 5 tab thread cùng lúc (`x/5`)**: Đủ 5 tab sẽ khóa nút `+`; mở hội thoại từ **History** sẽ tự thay vào tab đang rảnh.
+- **2 chế độ trên mỗi tab**:
+  - **`Code`** *(mặc định)*: Agent sửa file, chạy lệnh và tự chụp Git checkpoint để **Rollback chọn lọc từng file**.
+  - **`Ask`** *(Read-only)*: Chỉ đọc/điều tra bug, không sửa file và không tạo checkpoint.
+- **Chạy nhiều thread trên cùng 1 project**: Nên để **1 `Code` + nhiều `Ask`**, hoặc nhiều `Code` trên **các file tách biệt** (nếu sửa trùng 1 file, luồng ghi sau sẽ đè luồng ghi trước).
+- **An toàn file & Rollback**: Khi Agent sửa file đang mở (không có nháp chưa lưu), Editor **tự cập nhật realtime**; nếu anh đang gõ dở cùng file đó thì `autoSaveOnBlur` sẽ không ghi đè nhầm (chuột phải tab → **Reload from Disk**). Nút xác nhận Rollback tự khóa khi repo đang có thread khác chạy dở.
 
-MatchBoxIDE cho phép mở và chạy song song nhiều luồng chat Agent cùng lúc (trên nhiều project khác nhau hoặc ngay trên **cùng 1 project**).
-
-### 1. Giới hạn & quản lý tab Thread (`x/5`)
-- **Tối đa 5 tab thread mở cùng lúc** (hiển thị bộ đếm `x/5` trên thanh tab Agent).
-- Khi đã chạm **`5/5`**, nút **`+`** tạo tab mới sẽ tạm khóa để tránh quá tải tiến trình nền.
-- Khi đang mở đủ 5 tab mà bấm mở một hội thoại cũ từ **History**, IDE sẽ tự động **thay thế vào tab đang rảnh** (ưu tiên tab hiện tại nếu rảnh, hoặc tab rảnh cũ nhất). Nếu cả 5 tab đều đang chạy (streaming), IDE sẽ hiện thông báo nhắc chờ hoặc tắt bớt 1 tab.
-- **Trạng thái khởi tạo (`isInitializing`)**: Khi vừa bấm `+` hoặc `Clear`, anh/chị vẫn có thể **gõ nháp ngay lập tức (0ms)** trong ô nhập liệu; các nút `Send`, đổi `Model`, đổi `Project Focus` và `+` sẽ tự mở khóa ngay khi session backend khởi tạo xong.
-- **Project Focus & Nháp độc lập**: Mỗi thread giữ riêng `Project Focus` (gắn thẳng `cwd` backend vào đúng project đó) và nội dung nháp riêng, chuyển qua lại giữa các tab không mất chữ đang gõ.
-
-### 2. Hai chế độ hoạt động trên từng Thread: `Code` vs `Ask`
-Mỗi tab thread có nút chuyển chế độ ngay ở thanh dưới ô chat:
-
-| Chế độ | Mục đích | Sửa file / Chạy lệnh ghi | Git Checkpoint & Rollback |
-|---|---|---|---|
-| **`Code`** (mặc định) | Code tính năng mới, sửa lỗi, refactor | Có — Agent được quyền sửa file và chạy lệnh | Tự động chụp Git checkpoint trước mỗi lượt gửi để có thể Rollback |
-| **`Ask`** (Read-only) | Điều tra nguyên nhân bug, đọc code, phân tích kiến trúc | **Không** — gắn chỉ thị chỉ đọc, không sửa file | Bỏ qua chụp checkpoint để nhẹ và không tạo thay đổi rác |
-
-### 3. Các tình huống chạy nhiều Thread trên cùng 1 Project
-- **1 thread `Code` + 1 (hoặc nhiều) thread `Ask`** *(khuyên dùng)*: Vừa để 1 luồng code tính năng chính, vừa mở luồng khác ở chế độ **`Ask`** để điều tra bug hoặc hỏi kiến trúc song song mà không bao giờ đụng file nhau.
-- **2 thread cùng ở chế độ `Code` trên 2 nhóm file khác nhau** (ví dụ 1 thread làm FE `src/`, 1 thread làm BE `src-tauri/`): Chạy song song ổn định, mỗi luồng stream độc lập, không bị trộn chữ.
-- **2 thread cùng ở chế độ `Code` đụng trùng 1 file**: Vì dùng chung thư mục working tree trên đĩa, thread ghi sau sẽ ghi đè bản của thread ghi trước. Nên chia rõ phạm vi file nếu chạy song song nhiều thread `Code`.
-
-### 4. Cơ chế an toàn khi chỉnh sửa & Rollback
-- **Selective Rollback (khôi phục chọn lọc)**: Khi bấm **Rollback** ở một tin nhắn, modal hiển thị danh sách file đã đổi kèm **checkbox cho từng file** — giúp chọn khôi phục đúng file của thread này mà không làm mất code do thread khác sửa.
-- **Khóa Rollback khi repo đang bận**: Nếu trên cùng repo đang có một thread khác **đang streaming**, nút xác nhận Rollback sẽ tạm khóa để tránh khôi phục ngang chừng gây hỏng file. Sau khi Rollback xong, các tab đang mở trên Editor sẽ tự động reload lại nội dung mới (hoặc tự đóng nếu là file mới bị xóa).
-- **Bảo vệ file khi vừa gõ vừa chạy Agent (`mtime` guard)**:
-  - Chỉ người dùng sửa → `autoSaveOnBlur` và `Ctrl/Cmd+S` lưu bình thường.
-  - Chỉ Agent sửa (tab không có thay đổi chưa lưu) → Editor tự động reload bản mới từ đĩa.
-  - Cả hai cùng sửa 1 file cùng lúc → `autoSaveOnBlur` tạm dừng không ghi đè âm thầm code của Agent; bấm `Ctrl/Cmd+S` sẽ hỏi xác nhận, hoặc chuột phải vào tab chọn **`Reload from Disk`** để lấy bản mới nhất từ đĩa.
-
-## Chạy ở môi trường Development & Test Local
+## Chạy Development & Test Local
 ```bash
 npm install
-npm run tauri:dev
-
-# Chạy toàn bộ bộ test Backend (Rust unit + integration specs)
-npm run test:be
+npm run tauri:dev   # Chạy app local
+npm run test:be     # Chạy toàn bộ test Backend (Rust)
 ```
 
 ## Build & Package
