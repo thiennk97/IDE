@@ -400,6 +400,7 @@ interface FindResultsTabState {
 
 const PROJECTS_STORAGE_KEY = "matchbox_ide_projects_v2";
 const ACTIVE_PROJECT_KEY = "matchbox_ide_active_project_v2";
+const OPEN_TABS_SESSION_KEY = "matchbox_ide_open_tabs_v1";
 const THEME_STORAGE_KEY = "matchbox_ide_theme";
 const FONT_SIZE_KEY = "matchbox_ide_font_size";
 const LEFT_WIDTH_KEY = "matchbox_ide_left_width";
@@ -547,6 +548,7 @@ export default function App() {
   const quickOpenVisibleRef = useRef(quickOpenVisible);
   quickOpenVisibleRef.current = quickOpenVisible;
   const [editorFocusSeq, setEditorFocusSeq] = useState(0);
+  const [revealFileSeq, setRevealFileSeq] = useState(0);
   const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
@@ -595,10 +597,10 @@ export default function App() {
       if (raw) {
         const p = JSON.parse(raw);
         return {
-          uiStyle: p.uiStyle === "modern" ? "modern" : "classic",
+          uiStyle: p.uiStyle === "classic" ? "classic" : "modern",
           sidebarFontSize:
             typeof p.sidebarFontSize === "number" &&
-            p.sidebarFontSize >= 11 &&
+            p.sidebarFontSize >= 10 &&
             p.sidebarFontSize <= 18
               ? p.sidebarFontSize
               : DEFAULT_IDE_SETTINGS.sidebarFontSize,
@@ -608,8 +610,8 @@ export default function App() {
               : DEFAULT_IDE_SETTINGS.chatFontSize,
           terminalFontSize:
             typeof p.terminalFontSize === "number" &&
-            p.terminalFontSize >= 11 &&
-            p.terminalFontSize <= 18
+            p.terminalFontSize >= 10 &&
+            p.terminalFontSize <= 22
               ? p.terminalFontSize
               : DEFAULT_IDE_SETTINGS.terminalFontSize,
           tabSize: p.tabSize === 4 ? 4 : 2,
@@ -674,6 +676,7 @@ export default function App() {
   const [settingsFilePath, setSettingsFilePath] = useState<string>("");
   const settingsFilePathRef = useRef<string>("");
   const settingsJsonLoadedRef = useRef(false);
+  const settingsSaveTimerRef = useRef<number | null>(null);
   const [contentSyncSeq, setContentSyncSeq] = useState(0);
 
   useEffect(() => {
@@ -732,6 +735,7 @@ export default function App() {
 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
+  const sessionRestoredRef = useRef(false);
 
   useEffect(() => {
     if (showTerminal && !terminalEverOpened) {
@@ -2132,6 +2136,176 @@ export default function App() {
     void ensureLspForFile(activeTab.path, activeTab.content, activeTab.docVersion);
   }, [activeTab?.path, activeTab?.isImageTab, activeTab?.isMediaTab, lspServers, ensureLspForFile]);
 
+  // Persist open tabs, active tab, and split tab so reopening the IDE restores the exact session
+  useEffect(() => {
+    if (!sessionRestoredRef.current) return;
+    const paths = tabs
+      .filter((t) => !t.isUntitled && !t.path.startsWith("untitled://"))
+      .map((t) => t.path)
+      .slice(0, 40);
+    const activePath =
+      activeTabPath && paths.some((p) => isSamePath(p, activeTabPath))
+        ? activeTabPath
+        : null;
+    const splitPath =
+      splitTabPath && paths.some((p) => isSamePath(p, splitTabPath))
+        ? splitTabPath
+        : null;
+    safeSetStorage(
+      OPEN_TABS_SESSION_KEY,
+      JSON.stringify({ paths, activePath, splitPath })
+    );
+  }, [tabs, activeTabPath, splitTabPath]);
+
+  // Restore previously open tabs & active tab on startup
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadRestoredTab = async (absPath: string): Promise<OpenTab | null> => {
+      try {
+        const name = pathBasename(absPath) || absPath;
+        if (isImageFilePath(absPath)) {
+          const meta = await getFileMeta(absPath);
+          return {
+            path: absPath,
+            name,
+            content: "",
+            savedContent: "",
+            mtime: meta.mtime,
+            version: 1,
+            docVersion: 1,
+            isImageTab: true,
+            imageMimeType: inferImageMimeType(absPath, meta.mimeType),
+            imageSizeBytes: meta.sizeBytes,
+          };
+        }
+        if (isMediaOrBinaryPath(absPath)) {
+          const meta = await getFileMeta(absPath);
+          return {
+            path: absPath,
+            name,
+            content: "",
+            savedContent: "",
+            mtime: meta.mtime,
+            version: 1,
+            docVersion: 1,
+            isMediaTab: true,
+            mediaKind: meta.kind,
+            mediaMimeType: meta.mimeType,
+            mediaSizeBytes: meta.sizeBytes,
+          };
+        }
+        try {
+          const res = await readFileText(absPath);
+          const normalizedText = res.content.replace(/\r\n/g, "\n");
+          docVersionsRef.current.set(absPath, 1);
+          return {
+            path: absPath,
+            name,
+            content: normalizedText,
+            savedContent: normalizedText,
+            mtime: res.mtime,
+            version: 1,
+            docVersion: 1,
+          };
+        } catch (textErr) {
+          if (String(textErr).toLowerCase().includes("binary")) {
+            const meta = await getFileMeta(absPath);
+            return {
+              path: absPath,
+              name,
+              content: "",
+              savedContent: "",
+              mtime: meta.mtime,
+              version: 1,
+              docVersion: 1,
+              isMediaTab: true,
+              mediaKind: meta.kind,
+              mediaMimeType: meta.mimeType,
+              mediaSizeBytes: meta.sizeBytes,
+            };
+          }
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    };
+
+    const restoreSession = async () => {
+      try {
+        const raw = safeGetStorage(OPEN_TABS_SESSION_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as {
+          paths?: unknown;
+          activePath?: unknown;
+          splitPath?: unknown;
+        };
+        const rawPaths = Array.isArray(parsed?.paths)
+          ? parsed.paths.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        if (rawPaths.length === 0) return;
+
+        // Deduplicate while preserving exact saved order
+        const uniquePaths: string[] = [];
+        for (const p of rawPaths) {
+          if (!uniquePaths.some((existing) => isSamePath(existing, p))) {
+            uniquePaths.push(p);
+          }
+        }
+
+        const loaded = await Promise.all(uniquePaths.slice(0, 40).map(loadRestoredTab));
+        if (cancelled) return;
+
+        const restored = loaded.filter((t): t is OpenTab => t !== null);
+        if (restored.length === 0) return;
+
+        const savedActive =
+          typeof parsed.activePath === "string" ? parsed.activePath : null;
+        const savedSplit =
+          typeof parsed.splitPath === "string" ? parsed.splitPath : null;
+
+        const matchedActive =
+          (savedActive
+            ? restored.find((t) => isSamePath(t.path, savedActive))?.path
+            : undefined) ?? restored[restored.length - 1].path;
+        const matchedSplit =
+          savedSplit
+            ? restored.find(
+                (t) => isSamePath(t.path, savedSplit) && !isSamePath(t.path, matchedActive)
+              )?.path ?? null
+            : null;
+
+        setTabs((prev) => {
+          if (prev.length === 0) return restored;
+          const extras = prev.filter(
+            (existing) => !restored.some((r) => isSamePath(r.path, existing.path))
+          );
+          return [...restored, ...extras];
+        });
+
+        if (!activeTabPathRef.current) {
+          setActiveTabPath(matchedActive);
+          setRevealFileSeq((s) => s + 1);
+          if (matchedSplit && !splitTabPathRef.current) {
+            setSplitTabPath(matchedSplit);
+          }
+        }
+      } catch {
+        // ignore corrupted session storage
+      } finally {
+        if (!cancelled) {
+          sessionRestoredRef.current = true;
+        }
+      }
+    };
+
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Auto-expand the containing project group in the left sidebar when switching active file
   // (skip initial mount so all project folders start collapsed when reopening the IDE)
   const prevActiveTabForExpandRef = useRef<string | null>(activeTabPath);
@@ -2198,7 +2372,7 @@ export default function App() {
             ? uiStyleRaw
             : prev.uiStyle,
         sidebarFontSize:
-          typeof sidebarSz === "number" && sidebarSz >= 11 && sidebarSz <= 18
+          typeof sidebarSz === "number" && sidebarSz >= 10 && sidebarSz <= 18
             ? sidebarSz
             : prev.sidebarFontSize,
         chatFontSize:
@@ -2209,8 +2383,8 @@ export default function App() {
             : prev.chatFontSize,
         terminalFontSize:
           typeof raw.terminalFontSize === "number" &&
-          raw.terminalFontSize >= 11 &&
-          raw.terminalFontSize <= 18
+          raw.terminalFontSize >= 10 &&
+          raw.terminalFontSize <= 22
             ? raw.terminalFontSize
             : prev.terminalFontSize,
         tabSize: tabSz === 4 ? 4 : tabSz === 2 ? 2 : prev.tabSize,
@@ -3200,6 +3374,16 @@ export default function App() {
     setQuickOpenVisible(false);
     setEditorFocusSeq((s) => s + 1);
   }, []);
+  const revealTabInSidebar = useCallback((tabPath: string) => {
+    if (!tabPath || tabPath.startsWith("untitled://")) return;
+    setShowLeft(true);
+    setLeftTab("files");
+    const ownerProj = projectsRef.current.find((p) => isSubpathOf(tabPath, p));
+    if (ownerProj) {
+      setCollapsedProjects((prev) => (prev[ownerProj] ? { ...prev, [ownerProj]: false } : prev));
+    }
+    setRevealFileSeq((s) => s + 1);
+  }, []);
   const handleOpenAccountModal = useCallback(() => setAccountModalOpen(true), []);
   const handleAgentConnectionChange = useCallback((connected: boolean, label: string) => {
     setAcpConnected(connected);
@@ -3562,10 +3746,13 @@ export default function App() {
       autoApproveAgent: next.autoApproveAgent,
     });
     if (settingsJsonLoadedRef.current) {
-      void settingsSave({
+      if (settingsSaveTimerRef.current !== null) {
+        window.clearTimeout(settingsSaveTimerRef.current);
+      }
+      const payload = {
         themeName: next.themeName,
         iconPackId: next.iconPackId || DEFAULT_ICON_PACK_ID,
-        uiStyle: next.uiStyle === "modern" ? "modern" : "classic",
+        uiStyle: next.uiStyle === "classic" ? "classic" : "modern",
         editorFontSize: next.editorFontSize,
         sidebarFontSize: next.sidebarFontSize,
         chatFontSize: next.chatFontSize,
@@ -3585,7 +3772,11 @@ export default function App() {
         ensure_newline_at_eof_on_save: next.ensureNewlineAtEofOnSave,
         trim_trailing_whitespace_on_save: next.trimTrailingWhitespaceOnSave,
         autoApproveAgent: next.autoApproveAgent,
-      }).catch(() => {});
+      };
+      settingsSaveTimerRef.current = window.setTimeout(() => {
+        settingsSaveTimerRef.current = null;
+        void settingsSave(payload).catch(() => {});
+      }, 250);
     }
   }, []);
 
@@ -4401,6 +4592,11 @@ export default function App() {
                             <FileTree
                               rootPath={projDir}
                               activeFilePath={activeTabPath}
+                              revealSeq={
+                                activeTabPath && isSubpathOf(activeTabPath, projDir)
+                                  ? revealFileSeq
+                                  : 0
+                              }
                               gitFileMap={isActiveProject ? gitFileMap : EMPTY_GIT_MAP}
                               gitDirtyDirs={isActiveProject ? gitDirtyDirs : EMPTY_DIR_SET}
                               onSelectFile={handleFileTreeSelectFile}
@@ -4506,6 +4702,9 @@ export default function App() {
                       setDiffView(null);
                       setShowingFindResults(false);
                       setActiveTabPath(tab.path);
+                      if (!tab.isUntitled) {
+                        revealTabInSidebar(tab.path);
+                      }
                     }}
                     onAuxClick={(e) => {
                       if (e.button === 1) {

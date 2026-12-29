@@ -1,8 +1,32 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
+/**
+ * Workaround for xtermjs/xterm.js#5800:
+ * @xterm/xterm@6.0.0 ships pre-minified ESM (`xterm.mjs`) containing a dead local enum IIFE
+ * inside `InputHandler.requestMode`: `let r;(P=>(...NOT_RECOGNIZED...))(r||={});`.
+ * Rollup strips `let r;` as unread and emits `(void 0||(i={}))`, throwing `ReferenceError`
+ * in strict-mode production builds whenever `vi`/`vim` sends DECRQM (`CSI ? ... $ p`),
+ * crashing xterm's input parser. Removing the unused enum IIFE prevents the crash cleanly.
+ */
+function fixXtermV6RequestMode(): Plugin {
+  const deadEnumRe =
+    /let\s+([a-zA-Z_$][\w$]*);\(\s*[a-zA-Z_$][\w$]*\s*=>\s*\([^)]*NOT_RECOGNIZED[^)]*PERMANENTLY_RESET[^)]*\)\)\(\s*\1\s*\|\|=\s*\{\}\s*\);/;
+  return {
+    name: "fix-xterm-v6-request-mode",
+    enforce: "pre",
+    transform(code, id) {
+      if (!id.includes("@xterm/xterm")) return null;
+      if (!code.includes("NOT_RECOGNIZED")) return null;
+      const patched = code.replace(deadEnumRe, "");
+      if (patched === code) return null;
+      return { code: patched, map: null };
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [fixXtermV6RequestMode(), react()],
   clearScreen: false,
   server: {
     port: 1420,

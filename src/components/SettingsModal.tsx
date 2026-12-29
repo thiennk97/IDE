@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
   Download,
   Edit3,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   Palette,
   Plug,
@@ -16,6 +20,7 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  Type,
   Upload,
   Wrench,
   X,
@@ -341,6 +346,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [rulerColDraft, setRulerColDraft] = useState<string>(String(settings.rulerColumn));
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    ui: true,
+    fonts: true,
+    editor: false,
+    files: false,
+    agent: false,
+  });
+  const toggleGroup = (key: string) =>
+    setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  const allGroupsOpen = Object.values(openGroups).every(Boolean);
+  const toggleAllGroups = () => {
+    const next = !allGroupsOpen;
+    setOpenGroups({ ui: next, fonts: next, editor: next, files: next, agent: next });
+  };
   const missingSetupCount = setupDeps.filter((d) => !d.installed).length;
 
   useEffect(() => {
@@ -830,326 +849,424 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="settings-modal-body">
           {activeTab === "general" && (
-            <>
-              <section className="settings-section">
-                <div className="settings-section-title">Giao diện & Editor</div>
+            <div className="settings-accordion-list">
+              <div className="settings-groups-toolbar">
+                <span className="settings-groups-hint">Bấm tiêu đề cụm để mở rộng hoặc thu gọn</span>
+                <button
+                  type="button"
+                  className="settings-groups-toggle-all"
+                  onClick={toggleAllGroups}
+                >
+                  {allGroupsOpen ? "Thu gọn tất cả" : "Mở tất cả"}
+                </button>
+              </div>
 
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">Phong cách giao diện (UI Style)</div>
-                    <div className="settings-desc">
-                      Classic giữ nguyên phong cách Sublime cũ; Modern dùng kính mờ, viền mảnh & pill hiện đại
-                    </div>
-                  </div>
-                  <div className="settings-segmented">
-                    <button
-                      type="button"
-                      className={settings.uiStyle !== "modern" ? "active" : ""}
-                      onClick={() => patch("uiStyle", "classic")}
-                    >
-                      Classic
-                    </button>
-                    <button
-                      type="button"
-                      className={settings.uiStyle === "modern" ? "active" : ""}
-                      onClick={() => patch("uiStyle", "modern")}
-                    >
-                      Modern
-                    </button>
-                  </div>
-                </div>
-
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">Cỡ chữ Editor ({settings.editorFontSize}px)</div>
-                    <div className="settings-desc">Kích thước chữ trong khung soạn thảo code</div>
-                  </div>
-                  <input
-                    type="range"
-                    min={10}
-                    max={22}
-                    step={1}
-                    value={settings.editorFontSize}
-                    onChange={(e) => patch("editorFontSize", Number(e.target.value))}
-                    className="settings-range"
-                  />
-                </div>
-
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">Cỡ chữ cây thư mục ({settings.sidebarFontSize}px)</div>
-                    <div className="settings-desc">Kích thước chữ tên file & thư mục ở sidebar bên trái</div>
-                  </div>
-                  <input
-                    type="range"
-                    min={11}
-                    max={18}
-                    step={0.5}
-                    value={settings.sidebarFontSize}
-                    onChange={(e) => patch("sidebarFontSize", Number(e.target.value))}
-                    className="settings-range"
-                  />
-                </div>
-
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">Kích thước Tab (Spaces)</div>
-                    <div className="settings-desc">Số khoảng trắng cho mỗi mức thụt lề</div>
-                  </div>
-                  <div className="settings-segmented">
-                    <button
-                      type="button"
-                      className={settings.tabSize === 2 ? "active" : ""}
-                      onClick={() => patch("tabSize", 2)}
-                    >
-                      2 spaces
-                    </button>
-                    <button
-                      type="button"
-                      className={settings.tabSize === 4 ? "active" : ""}
-                      onClick={() => patch("tabSize", 4)}
-                    >
-                      4 spaces
-                    </button>
-                  </div>
-                </div>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Tự xuống dòng (Word Wrap)</div>
-                    <div className="settings-desc">Tự ngắt dòng dài cho vừa khung editor</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.wordWrap}
-                    onChange={(e) => patch("wordWrap", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Đường kẻ giới hạn cột (Editor Ruler)</div>
-                    <div className="settings-desc">
-                      <code>ruler_enabled</code> — hiển thị đường kẻ dọc đánh dấu độ dài dòng trong editor
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.rulerEnabled}
-                    onChange={(e) => patch("rulerEnabled", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                <div className={`settings-row ${!settings.rulerEnabled ? "disabled-row" : ""}`}>
-                  <div className="settings-info">
-                    <div className="settings-label">Vị trí cột Ruler ({settings.rulerColumn} ký tự)</div>
-                    <div className="settings-desc">
-                      <code>ruler_column</code> — chọn nhanh 80 / 100 / 120 hoặc nhập số cột (40–200)
-                    </div>
-                  </div>
-                  <div className="settings-ruler-controls">
-                    <div className="settings-segmented">
-                      {[80, 100, 120].map((col) => (
+              {/* 1. Giao diện (UI) */}
+              <section className={`settings-group-card ${openGroups.ui ? "open" : ""}`}>
+                <button
+                  type="button"
+                  className="settings-group-header"
+                  onClick={() => toggleGroup("ui")}
+                >
+                  {openGroups.ui ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <Palette size={13} className="settings-group-icon" />
+                  <span className="settings-group-title">Giao diện</span>
+                  <span className="settings-group-summary">
+                    {settings.uiStyle === "classic" ? "Classic" : "Modern"}
+                  </span>
+                </button>
+                {openGroups.ui && (
+                  <div className="settings-group-body">
+                    <div className="settings-row">
+                      <div className="settings-info">
+                        <div className="settings-label">Phong cách giao diện (UI Style)</div>
+                        <div className="settings-desc">
+                          Modern (mặc định) dùng kính mờ, viền mảnh & pill hiện đại; Classic giữ phong cách Sublime cũ
+                        </div>
+                      </div>
+                      <div className="settings-segmented">
                         <button
-                          key={col}
                           type="button"
-                          disabled={!settings.rulerEnabled}
-                          className={settings.rulerColumn === col ? "active" : ""}
-                          onClick={() => patch("rulerColumn", col)}
+                          className={settings.uiStyle !== "classic" ? "active" : ""}
+                          onClick={() => patch("uiStyle", "modern")}
                         >
-                          {col}
+                          Modern
                         </button>
-                      ))}
-                    </div>
-                    <input
-                      type="number"
-                      min={40}
-                      max={200}
-                      step={1}
-                      disabled={!settings.rulerEnabled}
-                      className="settings-number-input"
-                      value={rulerColDraft}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setRulerColDraft(raw);
-                        const val = Number(raw);
-                        if (raw.trim() !== "" && Number.isFinite(val) && val >= 40 && val <= 200) {
-                          patch("rulerColumn", Math.round(val));
-                        }
-                      }}
-                      onBlur={() => {
-                        const val = Number(rulerColDraft);
-                        const next =
-                          rulerColDraft.trim() !== "" && Number.isFinite(val)
-                            ? Math.max(40, Math.min(200, Math.round(val)))
-                            : settings.rulerColumn;
-                        setRulerColDraft(String(next));
-                        if (next !== settings.rulerColumn) {
-                          patch("rulerColumn", next);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          (e.currentTarget as HTMLInputElement).blur();
-                        }
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Tiên đoán từ / Gợi ý code (Autocomplete)</div>
-                    <div className="settings-desc">
-                      <code>auto_complete</code> — bật/tắt popup gợi ý code khi gõ hoặc bấm Ctrl+Space
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.autoComplete}
-                    onChange={(e) => patch("autoComplete", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Tự bật gợi ý ngay khi đang gõ</div>
-                    <div className="settings-desc">
-                      <code>auto_complete_on_typing</code> — tắt nếu chỉ muốn gợi ý khi bấm Ctrl+Space
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.autoCompleteOnTyping}
-                    disabled={!settings.autoComplete}
-                    onChange={(e) => patch("autoCompleteOnTyping", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Tự động lưu khi chuyển tab / rời editor</div>
-                    <div className="settings-desc">
-                      Tự lưu file chưa lưu để Agent luôn đọc đúng bản mới nhất
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.autoSaveOnBlur}
-                    onChange={(e) => patch("autoSaveOnBlur", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Tự thêm dòng trống cuối file khi lưu</div>
-                    <div className="settings-desc">
-                      <code>ensure_newline_at_eof_on_save</code> — luôn đảm bảo 1 dòng trống (LF) ở cuối file
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.ensureNewlineAtEofOnSave}
-                    onChange={(e) => patch("ensureNewlineAtEofOnSave", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Xoá khoảng trắng thừa cuối dòng khi lưu</div>
-                    <div className="settings-desc">
-                      <code>trim_trailing_whitespace_on_save</code> — loại bỏ space/tab thừa ở cuối mỗi dòng
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.trimTrailingWhitespaceOnSave}
-                    onChange={(e) => patch("trimTrailingWhitespaceOnSave", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
-
-                {settingsFilePath && onOpenFile && (
-                  <div className="settings-row">
-                    <div className="settings-info">
-                      <div className="settings-label">File cấu hình JSON</div>
-                      <div className="settings-desc">
-                        <code>{settingsFilePath}</code> — chỉnh trực tiếp & lưu để áp dụng ngay
+                        <button
+                          type="button"
+                          className={settings.uiStyle === "classic" ? "active" : ""}
+                          onClick={() => patch("uiStyle", "classic")}
+                        >
+                          Classic
+                        </button>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="mcp-btn secondary"
-                      onClick={() => onOpenFile(settingsFilePath)}
-                    >
-                      <Edit3 size={12} />
-                      <span>Mở settings.json</span>
-                    </button>
                   </div>
                 )}
               </section>
 
-              <section className="settings-section">
-                <div className="settings-section-title">Khung chat Agent & Terminal</div>
+              {/* 2. Cỡ chữ (Font Size) */}
+              <section className={`settings-group-card ${openGroups.fonts ? "open" : ""}`}>
+                <button
+                  type="button"
+                  className="settings-group-header"
+                  onClick={() => toggleGroup("fonts")}
+                >
+                  {openGroups.fonts ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <Type size={13} className="settings-group-icon" />
+                  <span className="settings-group-title">Cỡ chữ (Font Size)</span>
+                  <span className="settings-group-summary">
+                    Editor {settings.editorFontSize}px • Sidebar {settings.sidebarFontSize}px • Chat {settings.chatFontSize}px • Term {settings.terminalFontSize}px
+                  </span>
+                </button>
+                {openGroups.fonts && (
+                  <div className="settings-group-body">
+                    <div className="settings-row">
+                      <div className="settings-info">
+                        <div className="settings-label">Cỡ chữ Editor ({settings.editorFontSize}px)</div>
+                        <div className="settings-desc">Kích thước chữ trong khung soạn thảo code (10–22px)</div>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={22}
+                        step={1}
+                        value={settings.editorFontSize}
+                        onChange={(e) => patch("editorFontSize", Number(e.target.value))}
+                        className="settings-range"
+                      />
+                    </div>
 
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">Cỡ chữ trò chuyện ({settings.chatFontSize}px)</div>
-                    <div className="settings-desc">
-                      Kích thước chữ tin nhắn User, Assistant và Markdown
+                    <div className="settings-row">
+                      <div className="settings-info">
+                        <div className="settings-label">Cỡ chữ cây thư mục ({settings.sidebarFontSize}px)</div>
+                        <div className="settings-desc">Kích thước chữ tên file & thư mục ở sidebar trái (10–18px)</div>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={18}
+                        step={0.5}
+                        value={settings.sidebarFontSize}
+                        onChange={(e) => patch("sidebarFontSize", Number(e.target.value))}
+                        className="settings-range"
+                      />
+                    </div>
+
+                    <div className="settings-row">
+                      <div className="settings-info">
+                        <div className="settings-label">Cỡ chữ Chat Agent ({settings.chatFontSize}px)</div>
+                        <div className="settings-desc">Kích thước chữ tin nhắn User, Assistant và Markdown (12–18px)</div>
+                      </div>
+                      <input
+                        type="range"
+                        min={12}
+                        max={18}
+                        step={0.5}
+                        value={settings.chatFontSize}
+                        onChange={(e) => patch("chatFontSize", Number(e.target.value))}
+                        className="settings-range"
+                      />
+                    </div>
+
+                    <div className="settings-row">
+                      <div className="settings-info">
+                        <div className="settings-label">Cỡ chữ Terminal ({settings.terminalFontSize}px)</div>
+                        <div className="settings-desc">Kích thước chữ trong khung Terminal tích hợp (10–22px)</div>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={22}
+                        step={1}
+                        value={settings.terminalFontSize}
+                        onChange={(e) => patch("terminalFontSize", Number(e.target.value))}
+                        className="settings-range"
+                      />
                     </div>
                   </div>
-                  <input
-                    type="range"
-                    min={12.5}
-                    max={17.5}
-                    step={0.5}
-                    value={settings.chatFontSize}
-                    onChange={(e) => patch("chatFontSize", Number(e.target.value))}
-                    className="settings-range"
-                  />
-                </div>
-
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">
-                      Cỡ chữ Terminal ({settings.terminalFontSize}px)
-                    </div>
-                    <div className="settings-desc">Kích thước chữ trong khung Terminal tích hợp</div>
-                  </div>
-                  <input
-                    type="range"
-                    min={11}
-                    max={18}
-                    step={1}
-                    value={settings.terminalFontSize}
-                    onChange={(e) => patch("terminalFontSize", Number(e.target.value))}
-                    className="settings-range"
-                  />
-                </div>
-
-                <label className="settings-row clickable">
-                  <div className="settings-info">
-                    <div className="settings-label">Tự động duyệt quyền Agent (Auto-Approve)</div>
-                    <div className="settings-desc">
-                      Cho phép Agent tự chạy lệnh & sửa file không cần hỏi từng bước
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.autoApproveAgent}
-                    onChange={(e) => patch("autoApproveAgent", e.target.checked)}
-                    className="settings-toggle"
-                  />
-                </label>
+                )}
               </section>
-            </>
+
+              {/* 3. Soạn thảo (Editor & Ruler) */}
+              <section className={`settings-group-card ${openGroups.editor ? "open" : ""}`}>
+                <button
+                  type="button"
+                  className="settings-group-header"
+                  onClick={() => toggleGroup("editor")}
+                >
+                  {openGroups.editor ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <Code2 size={13} className="settings-group-icon" />
+                  <span className="settings-group-title">Soạn thảo (Editor & Ruler)</span>
+                  <span className="settings-group-summary">
+                    Tab {settings.tabSize}
+                    {settings.wordWrap ? " • Wrap" : ""}
+                    {settings.rulerEnabled ? ` • Ruler ${settings.rulerColumn}` : ""}
+                  </span>
+                </button>
+                {openGroups.editor && (
+                  <div className="settings-group-body">
+                    <div className="settings-row">
+                      <div className="settings-info">
+                        <div className="settings-label">Kích thước Tab (Spaces)</div>
+                        <div className="settings-desc">Số khoảng trắng cho mỗi mức thụt lề</div>
+                      </div>
+                      <div className="settings-segmented">
+                        <button
+                          type="button"
+                          className={settings.tabSize === 2 ? "active" : ""}
+                          onClick={() => patch("tabSize", 2)}
+                        >
+                          2 spaces
+                        </button>
+                        <button
+                          type="button"
+                          className={settings.tabSize === 4 ? "active" : ""}
+                          onClick={() => patch("tabSize", 4)}
+                        >
+                          4 spaces
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Tự xuống dòng (Word Wrap)</div>
+                        <div className="settings-desc">Tự ngắt dòng dài cho vừa khung editor</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.wordWrap}
+                        onChange={(e) => patch("wordWrap", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Đường kẻ giới hạn cột (Editor Ruler)</div>
+                        <div className="settings-desc">
+                          <code>ruler_enabled</code> — hiển thị đường kẻ dọc đánh dấu độ dài dòng trong editor
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.rulerEnabled}
+                        onChange={(e) => patch("rulerEnabled", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+
+                    <div className={`settings-row ${!settings.rulerEnabled ? "disabled-row" : ""}`}>
+                      <div className="settings-info">
+                        <div className="settings-label">Vị trí cột Ruler ({settings.rulerColumn} ký tự)</div>
+                        <div className="settings-desc">
+                          <code>ruler_column</code> — chọn nhanh 80 / 100 / 120 hoặc nhập số cột (40–200)
+                        </div>
+                      </div>
+                      <div className="settings-ruler-controls">
+                        <div className="settings-segmented">
+                          {[80, 100, 120].map((col) => (
+                            <button
+                              key={col}
+                              type="button"
+                              disabled={!settings.rulerEnabled}
+                              className={settings.rulerColumn === col ? "active" : ""}
+                              onClick={() => patch("rulerColumn", col)}
+                            >
+                              {col}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="number"
+                          min={40}
+                          max={200}
+                          step={1}
+                          disabled={!settings.rulerEnabled}
+                          className="settings-number-input"
+                          value={rulerColDraft}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setRulerColDraft(raw);
+                            const val = Number(raw);
+                            if (raw.trim() !== "" && Number.isFinite(val) && val >= 40 && val <= 200) {
+                              patch("rulerColumn", Math.round(val));
+                            }
+                          }}
+                          onBlur={() => {
+                            const val = Number(rulerColDraft);
+                            const next =
+                              rulerColDraft.trim() !== "" && Number.isFinite(val)
+                                ? Math.max(40, Math.min(200, Math.round(val)))
+                                : settings.rulerColumn;
+                            setRulerColDraft(String(next));
+                            if (next !== settings.rulerColumn) {
+                              patch("rulerColumn", next);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              (e.currentTarget as HTMLInputElement).blur();
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Tiên đoán từ / Gợi ý code (Autocomplete)</div>
+                        <div className="settings-desc">
+                          <code>auto_complete</code> — bật/tắt popup gợi ý code khi gõ hoặc bấm Ctrl+Space
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoComplete}
+                        onChange={(e) => patch("autoComplete", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Tự bật gợi ý ngay khi đang gõ</div>
+                        <div className="settings-desc">
+                          <code>auto_complete_on_typing</code> — tắt nếu chỉ muốn gợi ý khi bấm Ctrl+Space
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoCompleteOnTyping}
+                        disabled={!settings.autoComplete}
+                        onChange={(e) => patch("autoCompleteOnTyping", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+                  </div>
+                )}
+              </section>
+
+              {/* 4. Lưu & File */}
+              <section className={`settings-group-card ${openGroups.files ? "open" : ""}`}>
+                <button
+                  type="button"
+                  className="settings-group-header"
+                  onClick={() => toggleGroup("files")}
+                >
+                  {openGroups.files ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <FileText size={13} className="settings-group-icon" />
+                  <span className="settings-group-title">File & Tự động lưu</span>
+                  <span className="settings-group-summary">
+                    {settings.autoSaveOnBlur ? "Auto-save" : "Thủ công"}
+                    {settings.ensureNewlineAtEofOnSave ? " • EOF LF" : ""}
+                    {settings.trimTrailingWhitespaceOnSave ? " • Trim" : ""}
+                  </span>
+                </button>
+                {openGroups.files && (
+                  <div className="settings-group-body">
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Tự động lưu khi chuyển tab / rời editor</div>
+                        <div className="settings-desc">
+                          Tự lưu file chưa lưu để Agent luôn đọc đúng bản mới nhất
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoSaveOnBlur}
+                        onChange={(e) => patch("autoSaveOnBlur", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Tự thêm dòng trống cuối file khi lưu</div>
+                        <div className="settings-desc">
+                          <code>ensure_newline_at_eof_on_save</code> — luôn đảm bảo 1 dòng trống (LF) ở cuối file
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.ensureNewlineAtEofOnSave}
+                        onChange={(e) => patch("ensureNewlineAtEofOnSave", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Xoá khoảng trắng thừa cuối dòng khi lưu</div>
+                        <div className="settings-desc">
+                          <code>trim_trailing_whitespace_on_save</code> — loại bỏ space/tab thừa ở cuối mỗi dòng
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.trimTrailingWhitespaceOnSave}
+                        onChange={(e) => patch("trimTrailingWhitespaceOnSave", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+
+                    {settingsFilePath && onOpenFile && (
+                      <div className="settings-row">
+                        <div className="settings-info">
+                          <div className="settings-label">File cấu hình JSON</div>
+                          <div className="settings-desc">
+                            <code>{settingsFilePath}</code> — chỉnh trực tiếp & lưu để áp dụng ngay
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="mcp-btn secondary"
+                          onClick={() => onOpenFile(settingsFilePath)}
+                        >
+                          <Edit3 size={12} />
+                          <span>Mở settings.json</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* 5. Agent AI */}
+              <section className={`settings-group-card ${openGroups.agent ? "open" : ""}`}>
+                <button
+                  type="button"
+                  className="settings-group-header"
+                  onClick={() => toggleGroup("agent")}
+                >
+                  {openGroups.agent ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <Sparkles size={13} className="settings-group-icon" />
+                  <span className="settings-group-title">Agent AI</span>
+                  <span className="settings-group-summary">
+                    {settings.autoApproveAgent ? "Auto-Approve" : "Hỏi xác nhận"}
+                  </span>
+                </button>
+                {openGroups.agent && (
+                  <div className="settings-group-body">
+                    <label className="settings-row clickable">
+                      <div className="settings-info">
+                        <div className="settings-label">Tự động duyệt quyền Agent (Auto-Approve)</div>
+                        <div className="settings-desc">
+                          Cho phép Agent tự chạy lệnh & sửa file không cần hỏi từng bước
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoApproveAgent}
+                        onChange={(e) => patch("autoApproveAgent", e.target.checked)}
+                        className="settings-toggle"
+                      />
+                    </label>
+                  </div>
+                )}
+              </section>
+            </div>
           )}
 
           {activeTab === "packages" && (

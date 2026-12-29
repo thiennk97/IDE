@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Nâng cấp Terminal chuẩn native (không nuốt phím Ctrl+* trong vim/nano/git commit --amend, FIFO writer giữ đúng thứ tự phím, bổ sung LANG=en_US.UTF-8, ResizeObserver tự fit khi đóng/mở sidebar, dán Cmd+V không hiện popup Paste), tắt triệt để tiên đoán/autocorrect trên ô chat Agent và toàn bộ input/textarea, thêm Editor Ruler cấu hình bật/tắt & cột tùy chọn, thêm tùy chọn Phong cách giao diện (UI Style: Classic / Modern kính mờ, mặc định Classic) trong Settings, dọn gọn mục Theme & Icon trùng ở tab Chung, và hỗ trợ nhấn lại Cmd+P / Cmd+F để đóng nhanh."
+          BODY="MatchBoxIDE ${TAG} — Sửa triệt để lỗi đứng cứng vi/vim/git commit --amend trong Terminal (fix bug Vite minify @xterm/xterm v6 requestMode + fallback EDITOR=vim), đặt giao diện Modern làm mặc định & bỏ viền trái dày trên cây thư mục, sửa toàn bộ chữ trắng trên nền sáng của theme Daylight, tự nhớ & khôi phục các tab đang mở kèm tự xổ cây thư mục khi mở lại app, click chuột trái vào tab header luôn cuộn đúng tới file ở Sidebar trái, gom gọn tab Settings Chung thành 5 cụm đóng/mở kèm cỡ chữ Terminal (10–22px), đặt cỡ chữ thư mục mặc định 11px và tối ưu mở Settings mượt hết lag."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

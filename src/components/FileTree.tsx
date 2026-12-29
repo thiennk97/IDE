@@ -11,6 +11,7 @@ const FOLDER_PAGE_SIZE = 500;
 interface FileTreeProps {
   rootPath: string;
   activeFilePath: string | null;
+  revealSeq?: number;
   gitFileMap: Record<string, GitDecorStatus>;
   gitDirtyDirs: Set<string>;
   onSelectFile: (path: string, rootPath?: string) => void;
@@ -23,6 +24,7 @@ interface TreeNodeProps {
   rootPath: string;
   depth: number;
   activeFilePath: string | null;
+  revealSeq?: number;
   gitFileMap: Record<string, GitDecorStatus>;
   gitDirtyDirs: Set<string>;
   onSelectFile: (path: string, rootPath?: string) => void;
@@ -54,6 +56,7 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
     rootPath,
     depth,
     activeFilePath,
+    revealSeq = 0,
     gitFileMap,
     gitDirtyDirs,
     onSelectFile,
@@ -102,13 +105,13 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
       [entry.path]
     );
 
-    // Auto-expand ancestor folders when activeFilePath changes
+    // Auto-expand ancestor folders when activeFilePath changes or reveal is triggered
     useEffect(() => {
       if (entry.isDir && isAncestorDir(entry.path, activeFilePath)) {
         setExpanded(true);
         void loadChildren(false);
       }
-    }, [activeFilePath, entry.isDir, entry.path, loadChildren]);
+    }, [activeFilePath, revealSeq, entry.isDir, entry.path, loadChildren]);
 
     // Reload already-expanded folders when refreshTrigger changes (after create/rename/delete)
     useEffect(() => {
@@ -121,9 +124,12 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
 
     useEffect(() => {
       if (isActive && rowRef.current) {
-        rowRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        rowRef.current.scrollIntoView({
+          block: revealSeq > 0 ? "center" : "nearest",
+          behavior: "smooth",
+        });
       }
-    }, [isActive]);
+    }, [isActive, revealSeq]);
 
     const toggleDir = async () => {
       if (!entry.isDir) {
@@ -201,6 +207,7 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
               rootPath={rootPath}
               depth={depth + 1}
               activeFilePath={activeFilePath}
+              revealSeq={revealSeq}
               gitFileMap={gitFileMap}
               gitDirtyDirs={gitDirtyDirs}
               onSelectFile={onSelectFile}
@@ -235,6 +242,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(
   ({
     rootPath,
     activeFilePath,
+    revealSeq = 0,
     gitFileMap,
     gitDirtyDirs,
     onSelectFile,
@@ -283,6 +291,7 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(
             rootPath={rootPath}
             depth={0}
             activeFilePath={activeFilePath}
+            revealSeq={revealSeq}
             gitFileMap={gitFileMap}
             gitDirtyDirs={gitDirtyDirs}
             onSelectFile={onSelectFile}

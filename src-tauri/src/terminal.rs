@@ -172,6 +172,16 @@ pub async fn term_spawn(
             {
                 cmd.env("LC_CTYPE", "en_US.UTF-8");
             }
+            if std::env::var("EDITOR")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+                && std::env::var("VISUAL")
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true)
+                && crate::deps::find_executable("vim").is_some()
+            {
+                cmd.env("EDITOR", "vim");
+            }
         }
 
         let mut child = pair

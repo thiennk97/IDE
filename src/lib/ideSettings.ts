@@ -28,9 +28,9 @@ export interface IdeSettings {
 export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   themeName: "mariana",
   iconPackId: DEFAULT_ICON_PACK_ID,
-  uiStyle: "classic",
+  uiStyle: "modern",
   editorFontSize: 14,
-  sidebarFontSize: 13.5,
+  sidebarFontSize: 11,
   chatFontSize: 14.5,
   terminalFontSize: 13,
   tabSize: 2,
