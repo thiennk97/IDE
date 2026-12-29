@@ -156,7 +156,7 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn path_to_uri(path: &str) -> String {
+pub fn path_to_uri(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     let encoded = percent_encode_path(&normalized);
     if encoded.starts_with('/') {
@@ -167,7 +167,7 @@ fn path_to_uri(path: &str) -> String {
     }
 }
 
-fn uri_to_path(uri: &str) -> String {
+pub fn uri_to_path(uri: &str) -> String {
     let stripped = uri
         .strip_prefix("file://localhost")
         .or_else(|| uri.strip_prefix("file://"))
@@ -306,7 +306,7 @@ async fn send_lsp_request(
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn parse_diagnostics(params: &Value) -> Option<LspDiagnosticsPayload> {
+pub fn parse_diagnostics(params: &Value) -> Option<LspDiagnosticsPayload> {
     let uri = params.get("uri")?.as_str()?;
     let path = uri_to_path(uri);
     let raw_diags = params.get("diagnostics")?.as_array()?;
@@ -755,7 +755,7 @@ pub async fn lsp_hover(
     Ok(if trimmed.is_empty() { None } else { Some(trimmed) })
 }
 
-fn parse_lsp_location(loc: &Value) -> Option<LspLocation> {
+pub fn parse_lsp_location(loc: &Value) -> Option<LspLocation> {
     // Supports both Location ({uri, range}) and LocationLink ({targetUri, targetSelectionRange})
     let uri = loc
         .get("uri")
@@ -837,7 +837,7 @@ pub async fn lsp_definition(
     Ok(locations)
 }
 
-fn completion_kind_name(kind: u64) -> &'static str {
+pub fn completion_kind_name(kind: u64) -> &'static str {
     match kind {
         2 | 3 => "function",
         4 => "method",

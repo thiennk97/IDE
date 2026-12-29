@@ -48,7 +48,11 @@ pub struct UserSettingsFile {
 #[tauri::command]
 pub fn settings_load() -> Result<UserSettingsFile, String> {
     let dir = matchbox_home_dir()?;
-    fs::create_dir_all(&dir)
+    settings_load_from_dir(&dir)
+}
+
+pub fn settings_load_from_dir(dir: &Path) -> Result<UserSettingsFile, String> {
+    fs::create_dir_all(dir)
         .map_err(|e| format!("Cannot create config dir {}: {}", dir.display(), e))?;
     let file_path = dir.join("settings.json");
 
@@ -94,7 +98,11 @@ pub fn settings_load() -> Result<UserSettingsFile, String> {
 #[tauri::command]
 pub fn settings_save(settings: Value) -> Result<String, String> {
     let dir = matchbox_home_dir()?;
-    fs::create_dir_all(&dir)
+    settings_save_to_dir(&dir, settings)
+}
+
+pub fn settings_save_to_dir(dir: &Path, settings: Value) -> Result<String, String> {
+    fs::create_dir_all(dir)
         .map_err(|e| format!("Cannot create config dir {}: {}", dir.display(), e))?;
     let file_path = dir.join("settings.json");
     let text = format!(
@@ -138,7 +146,7 @@ Editing and saving any file inside this folder auto-reloads Themes & Icon Packs 
 
 /// Strip JSONC `//` and `/* */` comments and trailing commas so VS Code themes &
 /// `.sublime-color-scheme` files parse cleanly as standard JSON.
-fn strip_jsonc(input: &str) -> String {
+pub fn strip_jsonc(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -239,7 +247,7 @@ fn strip_jsonc(input: &str) -> String {
     clean
 }
 
-fn sanitize_slug(raw: &str) -> String {
+pub fn sanitize_slug(raw: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
     for ch in raw.chars() {
@@ -260,7 +268,7 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn read_package_dir(dir: &Path, allowed_exts: &[&str]) -> Vec<CustomPackageFile> {
+pub fn read_package_dir(dir: &Path, allowed_exts: &[&str]) -> Vec<CustomPackageFile> {
     let mut items = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return items;
@@ -333,7 +341,7 @@ fn load_bundle_sync() -> Result<PackagesBundle, String> {
     })
 }
 
-fn import_package_file(source_path: &str, target_dir: &Path, default_ext: &str) -> Result<String, String> {
+pub fn import_package_file(source_path: &str, target_dir: &Path, default_ext: &str) -> Result<String, String> {
     let src = Path::new(source_path);
     if !src.is_file() {
         return Err(format!("File not found: {}", source_path));

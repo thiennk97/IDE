@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "matchbox-ide"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "ignore",
  "notify",
@@ -1872,6 +1872,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
 ]
 

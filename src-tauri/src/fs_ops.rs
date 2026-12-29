@@ -740,7 +740,7 @@ fn resolve_rg() -> String {
     crate::deps::resolve_rg()
 }
 
-fn byte_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
+pub fn byte_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(text.len());
     let mut idx = clamped;
     while idx > 0 && !text.is_char_boundary(idx) {
@@ -757,7 +757,7 @@ fn is_strict_word_char(ch: char) -> bool {
 /// Unlike ripgrep's `-w` (which treats `-` as a word boundary so `foo` matches `foo-bar`
 /// and `user-id` matches `data-user-id` / `user-id-2`), this rejects hyphen/underscore/alnum
 /// neighbours on whichever side of the match starts/ends with an identifier character.
-fn passes_strict_whole_word(text: &str, start_b: usize, end_b: usize) -> bool {
+pub fn passes_strict_whole_word(text: &str, start_b: usize, end_b: usize) -> bool {
     if start_b > end_b || end_b > text.len()
         || !text.is_char_boundary(start_b)
         || !text.is_char_boundary(end_b)
@@ -792,6 +792,31 @@ fn passes_strict_whole_word(text: &str, start_b: usize, end_b: usize) -> bool {
 #[tauri::command]
 pub async fn search_workspace(
     state: State<'_, SearchState>,
+    root: String,
+    query: String,
+    case_sensitive: bool,
+    use_regex: Option<bool>,
+    whole_word: Option<bool>,
+    include_glob: Option<String>,
+    context_lines: Option<usize>,
+    max_matches: Option<usize>,
+) -> Result<SearchResponse, String> {
+    search_workspace_with_state(
+        &state,
+        root,
+        query,
+        case_sensitive,
+        use_regex,
+        whole_word,
+        include_glob,
+        context_lines,
+        max_matches,
+    )
+    .await
+}
+
+pub async fn search_workspace_with_state(
+    state: &SearchState,
     root: String,
     query: String,
     case_sensitive: bool,
@@ -1316,11 +1341,26 @@ pub async fn find_symbol_definitions(
 #[tauri::command]
 pub async fn get_git_status(root: String) -> Result<GitStatusSummary, String> {
     tokio::task::spawn_blocking(move || {
+        if crate::git_ops::find_worktree_toplevel(&root).is_none() {
+            return Ok(GitStatusSummary {
+                branch: String::new(),
+                changed_count: 0,
+            });
+        }
         let mut cmd = Command::new("git");
         crate::deps::configure_std_command(&mut cmd);
         let output = cmd
             .env("PATH", crate::deps::build_enriched_path())
-            .args(["status", "--short", "--branch"])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "status",
+                "--short",
+                "--branch",
+                "-uall",
+                "--",
+                ".",
+            ])
             .current_dir(&root)
             .output()
             .map_err(|e| format!("git status failed: {}", e))?;

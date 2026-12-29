@@ -23,6 +23,16 @@ struct GitRepoStamp {
     head_len: u64,
     head_ref_mtime_ms: u64,
     head_ref_len: u64,
+    head_oid_hash: u64,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 struct CachedGitBase {
@@ -53,6 +63,41 @@ fn path_stamp(p: &Path) -> (u64, u64) {
     }
 }
 
+pub(crate) fn find_worktree_toplevel(root: &str) -> Option<PathBuf> {
+    let p = Path::new(root);
+    for dir in p.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() || dot_git.is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_git_dir_uncached(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file() {
+            if let Some(resolved) = fs::read_to_string(&dot_git).ok().and_then(|content| {
+                let line = content.lines().next()?.trim();
+                let raw = line.strip_prefix("gitdir:")?.trim();
+                let p = PathBuf::from(raw);
+                if p.is_absolute() {
+                    Some(p)
+                } else {
+                    Some(dir.join(p))
+                }
+            }) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_git_dir(root: &str, git_dirs: &Arc<Mutex<HashMap<String, PathBuf>>>) -> Option<PathBuf> {
     if let Ok(guard) = git_dirs.lock() {
         if let Some(cached) = guard.get(root) {
@@ -62,29 +107,7 @@ fn resolve_git_dir(root: &str, git_dirs: &Arc<Mutex<HashMap<String, PathBuf>>>) 
         }
     }
     // Walk up ancestor directories so monorepo / subdirectory workspaces also resolve `.git`
-    let mut resolved: Option<PathBuf> = None;
-    for dir in Path::new(root).ancestors() {
-        let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
-            resolved = Some(dot_git);
-            break;
-        }
-        if dot_git.is_file() {
-            resolved = fs::read_to_string(&dot_git).ok().and_then(|content| {
-                let line = content.lines().next()?.trim();
-                let raw = line.strip_prefix("gitdir:")?.trim();
-                let p = PathBuf::from(raw);
-                if p.is_absolute() {
-                    Some(p)
-                } else {
-                    Some(dir.join(p))
-                }
-            });
-            if resolved.is_some() {
-                break;
-            }
-        }
-    }
+    let resolved = resolve_git_dir_uncached(Path::new(root));
     // Only cache resolved git dirs (never cache `None` permanently so `git init` works immediately)
     if let Some(ref git_dir) = resolved {
         if let Ok(mut guard) = git_dirs.lock() {
@@ -130,20 +153,36 @@ fn git_repo_stamp(
         return None;
     }
     let common_dir = resolve_common_git_dir(&git_dir);
-    // Also stamp the symbolic HEAD target ref (or packed-refs) so commits/resets invalidate cached HEAD baselines,
-    // checking both git_dir and commondir so linked Git worktrees work accurately.
-    let (head_ref_mtime_ms, head_ref_len) = fs::read_to_string(&head_path)
-        .ok()
+    // Also stamp & hash the symbolic HEAD target ref (or packed-refs) so commits/resets invalidate cached HEAD baselines,
+    // checking both git_dir and commondir so linked Git worktrees work accurately and same-length 41-byte OID updates never collide.
+    let head_content = fs::read_to_string(&head_path).ok();
+    let mut oid_hash_input = head_content
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let (head_ref_mtime_ms, head_ref_len) = head_content
+        .as_deref()
         .and_then(|content| {
             let line = content.lines().next()?.trim();
             let rel_ref = line.strip_prefix("ref:")?.trim();
-            let loose_stamp = path_stamp(&git_dir.join(rel_ref));
+            let local_ref = git_dir.join(rel_ref);
+            let loose_stamp = path_stamp(&local_ref);
             if loose_stamp.0 != 0 || loose_stamp.1 != 0 {
+                if let Ok(oid) = fs::read_to_string(&local_ref) {
+                    oid_hash_input.push('|');
+                    oid_hash_input.push_str(oid.trim());
+                }
                 return Some(loose_stamp);
             }
             if common_dir != git_dir {
-                let common_loose = path_stamp(&common_dir.join(rel_ref));
+                let common_ref = common_dir.join(rel_ref);
+                let common_loose = path_stamp(&common_ref);
                 if common_loose.0 != 0 || common_loose.1 != 0 {
+                    if let Ok(oid) = fs::read_to_string(&common_ref) {
+                        oid_hash_input.push('|');
+                        oid_hash_input.push_str(oid.trim());
+                    }
                     return Some(common_loose);
                 }
             }
@@ -155,6 +194,8 @@ fn git_repo_stamp(
         })
         .unwrap_or((0, 0));
 
+    let head_oid_hash = fnv1a_64(oid_hash_input.as_bytes());
+
     Some(GitRepoStamp {
         index_mtime_ms,
         index_len,
@@ -162,6 +203,7 @@ fn git_repo_stamp(
         head_len,
         head_ref_mtime_ms,
         head_ref_len,
+        head_oid_hash,
     })
 }
 
@@ -290,6 +332,7 @@ fn push_hunk_entries(
     old_lines: Vec<String>,
     new_start: usize,
     new_lines: Vec<String>,
+    base_has_nl: bool,
 ) {
     if hunks.len() >= MAX_GUTTER_HUNKS {
         return;
@@ -314,12 +357,14 @@ fn push_hunk_entries(
             new_count: 0,
             old_lines: Some(old_preview),
             new_lines: Some(new_preview),
+            base_has_trailing_newline: Some(base_has_nl),
         });
     } else if old_count == 0 {
         let cap = new_count.min(MAX_GUTTER_HUNKS.saturating_sub(hunks.len()));
         let hunk_end = new_start.saturating_add(new_count.saturating_sub(1));
         let mut old_opt = Some(old_preview);
         let mut new_opt = Some(new_preview);
+        let mut nl_opt = Some(base_has_nl);
         for offset in 0..cap {
             hunks.push(GitLineHunk {
                 line: new_start.saturating_add(offset),
@@ -332,6 +377,7 @@ fn push_hunk_entries(
                 new_count,
                 old_lines: old_opt.take(),
                 new_lines: new_opt.take(),
+                base_has_trailing_newline: nl_opt.take(),
             });
         }
     } else {
@@ -339,6 +385,7 @@ fn push_hunk_entries(
         let hunk_end = new_start.saturating_add(new_count.saturating_sub(1));
         let mut old_opt = Some(old_preview);
         let mut new_opt = Some(new_preview);
+        let mut nl_opt = Some(base_has_nl);
         for offset in 0..cap {
             let kind = if offset < old_count {
                 "modified"
@@ -356,16 +403,18 @@ fn push_hunk_entries(
                 new_count,
                 old_lines: old_opt.take(),
                 new_lines: new_opt.take(),
+                base_has_trailing_newline: nl_opt.take(),
             });
         }
     }
 }
 
 /// Computes git gutter hunks purely in-memory with zero disk I/O and zero subprocesses.
-fn diff_text_to_hunks_in_memory(base_norm: &str, live_norm: &str) -> Vec<GitLineHunk> {
+pub fn diff_text_to_hunks_in_memory(base_norm: &str, live_norm: &str) -> Vec<GitLineHunk> {
     if base_norm == live_norm {
         return Vec::new();
     }
+    let base_has_nl = base_norm.ends_with('\n');
     let old_lines = split_lines_for_diff(base_norm);
     let new_lines = split_lines_for_diff(live_norm);
 
@@ -390,7 +439,19 @@ fn diff_text_to_hunks_in_memory(base_norm: &str, live_norm: &str) -> Vec<GitLine
     let mid_new = &new_lines[prefix..new_lines.len() - suffix];
 
     if mid_old.is_empty() && mid_new.is_empty() {
-        return Vec::new();
+        let mut hunks = Vec::new();
+        if !old_lines.is_empty() && !new_lines.is_empty() {
+            let last_idx = old_lines.len();
+            push_hunk_entries(
+                &mut hunks,
+                last_idx,
+                vec![old_lines[last_idx - 1].to_string()],
+                new_lines.len(),
+                vec![new_lines[new_lines.len() - 1].to_string()],
+                base_has_nl,
+            );
+        }
+        return hunks;
     }
 
     let mut interner: HashMap<&str, u32> = HashMap::with_capacity(mid_old.len() + mid_new.len());
@@ -426,6 +487,7 @@ fn diff_text_to_hunks_in_memory(base_norm: &str, live_norm: &str) -> Vec<GitLine
             mid_old.iter().map(|s| (*s).to_string()).collect(),
             new_start,
             mid_new.iter().map(|s| (*s).to_string()).collect(),
+            base_has_nl,
         );
         return hunks;
     };
@@ -451,6 +513,7 @@ fn diff_text_to_hunks_in_memory(base_norm: &str, live_norm: &str) -> Vec<GitLine
                         std::mem::take(&mut cur_old),
                         new_start,
                         std::mem::take(&mut cur_new),
+                        base_has_nl,
                     );
                     hunk_old_idx = None;
                     hunk_new_idx = None;
@@ -482,7 +545,7 @@ fn diff_text_to_hunks_in_memory(base_norm: &str, live_norm: &str) -> Vec<GitLine
         let n0 = prefix + hunk_new_idx.unwrap_or(ni);
         let old_start = if cur_old.is_empty() { o0 } else { o0 + 1 };
         let new_start = if cur_new.is_empty() { n0 } else { n0 + 1 };
-        push_hunk_entries(&mut hunks, old_start, cur_old, new_start, cur_new);
+        push_hunk_entries(&mut hunks, old_start, cur_old, new_start, cur_new, base_has_nl);
     }
 
     hunks
@@ -526,6 +589,8 @@ pub struct GitLineHunk {
     pub old_lines: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_has_trailing_newline: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -560,6 +625,7 @@ pub struct GitRollbackResult {
     pub restored_count: usize,
     pub deleted_count: usize,
     pub files: Vec<String>,
+    pub abs_files: Vec<String>,
 }
 
 fn new_git_command(root: &str) -> Command {
@@ -624,11 +690,110 @@ fn run_git_capped_stdout(
     ))
 }
 
+fn normalize_abs_key(p: &str) -> String {
+    let norm = p.trim().replace('\\', "/");
+    let stripped = norm.trim_end_matches('/');
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn resolve_rel_to_toplevel(toplevel: &Path, root: &Path, rel_path: &str) -> String {
+    let clean = rel_path.trim().replace('\\', "/");
+    let clean_norm = clean.trim_start_matches("./");
+    if normalize_abs_key(&toplevel.to_string_lossy()) == normalize_abs_key(&root.to_string_lossy()) {
+        return clean_norm.to_string();
+    }
+    let sep_rel = clean_norm.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let from_top = toplevel.join(&sep_rel);
+    let from_root = root.join(&sep_rel);
+    if !from_top.exists() && from_root.exists() {
+        if let Some(rel) = rel_path_for_git(&toplevel.to_string_lossy(), &from_root.to_string_lossy()) {
+            return rel;
+        }
+    }
+    clean_norm.to_string()
+}
+
+pub fn parse_porcelain_v1_z(stdout: &[u8], toplevel: &Path, filter_root: &Path) -> Vec<GitChangedFile> {
+    let top_norm = normalize_abs_key(&toplevel.to_string_lossy());
+    let root_norm = normalize_abs_key(&filter_root.to_string_lossy());
+    let is_subdir = top_norm != root_norm;
+    let root_prefix = format!("{}/", root_norm);
+
+    let mut files = Vec::new();
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let path_part = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+        if path_part.is_empty() {
+            continue;
+        }
+        // In `git status --porcelain=v1 -z`, renames/copies emit `XY <dest>\0<orig>\0`.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            let _ = parts.next();
+        }
+
+        let untracked = x == '?' && y == '?';
+        let staged = !untracked && x != ' ';
+        let unstaged = !untracked && y != ' ';
+
+        let abs_from_top = toplevel.join(path_part.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let abs_path = if is_subdir {
+            let abs_norm = abs_from_top.to_string_lossy().replace('\\', "/");
+            let cmp = if cfg!(windows) {
+                abs_norm.to_ascii_lowercase()
+            } else {
+                abs_norm.clone()
+            };
+            if !cmp.starts_with(&root_prefix) {
+                continue;
+            }
+            let suffix = &abs_norm[root_prefix.len()..];
+            filter_root
+                .join(suffix.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .to_string_lossy()
+                .to_string()
+        } else {
+            abs_from_top.to_string_lossy().to_string()
+        };
+
+        files.push(GitChangedFile {
+            path: path_part,
+            abs_path,
+            index_status: x.to_string(),
+            worktree_status: y.to_string(),
+            staged,
+            unstaged,
+            untracked,
+        });
+    }
+
+    files
+}
+
 #[tauri::command]
 pub async fn git_changed_files(root: String) -> Result<Vec<GitChangedFile>, String> {
     tokio::task::spawn_blocking(move || {
-        let output = new_git_command(&root)
-            .args(["status", "--porcelain=v1", "-uall"])
+        let Some(toplevel) = find_worktree_toplevel(&root) else {
+            return Ok(Vec::new());
+        };
+        let toplevel_str = toplevel.to_string_lossy().to_string();
+        let output = new_git_command(&toplevel_str)
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "-uall",
+            ])
             .output()
             .map_err(|e| format!("git status failed: {}", e))?;
 
@@ -636,57 +801,7 @@ pub async fn git_changed_files(root: String) -> Result<Vec<GitChangedFile>, Stri
             return Ok(Vec::new());
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let root_path = Path::new(&root);
-        let mut files = Vec::new();
-
-        for line in stdout.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let Some(raw_slice) = line.get(3..) else {
-                continue;
-            };
-            let bytes = line.as_bytes();
-            let x = bytes[0] as char;
-            let y = bytes[1] as char;
-            let raw_path = raw_slice.trim();
-            let path_part = raw_path
-                .split(" -> ")
-                .last()
-                .unwrap_or(raw_path)
-                .trim_matches('"')
-                .to_string();
-
-            let untracked = x == '?' && y == '?';
-            let staged = !untracked && x != ' ';
-            let unstaged = !untracked && y != ' ';
-            let abs_path = {
-                #[cfg(windows)]
-                {
-                    root_path
-                        .join(path_part.replace('/', "\\"))
-                        .to_string_lossy()
-                        .to_string()
-                }
-                #[cfg(not(windows))]
-                {
-                    root_path.join(&path_part).to_string_lossy().to_string()
-                }
-            };
-
-            files.push(GitChangedFile {
-                path: path_part,
-                abs_path,
-                index_status: x.to_string(),
-                worktree_status: y.to_string(),
-                staged,
-                unstaged,
-                untracked,
-            });
-        }
-
-        Ok(files)
+        Ok(parse_porcelain_v1_z(&output.stdout, &toplevel, Path::new(&root)))
     })
     .await
     .map_err(|e| format!("git_changed_files task failed: {}", e))?
@@ -699,13 +814,19 @@ pub async fn git_file_diff(
     staged: bool,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
+        let root_path = Path::new(&root);
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| root_path.to_path_buf());
+        let toplevel_str = toplevel.to_string_lossy().to_string();
+        let resolved_rel = resolve_rel_to_toplevel(&toplevel, root_path, &rel_path);
+
         let args: Vec<&str> = if staged {
-            vec!["diff", "--cached", "--", &rel_path]
+            vec!["diff", "--cached", "--", &resolved_rel]
         } else {
-            vec!["diff", "--", &rel_path]
+            vec!["diff", "--", &resolved_rel]
         };
 
-        let (mut diff, truncated, _ok) = run_git_capped_stdout(&root, &args, MAX_DIFF_BYTES)?;
+        let (mut diff, truncated, _ok) =
+            run_git_capped_stdout(&toplevel_str, &args, MAX_DIFF_BYTES)?;
         if !diff.trim().is_empty() {
             if truncated {
                 diff.push_str("\n... [Diff truncated at 2.0 MB for performance] ...\n");
@@ -715,13 +836,13 @@ pub async fn git_file_diff(
 
         // Fallback for untracked file: show full file as added lines (capped at 2MB)
         if !staged {
-            let abs = Path::new(&root).join(&rel_path);
+            let abs = toplevel.join(resolved_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if abs.is_file() {
                 if let Ok(meta) = fs::metadata(&abs) {
                     if meta.len() > MAX_DIFF_BYTES as u64 {
                         return Ok(format!(
                             "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,1 @@\n+[File too large to preview diff ({:.1} MB)]\n",
-                            rel_path,
+                            resolved_rel,
                             meta.len() as f64 / (1024.0 * 1024.0)
                         ));
                     }
@@ -733,7 +854,7 @@ pub async fn git_file_diff(
                         if let Ok(content) = String::from_utf8(bytes) {
                             let mut out = format!(
                                 "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n",
-                                rel_path,
+                                resolved_rel,
                                 content.lines().count()
                             );
                             for line in content.lines() {
@@ -756,15 +877,27 @@ pub async fn git_file_diff(
 
 #[tauri::command]
 pub async fn git_stage_file(root: String, rel_path: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || run_git(&root, &["add", "--", &rel_path]).map(|_| ()))
-        .await
-        .map_err(|e| format!("git_stage_file task failed: {}", e))?
+    tokio::task::spawn_blocking(move || {
+        let root_path = Path::new(&root);
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| root_path.to_path_buf());
+        let resolved_rel = resolve_rel_to_toplevel(&toplevel, root_path, &rel_path);
+        run_git(&toplevel.to_string_lossy(), &["add", "--", &resolved_rel]).map(|_| ())
+    })
+    .await
+    .map_err(|e| format!("git_stage_file task failed: {}", e))?
 }
 
 #[tauri::command]
 pub async fn git_unstage_file(root: String, rel_path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        run_git(&root, &["reset", "HEAD", "--", &rel_path]).map(|_| ())
+        let root_path = Path::new(&root);
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| root_path.to_path_buf());
+        let resolved_rel = resolve_rel_to_toplevel(&toplevel, root_path, &rel_path);
+        run_git(
+            &toplevel.to_string_lossy(),
+            &["reset", "HEAD", "--", &resolved_rel],
+        )
+        .map(|_| ())
     })
     .await
     .map_err(|e| format!("git_unstage_file task failed: {}", e))?
@@ -772,9 +905,18 @@ pub async fn git_unstage_file(root: String, rel_path: String) -> Result<(), Stri
 
 #[tauri::command]
 pub async fn git_stage_all(root: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || run_git(&root, &["add", "-A"]).map(|_| ()))
-        .await
-        .map_err(|e| format!("git_stage_all task failed: {}", e))?
+    tokio::task::spawn_blocking(move || {
+        let root_path = Path::new(&root);
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| root_path.to_path_buf());
+        let top_str = toplevel.to_string_lossy().to_string();
+        if normalize_abs_key(&top_str) != normalize_abs_key(&root) {
+            run_git(&top_str, &["add", "-A", "--", &root]).map(|_| ())
+        } else {
+            run_git(&top_str, &["add", "-A"]).map(|_| ())
+        }
+    })
+    .await
+    .map_err(|e| format!("git_stage_all task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -784,15 +926,22 @@ pub async fn git_discard_file(
     untracked: bool,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
+        let root_path = Path::new(&root);
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| root_path.to_path_buf());
+        let resolved_rel = resolve_rel_to_toplevel(&toplevel, root_path, &rel_path);
         if untracked {
-            let abs = Path::new(&root).join(&rel_path);
+            let abs = toplevel.join(resolved_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if abs.exists() {
                 fs::remove_file(&abs)
                     .map_err(|e| format!("Failed removing untracked file: {}", e))?;
             }
             Ok(())
         } else {
-            run_git(&root, &["checkout", "--", &rel_path]).map(|_| ())
+            run_git(
+                &toplevel.to_string_lossy(),
+                &["checkout", "--", &resolved_rel],
+            )
+            .map(|_| ())
         }
     })
     .await
@@ -806,7 +955,8 @@ pub async fn git_commit(root: String, message: String) -> Result<String, String>
         if trimmed.is_empty() {
             return Err("Commit message cannot be empty".to_string());
         }
-        run_git(&root, &["commit", "-m", trimmed])
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| PathBuf::from(&root));
+        run_git(&toplevel.to_string_lossy(), &["commit", "-m", trimmed])
     })
     .await
     .map_err(|e| format!("git_commit task failed: {}", e))?
@@ -849,18 +999,26 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
 
         let mut old_lines: Vec<String> = Vec::new();
         let mut new_lines: Vec<String> = Vec::new();
+        let mut base_has_nl = true;
+        let mut last_sign = ' ';
         while idx < lines.len() {
             let l = lines[idx];
             if l.starts_with("@@ ") || l.starts_with("diff --git ") {
                 break;
             }
             if let Some(rest) = l.strip_prefix('-') {
+                last_sign = '-';
                 if old_lines.len() < MAX_HUNK_PREVIEW_LINES {
                     old_lines.push(rest.to_string());
                 }
             } else if let Some(rest) = l.strip_prefix('+') {
+                last_sign = '+';
                 if new_lines.len() < MAX_HUNK_PREVIEW_LINES {
                     new_lines.push(rest.to_string());
+                }
+            } else if l.starts_with("\\ No newline at end of file") {
+                if last_sign == '-' || last_sign == ' ' {
+                    base_has_nl = false;
                 }
             }
             idx += 1;
@@ -879,12 +1037,14 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
                 new_count,
                 old_lines: Some(old_lines),
                 new_lines: Some(new_lines),
+                base_has_trailing_newline: Some(base_has_nl),
             });
         } else if old_count == 0 {
             let cap = new_count.min(MAX_GUTTER_HUNKS.saturating_sub(hunks.len()));
             let hunk_end = new_start.saturating_add(new_count.saturating_sub(1));
             let mut old_opt = Some(old_lines);
             let mut new_opt = Some(new_lines);
+            let mut nl_opt = Some(base_has_nl);
             for offset in 0..cap {
                 hunks.push(GitLineHunk {
                     line: new_start.saturating_add(offset),
@@ -897,6 +1057,7 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
                     new_count,
                     old_lines: old_opt.take(),
                     new_lines: new_opt.take(),
+                    base_has_trailing_newline: nl_opt.take(),
                 });
             }
         } else {
@@ -904,6 +1065,7 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
             let hunk_end = new_start.saturating_add(new_count.saturating_sub(1));
             let mut old_opt = Some(old_lines);
             let mut new_opt = Some(new_lines);
+            let mut nl_opt = Some(base_has_nl);
             for offset in 0..cap {
                 let kind = if offset < old_count {
                     "modified"
@@ -921,6 +1083,7 @@ fn parse_diff_hunks(stdout: &str) -> Vec<GitLineHunk> {
                     new_count,
                     old_lines: old_opt.take(),
                     new_lines: new_opt.take(),
+                    base_has_trailing_newline: nl_opt.take(),
                 });
             }
         }
@@ -958,16 +1121,28 @@ pub async fn git_file_gutter(
     abs_path: String,
     live_content: Option<String>,
 ) -> Result<Vec<GitLineHunk>, String> {
+    git_file_gutter_with_cache(&state, root, abs_path, live_content).await
+}
+
+pub async fn git_file_gutter_with_cache(
+    state: &GitGutterCacheState,
+    root: String,
+    abs_path: String,
+    live_content: Option<String>,
+) -> Result<Vec<GitLineHunk>, String> {
     let entries = Arc::clone(&state.entries);
     let git_dirs = Arc::clone(&state.git_dirs);
     let seq_num = state.seq.fetch_add(1, Ordering::Relaxed) + 1;
 
     tokio::task::spawn_blocking(move || {
+        let toplevel = find_worktree_toplevel(&root).unwrap_or_else(|| PathBuf::from(&root));
+        let toplevel_str = toplevel.to_string_lossy().to_string();
+
         if let Some(live) = live_content {
             if live.len() <= MAX_GUTTER_FILE_BYTES {
-                if let Some(rel) = rel_path_for_git(&root, &abs_path) {
-                    let stamp = git_repo_stamp(&root, &git_dirs);
-                    let cache_key = (root.clone(), rel.clone());
+                if let Some(rel) = rel_path_for_git(&toplevel_str, &abs_path) {
+                    let stamp = git_repo_stamp(&toplevel_str, &git_dirs);
+                    let cache_key = (toplevel_str.clone(), rel.clone());
 
                     let cached_base: Option<Option<String>> = stamp.and_then(|cur_stamp| {
                         let mut guard = entries.lock().ok()?;
@@ -984,39 +1159,62 @@ pub async fn git_file_gutter(
                     let base_norm_opt = match cached_base {
                         Some(hit) => hit,
                         None => {
-                            // Use `:./{rel}` / `HEAD:./{rel}` so git resolves relative to `root` even in monorepo subdirectories
-                            let index_spec = format!(":./{}", rel);
-                            let head_spec = format!("HEAD:./{}", rel);
-                            let idx_res = run_git_capped_stdout(
-                                &root,
-                                &["show", &index_spec],
-                                MAX_GUTTER_FILE_BYTES,
-                            )
-                            .ok();
+                            let fetch_for_rel = |r: &str, truncated_flag: &mut bool| -> Option<String> {
+                                let index_spec = format!(":./{}", r);
+                                let head_spec = format!("HEAD:./{}", r);
+                                let idx_res = run_git_capped_stdout(
+                                    &toplevel_str,
+                                    &["show", &index_spec],
+                                    MAX_GUTTER_FILE_BYTES,
+                                )
+                                .ok();
 
-                            let fetched = match idx_res {
-                                Some((s, false, true)) => Some(s.replace("\r\n", "\n")),
-                                Some((_, true, true)) => {
-                                    fell_back_due_to_truncation = true;
-                                    None
-                                }
-                                _ => {
-                                    let head_res = run_git_capped_stdout(
-                                        &root,
-                                        &["show", &head_spec],
-                                        MAX_GUTTER_FILE_BYTES,
-                                    )
-                                    .ok();
-                                    match head_res {
-                                        Some((s, false, true)) => Some(s.replace("\r\n", "\n")),
-                                        Some((_, true, true)) => {
-                                            fell_back_due_to_truncation = true;
-                                            None
+                                match idx_res {
+                                    Some((s, false, true)) => Some(s.replace("\r\n", "\n")),
+                                    Some((_, true, true)) => {
+                                        *truncated_flag = true;
+                                        None
+                                    }
+                                    _ => {
+                                        let head_res = run_git_capped_stdout(
+                                            &toplevel_str,
+                                            &["show", &head_spec],
+                                            MAX_GUTTER_FILE_BYTES,
+                                        )
+                                        .ok();
+                                        match head_res {
+                                            Some((s, false, true)) => Some(s.replace("\r\n", "\n")),
+                                            Some((_, true, true)) => {
+                                                *truncated_flag = true;
+                                                None
+                                            }
+                                            _ => None,
                                         }
-                                        _ => None,
                                     }
                                 }
                             };
+
+                            let mut fetched = fetch_for_rel(&rel, &mut fell_back_due_to_truncation);
+
+                            // Case-insensitive filesystems (Windows/macOS): recover exact tracked casing via ls-files
+                            #[cfg(any(windows, target_os = "macos"))]
+                            if fetched.is_none() && !fell_back_due_to_truncation && stamp.is_some() {
+                                if let Ok(out) = run_git(
+                                    &toplevel_str,
+                                    &["ls-files", "--full-name", "--", &abs_path],
+                                ) {
+                                    if let Some(canon_rel) =
+                                        out.lines().next().map(str::trim).filter(|s| !s.is_empty())
+                                    {
+                                        if canon_rel != rel {
+                                            fetched = fetch_for_rel(
+                                                canon_rel,
+                                                &mut fell_back_due_to_truncation,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
 
                             if !fell_back_due_to_truncation {
                                 if let Some(cur_stamp) = stamp {
@@ -1065,7 +1263,7 @@ pub async fn git_file_gutter(
         }
 
         let (stdout, _, ok) = run_git_capped_stdout(
-            &root,
+            &toplevel_str,
             &[
                 "diff",
                 "-U0",
@@ -1401,16 +1599,31 @@ pub async fn git_checkpoint_diff(
 #[tauri::command]
 pub async fn git_restore_checkpoints(
     checkpoints: Vec<GitCheckpoint>,
+    only_abs_paths: Option<Vec<String>>,
 ) -> Result<GitRollbackResult, String> {
     tokio::task::spawn_blocking(move || {
+        use std::collections::HashSet;
         use std::io::Write;
+
+        let filter_set: Option<HashSet<String>> = only_abs_paths
+            .map(|list| {
+                list.into_iter()
+                    .map(|p| normalize_abs_key(&p))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .filter(|s: &HashSet<String>| !s.is_empty());
 
         let mut restored_count = 0usize;
         let mut deleted_count = 0usize;
         let mut touched_files = Vec::new();
+        let mut touched_abs_files = Vec::new();
 
         for cp in checkpoints {
-            let changes = diff_tree_to_working_tree(&cp.root, &cp.tree_sha)?;
+            let mut changes = diff_tree_to_working_tree(&cp.root, &cp.tree_sha)?;
+            if let Some(ref allowed) = filter_set {
+                changes.retain(|ch| allowed.contains(&normalize_abs_key(&ch.abs_path)));
+            }
             if changes.is_empty() {
                 continue;
             }
@@ -1449,6 +1662,7 @@ pub async fn git_restore_checkpoints(
                 }
                 deleted_count += 1;
                 touched_files.push(ch.rel_path.clone());
+                touched_abs_files.push(ch.abs_path.clone());
             }
 
             // 2) Restore modified/deleted files from checkpoint tree using a temp index
@@ -1495,6 +1709,7 @@ pub async fn git_restore_checkpoints(
                 for ch in &to_restore {
                     restored_count += 1;
                     touched_files.push(ch.rel_path.clone());
+                    touched_abs_files.push(ch.abs_path.clone());
                 }
             }
         }
@@ -1503,6 +1718,7 @@ pub async fn git_restore_checkpoints(
             restored_count,
             deleted_count,
             files: touched_files,
+            abs_files: touched_abs_files,
         })
     })
     .await
@@ -1641,6 +1857,61 @@ mod tests {
         fs::write(&ref_file, "2222222222222222222222222222222222222222\nextra\n").unwrap();
         let stamp2 = git_repo_stamp(&wt_root_str, &git_dirs).expect("stamp2");
         assert_ne!(stamp1.head_ref_len, stamp2.head_ref_len);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn in_memory_diff_eof_newline_only_change() {
+        let hunks_removed = diff_text_to_hunks_in_memory("a\nb\n", "a\nb");
+        assert_eq!(hunks_removed.len(), 1);
+        assert_eq!(hunks_removed[0].kind, "modified");
+        assert_eq!(hunks_removed[0].line, 2);
+        assert_eq!(hunks_removed[0].base_has_trailing_newline, Some(true));
+
+        let hunks_added = diff_text_to_hunks_in_memory("a\nb", "a\nb\n");
+        assert_eq!(hunks_added.len(), 1);
+        assert_eq!(hunks_added[0].kind, "modified");
+        assert_eq!(hunks_added[0].line, 2);
+        assert_eq!(hunks_added[0].base_has_trailing_newline, Some(false));
+    }
+
+    #[test]
+    fn parse_porcelain_v1_z_handles_utf8_renames_and_monorepo_filter() {
+        let raw = b" M sub/b\xc3\xa1o_c\xc3\xa1o m\xe1\xbb\x9bi.md\0R  sub/new_name.ts\0sub/old_name.ts\0?? sub/other.ts\0 M outside/skip.ts\0";
+        let top = Path::new(if cfg!(windows) { r"C:\repo" } else { "/repo" });
+        let sub = top.join("sub");
+        let parsed = parse_porcelain_v1_z(raw, top, &sub);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].path, "sub/báo_cáo mới.md");
+        assert!(parsed[0].unstaged && !parsed[0].staged);
+        assert_eq!(parsed[1].path, "sub/new_name.ts");
+        assert!(parsed[1].staged && !parsed[1].unstaged);
+        assert_eq!(parsed[2].path, "sub/other.ts");
+        assert!(parsed[2].untracked);
+    }
+
+    #[test]
+    fn git_repo_stamp_oid_hash_detects_same_length_commit() {
+        let base = std::env::temp_dir().join(format!(
+            "mb-oid-hash-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let git_dir = base.join(".git");
+        let ref_file = git_dir.join("refs/heads/main");
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git_dir.join("index"), "idx").unwrap();
+        fs::write(&ref_file, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+
+        let git_dirs = Arc::new(Mutex::new(HashMap::new()));
+        let root_str = base.to_string_lossy().to_string();
+        let stamp1 = git_repo_stamp(&root_str, &git_dirs).expect("stamp1");
+        fs::write(&ref_file, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n").unwrap();
+        let stamp2 = git_repo_stamp(&root_str, &git_dirs).expect("stamp2");
+        assert_eq!(stamp1.head_ref_len, stamp2.head_ref_len);
+        assert_ne!(stamp1.head_oid_hash, stamp2.head_oid_hash);
 
         let _ = fs::remove_dir_all(&base);
     }

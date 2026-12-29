@@ -21,6 +21,7 @@ pub struct WorkspaceFsChangedPayload {
     pub removed_paths: Vec<String>,
     pub rescan_roots: Vec<String>,
     pub content_paths: Vec<String>,
+    pub content_overflow: bool,
     pub tree_changed: bool,
     pub git_changed: bool,
 }
@@ -31,14 +32,16 @@ impl WorkspaceFsChangedPayload {
             && self.removed_paths.is_empty()
             && self.rescan_roots.is_empty()
             && self.content_paths.is_empty()
+            && !self.content_overflow
             && !self.tree_changed
             && !self.git_changed
     }
 }
 
-struct WatchedRoot {
-    original: PathBuf,
-    canonical: PathBuf,
+pub struct WatchedRoot {
+    pub original: PathBuf,
+    pub canonical: PathBuf,
+    pub external_git_dir: Option<PathBuf>,
 }
 
 impl WatchedRoot {
@@ -51,26 +54,28 @@ impl WatchedRoot {
 }
 
 #[derive(Default)]
-struct PendingBatch {
+pub struct PendingBatch {
     structural_by_root: HashMap<usize, Vec<PathBuf>>,
     structural_seen: HashSet<PathBuf>,
     content_by_root: HashMap<usize, Vec<PathBuf>>,
     content_seen: HashSet<PathBuf>,
+    content_overflow: bool,
     rescan_roots: HashSet<usize>,
     tree_changed: bool,
     git_changed: bool,
 }
 
 impl PendingBatch {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.structural_by_root.is_empty()
             && self.content_by_root.is_empty()
+            && !self.content_overflow
             && self.rescan_roots.is_empty()
             && !self.tree_changed
             && !self.git_changed
     }
 
-    fn push_structural(&mut self, root_idx: usize, path: PathBuf) {
+    pub fn push_structural(&mut self, root_idx: usize, path: PathBuf) {
         if self.rescan_roots.contains(&root_idx) {
             return;
         }
@@ -87,8 +92,9 @@ impl PendingBatch {
         }
     }
 
-    fn push_content(&mut self, root_idx: usize, path: PathBuf) {
+    pub fn push_content(&mut self, root_idx: usize, path: PathBuf) {
         if self.content_seen.len() >= MAX_CONTENT_PATHS {
+            self.content_overflow = true;
             return;
         }
         if self.content_seen.insert(path.clone()) {
@@ -96,9 +102,10 @@ impl PendingBatch {
         }
     }
 
-    fn merge(&mut self, other: PendingBatch) {
+    pub fn merge(&mut self, other: PendingBatch) {
         self.tree_changed |= other.tree_changed;
         self.git_changed |= other.git_changed;
+        self.content_overflow |= other.content_overflow;
         for root_idx in other.rescan_roots {
             self.rescan_roots.insert(root_idx);
             self.structural_by_root.remove(&root_idx);
@@ -115,7 +122,7 @@ impl PendingBatch {
         }
     }
 
-    fn finalize(mut self, roots: &[WatchedRoot]) -> WorkspaceFsChangedPayload {
+    pub fn finalize(mut self, roots: &[WatchedRoot]) -> WorkspaceFsChangedPayload {
         let mut upsert_files = Vec::new();
         let mut upsert_seen = HashSet::new();
         let mut removed_paths = Vec::new();
@@ -199,6 +206,7 @@ impl PendingBatch {
             removed_paths,
             rescan_roots,
             content_paths,
+            content_overflow: self.content_overflow,
             tree_changed,
             git_changed: self.git_changed,
         }
@@ -235,7 +243,8 @@ impl WorkspaceWatcherState {
     }
 }
 
-enum PathDisposition {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathDisposition {
     Workspace,
     GitignoreFile,
     GitHeadChange,
@@ -256,7 +265,27 @@ fn find_owning_root<'a>(path: &'a Path, roots: &[WatchedRoot]) -> Option<(usize,
     best.map(|(idx, rel, _)| (idx, rel))
 }
 
-fn classify_rel_path(rel: &Path) -> PathDisposition {
+pub fn classify_git_dir_rel(after: &[&str]) -> PathDisposition {
+    if after.is_empty() {
+        return PathDisposition::Ignore;
+    }
+    let first = after[0];
+    if matches!(
+        first,
+        "HEAD" | "MERGE_HEAD" | "REBASE_HEAD" | "CHERRY_PICK_HEAD"
+    ) {
+        return PathDisposition::GitHeadChange;
+    }
+    if matches!(first, "index" | "FETCH_HEAD" | "packed-refs") {
+        return PathDisposition::GitState;
+    }
+    if first == "refs" && !after.last().map(|s| s.ends_with(".lock")).unwrap_or(false) {
+        return PathDisposition::GitState;
+    }
+    PathDisposition::Ignore
+}
+
+pub fn classify_rel_path(rel: &Path) -> PathDisposition {
     let mut comps: Vec<&str> = Vec::new();
     for c in rel.components() {
         if let Component::Normal(os) = c {
@@ -272,24 +301,7 @@ fn classify_rel_path(rel: &Path) -> PathDisposition {
 
     // Check .git directory: only care about branch/index/refs updates, ignore objects/logs/locks
     if let Some(git_idx) = comps.iter().position(|&c| c == ".git") {
-        let after = &comps[git_idx + 1..];
-        if after.is_empty() {
-            return PathDisposition::Ignore;
-        }
-        let first = after[0];
-        if matches!(
-            first,
-            "HEAD" | "MERGE_HEAD" | "REBASE_HEAD" | "CHERRY_PICK_HEAD"
-        ) {
-            return PathDisposition::GitHeadChange;
-        }
-        if matches!(first, "index" | "FETCH_HEAD") {
-            return PathDisposition::GitState;
-        }
-        if first == "refs" && !after.last().map(|s| s.ends_with(".lock")).unwrap_or(false) {
-            return PathDisposition::GitState;
-        }
-        return PathDisposition::Ignore;
+        return classify_git_dir_rel(&comps[git_idx + 1..]);
     }
 
     // Check ignored directories along the relative path
@@ -319,7 +331,7 @@ fn classify_rel_path(rel: &Path) -> PathDisposition {
     PathDisposition::Workspace
 }
 
-fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> {
+pub fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> {
     enum KindClass {
         Structural,
         Content,
@@ -342,6 +354,32 @@ fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> 
 
     for path in &event.paths {
         let Some((root_idx, rel)) = find_owning_root(path, roots) else {
+            // Check external `.git` directories (monorepo subfolders / linked git worktrees)
+            for (idx, root) in roots.iter().enumerate() {
+                let Some(ref ext_git) = root.external_git_dir else {
+                    continue;
+                };
+                if let Ok(git_rel) = path.strip_prefix(ext_git) {
+                    let comps: Vec<&str> = git_rel
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(os) => os.to_str(),
+                            _ => None,
+                        })
+                        .collect();
+                    match classify_git_dir_rel(&comps) {
+                        PathDisposition::GitHeadChange => {
+                            batch.git_changed = true;
+                            batch.rescan_roots.insert(idx);
+                            batch.tree_changed = true;
+                        }
+                        PathDisposition::GitState => {
+                            batch.git_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             continue;
         };
         match classify_rel_path(rel) {
@@ -392,7 +430,7 @@ fn classify_event(event: &Event, roots: &[WatchedRoot]) -> Option<PendingBatch> 
     }
 }
 
-fn build_watched_roots(roots: Vec<String>) -> Vec<WatchedRoot> {
+pub fn build_watched_roots(roots: Vec<String>) -> Vec<WatchedRoot> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in roots {
@@ -408,9 +446,16 @@ fn build_watched_roots(roots: Vec<String>) -> Vec<WatchedRoot> {
         if !seen.insert(canonical.clone()) {
             continue;
         }
+        let external_git_dir = if canonical.join(".git").is_dir() {
+            None
+        } else {
+            crate::git_ops::resolve_git_dir_uncached(&canonical)
+                .map(|g| std::fs::canonicalize(&g).unwrap_or(g))
+        };
         out.push(WatchedRoot {
             original,
             canonical,
+            external_git_dir,
         });
     }
     out.sort_by(|a, b| a.canonical.cmp(&b.canonical));
@@ -462,6 +507,7 @@ pub async fn watch_workspace_dirs(
     .map_err(|e| format!("Failed to initialize file watcher: {}", e))?;
 
     let mut watched_count = 0usize;
+    let mut watched_ext_git = HashSet::new();
     for root in shared_roots.iter() {
         match watcher.watch(&root.canonical, RecursiveMode::Recursive) {
             Ok(()) => {
@@ -473,6 +519,15 @@ pub async fn watch_workspace_dirs(
                     root.canonical.display(),
                     err
                 );
+            }
+        }
+        if let Some(ref ext_git) = root.external_git_dir {
+            if watched_ext_git.insert(ext_git.clone()) {
+                let _ = watcher.watch(ext_git, RecursiveMode::NonRecursive);
+                let refs_dir = ext_git.join("refs");
+                if refs_dir.is_dir() {
+                    let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+                }
             }
         }
     }

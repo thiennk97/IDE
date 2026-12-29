@@ -1,12 +1,12 @@
-mod acp;
-mod deps;
-mod fs_ops;
-mod git_ops;
-mod lsp;
-mod mcp_config;
-mod packages;
-mod terminal;
-mod watcher;
+pub mod acp;
+pub mod deps;
+pub mod fs_ops;
+pub mod git_ops;
+pub mod lsp;
+pub mod mcp_config;
+pub mod packages;
+pub mod terminal;
+pub mod watcher;
 
 use acp::AcpState;
 use deps::DepsState;

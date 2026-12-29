@@ -109,6 +109,7 @@ export interface GitLineHunk {
   newCount: number;
   oldLines?: string[];
   newLines?: string[];
+  baseHasTrailingNewline?: boolean;
 }
 
 export interface GitBlameInfo {
@@ -135,6 +136,7 @@ export interface GitRollbackResult {
   restoredCount: number;
   deletedCount: number;
   files: string[];
+  absFiles: string[];
 }
 
 export interface LspStatus {
@@ -320,6 +322,7 @@ export interface WorkspaceFsChangedPayload {
   removedPaths: string[];
   rescanRoots: string[];
   contentPaths: string[];
+  contentOverflow?: boolean;
   treeChanged: boolean;
   gitChanged: boolean;
 }
@@ -431,8 +434,14 @@ export const gitCreateCheckpoints = (roots: string[]) =>
 export const gitCheckpointDiff = (checkpoints: GitCheckpoint[]) =>
   invoke<GitCheckpointChange[]>("git_checkpoint_diff", { checkpoints });
 
-export const gitRestoreCheckpoints = (checkpoints: GitCheckpoint[]) =>
-  invoke<GitRollbackResult>("git_restore_checkpoints", { checkpoints });
+export const gitRestoreCheckpoints = (
+  checkpoints: GitCheckpoint[],
+  onlyAbsPaths?: string[]
+) =>
+  invoke<GitRollbackResult>("git_restore_checkpoints", {
+    checkpoints,
+    onlyAbsPaths: onlyAbsPaths && onlyAbsPaths.length > 0 ? onlyAbsPaths : null,
+  });
 
 // LSP Operations
 export const lspStart = (workspaceDir: string, language: string) =>
@@ -519,13 +528,15 @@ export const acpPrompt = (
   prompt: string,
   attachedPaths?: string[],
   inlineImages?: InlineImageAttachment[],
-  sessionId?: string
+  sessionId?: string,
+  cwd?: string
 ) =>
   invoke<Record<string, unknown>>("acp_prompt", {
     sessionId: sessionId || null,
     prompt,
     attachedPaths: attachedPaths && attachedPaths.length > 0 ? attachedPaths : null,
     inlineImages: inlineImages && inlineImages.length > 0 ? inlineImages : null,
+    cwd: cwd || null,
   });
 
 export const acpCancel = (sessionId?: string) =>

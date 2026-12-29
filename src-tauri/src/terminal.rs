@@ -79,7 +79,7 @@ fn default_shell() -> (String, Vec<String>) {
 
 /// Decodes as much valid UTF-8 as possible from `carry`, keeping any incomplete trailing
 /// multi-byte sequence (1..3 bytes) for the next read chunk.
-fn decode_utf8_streaming(carry: &mut Vec<u8>) -> String {
+pub fn decode_utf8_streaming(carry: &mut Vec<u8>) -> String {
     let mut out = String::new();
     let mut offset = 0usize;
     while offset < carry.len() {

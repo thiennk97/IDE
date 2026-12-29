@@ -173,7 +173,7 @@ fn packages_plugins_dir() -> PathBuf {
         .join("plugins")
 }
 
-fn read_mcp_from_packages_dir(dir: &Path) -> Vec<UnifiedMcpServer> {
+pub fn read_mcp_from_packages_dir(dir: &Path) -> Vec<UnifiedMcpServer> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
@@ -252,7 +252,7 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<(), String> {
     atomic_write_string(path, &format!("{}\n", text))
 }
 
-fn sanitize_server_id(raw: &str) -> String {
+pub fn sanitize_server_id(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
@@ -343,7 +343,7 @@ fn parse_mcp_entry(id: &str, val: &Value, provider: &str) -> Option<UnifiedMcpSe
     })
 }
 
-fn read_mcp_from_json_file(path: &Path, provider: &str) -> Vec<UnifiedMcpServer> {
+pub fn read_mcp_from_json_file(path: &Path, provider: &str) -> Vec<UnifiedMcpServer> {
     let root = read_json_object(path);
     let Some(servers_obj) = root.get("mcpServers").and_then(|v| v.as_object()) else {
         return Vec::new();
@@ -449,7 +449,7 @@ fn parse_codex_header(line: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-fn read_mcp_from_codex_toml(path: &Path) -> Vec<UnifiedMcpServer> {
+pub fn read_mcp_from_codex_toml(path: &Path) -> Vec<UnifiedMcpServer> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -613,7 +613,7 @@ fn server_to_json_value(s: &UnifiedMcpServer, include_type: bool) -> Value {
     Value::Object(obj)
 }
 
-fn sync_json_mcp_file(
+pub fn sync_json_mcp_file(
     path: &Path,
     servers: &[UnifiedMcpServer],
     managed_ids: &HashSet<String>,
@@ -646,7 +646,7 @@ fn sync_json_mcp_file(
     write_json_pretty(path, &Value::Object(root))
 }
 
-fn strip_codex_managed_block(raw: &str) -> String {
+pub fn strip_codex_managed_block(raw: &str) -> String {
     let mut out_lines: Vec<&str> = Vec::new();
     let mut inside = false;
     for line in raw.lines() {
@@ -680,7 +680,7 @@ fn collect_codex_existing_server_ids(raw_without_block: &str) -> HashSet<String>
     ids
 }
 
-fn sync_codex_toml_file(
+pub fn sync_codex_toml_file(
     path: &Path,
     servers: &[UnifiedMcpServer],
     warnings: &mut Vec<String>,
@@ -940,7 +940,7 @@ fn read_plugin_overrides() -> BTreeMap<String, bool> {
     map
 }
 
-fn scan_plugins_dir(
+pub fn scan_plugins_dir(
     dir: &Path,
     scope: &str,
     overrides: &BTreeMap<String, bool>,

@@ -121,6 +121,7 @@ pub struct AuthStatusInfo {
 
 struct ActiveCodexTurn {
     turn_id: Option<String>,
+    cancel_requested: bool,
     done_tx: Option<oneshot::Sender<Result<Value, String>>>,
 }
 
@@ -132,23 +133,30 @@ struct AgyWorker {
     next_id: AtomicU64,
     in_flight: AtomicUsize,
     closed: Arc<AtomicBool>,
+    suppress_updates: Arc<AtomicBool>,
     session_tag: Arc<Mutex<Option<String>>>,
 }
 
-struct InFlightGuard {
-    counter: Arc<AgyWorker>,
-}
+struct CounterGuard<'a>(&'a AtomicUsize);
 
-impl InFlightGuard {
-    fn new(worker: Arc<AgyWorker>) -> Self {
-        worker.in_flight.fetch_add(1, Ordering::SeqCst);
-        Self { counter: worker }
+impl<'a> CounterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
     }
 }
 
-impl Drop for InFlightGuard {
+impl Drop for CounterGuard<'_> {
     fn drop(&mut self) {
-        self.counter.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct BoolResetGuard(Arc<AtomicBool>);
+
+impl Drop for BoolResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -191,12 +199,14 @@ impl AgyWorker {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let suppress_updates = Arc::new(AtomicBool::new(false));
         let session_tag = Arc::new(Mutex::new(initial_session_tag));
 
         // Spawn stdout JSON-RPC reader
         let reader_pending = Arc::clone(&pending);
         let reader_stdin = Arc::clone(&stdin);
         let reader_closed = Arc::clone(&closed);
+        let reader_suppress = Arc::clone(&suppress_updates);
         let reader_tag = Arc::clone(&session_tag);
         let reader_app = app.clone();
         tokio::spawn(async move {
@@ -257,6 +267,9 @@ impl AgyWorker {
                         }
                     }
                     (Some("session/update"), _) => {
+                        if reader_suppress.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         if let Some(params) = msg.get("params") {
                             if let Some((sid, kind, text)) = extract_coalesceable_acp_delta(params)
                             {
@@ -334,12 +347,10 @@ impl AgyWorker {
                 crate::deps::unregister_managed_pid(pid);
             }
             if !was_closed {
-                let sid = reader_tag.lock().await.clone();
-                let payload = match sid {
-                    Some(s) => json!({ "provider": "antigravity", "sessionId": s }),
-                    None => json!({ "provider": "antigravity" }),
-                };
-                let _ = reader_app.emit("acp-disconnected", payload);
+                if let Some(s) = reader_tag.lock().await.clone() {
+                    let payload = json!({ "provider": "antigravity", "sessionId": s });
+                    let _ = reader_app.emit("acp-disconnected", payload);
+                }
             }
         });
 
@@ -396,6 +407,7 @@ impl AgyWorker {
             next_id: AtomicU64::new(2),
             in_flight: AtomicUsize::new(0),
             closed,
+            suppress_updates,
             session_tag,
         });
 
@@ -403,6 +415,7 @@ impl AgyWorker {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let _guard = CounterGuard::new(&self.in_flight);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let timeout = if method == "session/prompt" {
             None
@@ -745,7 +758,7 @@ fn format_claude_plan(sub: &str, method: &str) -> String {
     }
 }
 
-fn parse_claude_auth_status(stdout: &str, stderr: &str, success: bool) -> (bool, String, String, String) {
+pub fn parse_claude_auth_status(stdout: &str, stderr: &str, success: bool) -> (bool, String, String, String) {
     let raw = if !stdout.trim().is_empty() {
         stdout.trim()
     } else {
@@ -831,7 +844,7 @@ fn claude_default_models() -> Vec<AcpModel> {
     models
 }
 
-fn encode_claude_project_slug(workspace_dir: &str) -> String {
+pub fn encode_claude_project_slug(workspace_dir: &str) -> String {
     workspace_dir
         .chars()
         .map(|c| {
@@ -897,7 +910,7 @@ fn find_claude_project_dirs(workspace_dir: Option<&str>) -> Vec<PathBuf> {
     dirs
 }
 
-fn extract_claude_message_text(content: &Value) -> String {
+pub fn extract_claude_message_text(content: &Value) -> String {
     if let Some(s) = content.as_str() {
         return s.to_string();
     }
@@ -925,7 +938,7 @@ fn normalize_plan_status(raw: &str) -> &'static str {
     }
 }
 
-fn extract_claude_todo_entries(input: &Value) -> Option<Vec<Value>> {
+pub fn extract_claude_todo_entries(input: &Value) -> Option<Vec<Value>> {
     let arr = input.get("todos")?.as_array()?;
     let mut entries = Vec::new();
     for item in arr {
@@ -953,7 +966,7 @@ fn extract_claude_todo_entries(input: &Value) -> Option<Vec<Value>> {
     }
 }
 
-fn describe_claude_tool(name: &str, input: &Value) -> (String, String) {
+pub fn describe_claude_tool(name: &str, input: &Value) -> (String, String) {
     let lower = name.to_ascii_lowercase();
     let title = match lower.as_str() {
         "bash" => {
@@ -1267,7 +1280,92 @@ fn is_non_root_path(norm: &str) -> bool {
     !(norm.len() == 2 && norm.as_bytes()[1] == b':')
 }
 
-fn session_matches_workspace(
+pub fn sanitize_session_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    // Strip trailing [MatchBox Context] section emitted by MatchBoxIDE
+    if let Some(idx) = s.find("[MatchBox Context]") {
+        s = s[..idx].trim();
+    }
+
+    // Strip leading injected metadata prefixes (Focus project, Open workspace folders, Mode, attached image headers, @[ref])
+    loop {
+        let trimmed = s.trim_start();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let mut advanced = false;
+
+        for prefix in ["[Focus project:", "[Open workspace folders:", "[Mode:"] {
+            if trimmed.starts_with(prefix) {
+                if let Some(close_idx) = trimmed.find(']') {
+                    s = &trimmed[close_idx + 1..];
+                    advanced = true;
+                    break;
+                } else {
+                    // Title was truncated inside the injected metadata bracket
+                    return String::new();
+                }
+            }
+        }
+        if advanced {
+            continue;
+        }
+
+        if let Some(rest) =
+            trimmed.strip_prefix("Attached image file(s) (please use the Read tool to view them):")
+        {
+            let mut lines = rest.lines();
+            let mut remaining_offset = 0usize;
+            for line in lines.by_ref() {
+                let lt = line.trim();
+                if lt.is_empty() || lt.starts_with("- ") {
+                    remaining_offset += line.len() + 1;
+                } else {
+                    break;
+                }
+            }
+            s = rest.get(remaining_offset.min(rest.len())..).unwrap_or("");
+            continue;
+        }
+
+        if trimmed.starts_with("@[") {
+            if let Some(close_idx) = trimmed.find(']') {
+                s = &trimmed[close_idx + 1..];
+                continue;
+            }
+            return String::new();
+        }
+
+        s = trimmed;
+        break;
+    }
+
+    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        String::new()
+    } else {
+        truncate_chars(&cleaned, 64)
+    }
+}
+
+fn is_home_umbrella(norm_ws: &str, open_projects: &[String]) -> bool {
+    if open_projects.is_empty() {
+        return false;
+    }
+    let home_norm = normalize_path_for_scope(&crate::deps::home_dir());
+    if !is_non_root_path(&home_norm) || norm_ws != home_norm {
+        return false;
+    }
+    !open_projects
+        .iter()
+        .any(|p| normalize_path_for_scope(p) == home_norm)
+}
+
+pub fn session_matches_workspace(
     session_cwd: &str,
     workspace_dir: Option<&str>,
     open_projects: &[String],
@@ -1275,7 +1373,7 @@ fn session_matches_workspace(
     let mut roots: Vec<String> = Vec::new();
     if let Some(ws) = workspace_dir {
         let n = normalize_path_for_scope(ws);
-        if is_non_root_path(&n) {
+        if is_non_root_path(&n) && !is_home_umbrella(&n, open_projects) {
             roots.push(n);
         }
     }
@@ -1292,6 +1390,7 @@ fn session_matches_workspace(
     if cwd.is_empty() {
         return true;
     }
+    let home_norm = normalize_path_for_scope(&crate::deps::home_dir());
     for r in &roots {
         if cwd == *r {
             return true;
@@ -1300,8 +1399,9 @@ fn session_matches_workspace(
         if cwd.starts_with(r) && cwd.as_bytes().get(r.len()) == Some(&b'/') {
             return true;
         }
-        // Session created in a common ancestor directory of the open project(s)
+        // Session created in a common ancestor directory of the open project(s), excluding bare $HOME
         if is_non_root_path(&cwd)
+            && cwd != home_norm
             && r.starts_with(&cwd)
             && r.as_bytes().get(cwd.len()) == Some(&b'/')
         {
@@ -1323,12 +1423,16 @@ fn find_claude_project_dirs_for_scope(
         return find_claude_project_dirs(None);
     }
 
+    let home_norm = normalize_path_for_scope(&crate::deps::home_dir());
     let mut targets: Vec<String> = Vec::new();
     if let Some(ws) = workspace_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        targets.push(ws.to_string());
+        let norm_ws = normalize_path_for_scope(ws);
+        if !is_home_umbrella(&norm_ws, open_projects) {
+            targets.push(ws.to_string());
+        }
         if let Some(parent) = std::path::Path::new(ws).parent().and_then(|p| p.to_str()) {
             let norm_p = normalize_path_for_scope(parent);
-            if is_non_root_path(&norm_p) {
+            if is_non_root_path(&norm_p) && norm_p != home_norm && !is_home_umbrella(&norm_p, open_projects) {
                 targets.push(parent.to_string());
             }
         }
@@ -1455,10 +1559,13 @@ fn list_claude_sessions(
                     && !v["isMeta"].as_bool().unwrap_or(false)
                 {
                     let txt = extract_claude_message_text(&v["message"]["content"]);
-                    let cleaned = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !cleaned.is_empty() && !cleaned.starts_with("<command-") {
-                        title = truncate_chars(&cleaned, 64);
-                        break;
+                    let trimmed_txt = txt.trim();
+                    if !trimmed_txt.is_empty() && !trimmed_txt.starts_with("<command-") {
+                        let cleaned = sanitize_session_title(trimmed_txt);
+                        if !cleaned.is_empty() {
+                            title = cleaned;
+                            break;
+                        }
                     }
                 }
             }
@@ -1625,7 +1732,7 @@ fn build_enriched_path() -> String {
     crate::deps::build_enriched_path()
 }
 
-fn unix_secs_to_iso8601(secs: i64) -> String {
+pub fn unix_secs_to_iso8601(secs: i64) -> String {
     if secs <= 0 {
         return String::new();
     }
@@ -1783,7 +1890,7 @@ async fn send_request(
     .await
 }
 
-fn parse_session_info(result: &Value, agent_name: &str, agent_version: &str) -> AcpSessionInfo {
+pub fn parse_session_info(result: &Value, agent_name: &str, agent_version: &str) -> AcpSessionInfo {
     let session_id = result["sessionId"].as_str().unwrap_or("").to_string();
     let current_model_id = result["models"]["currentModelId"]
         .as_str()
@@ -1857,7 +1964,7 @@ async fn apply_agy_worker_model(
     }
 }
 
-fn parse_codex_account(account_res: &Value) -> (bool, String, String) {
+pub fn parse_codex_account(account_res: &Value) -> (bool, String, String) {
     let requires_auth = account_res["requiresOpenaiAuth"].as_bool().unwrap_or(true);
     let acc = &account_res["account"];
     if acc.is_null() {
@@ -1893,7 +2000,7 @@ fn parse_codex_account(account_res: &Value) -> (bool, String, String) {
     }
 }
 
-fn describe_codex_item(item: &Value) -> Option<(String, String, String, String)> {
+pub fn describe_codex_item(item: &Value) -> Option<(String, String, String, String)> {
     let item_type = item["type"].as_str()?;
     let id = item["id"].as_str().unwrap_or("").to_string();
     if id.is_empty() {
@@ -3237,6 +3344,7 @@ pub async fn acp_list_sessions(
                 let map = agy_workers.lock().await;
                 map.values().find(|w| w.is_idle()).cloned()
             };
+            let mut ephemeral_worker: Option<Arc<AgyWorker>> = None;
             let worker = if let Some(w) = idle_worker {
                 w
             } else {
@@ -3252,18 +3360,31 @@ pub async fn acp_list_sessions(
                         .filter(|d| !d.trim().is_empty())
                         .unwrap_or(&default_ws);
                     let (w, _, _) = AgyWorker::spawn(app, ws, auto_approve, None).await?;
-                    let old_ctrl = {
+                    let occupied = {
                         let mut guard = agy_control_worker.lock().await;
-                        guard.replace(Arc::clone(&w))
+                        let live = guard
+                            .as_ref()
+                            .map(|e| !e.closed.load(Ordering::SeqCst))
+                            .unwrap_or(false);
+                        if live {
+                            true
+                        } else {
+                            *guard = Some(Arc::clone(&w));
+                            false
+                        }
                     };
-                    if let Some(old) = old_ctrl {
-                        old.kill_async().await;
+                    if occupied {
+                        ephemeral_worker = Some(Arc::clone(&w));
                     }
                     w
                 }
             };
 
-            let res = worker.request("session/list", params).await?;
+            let res_result = worker.request("session/list", params).await;
+            if let Some(eph) = ephemeral_worker {
+                eph.kill_async().await;
+            }
+            let res = res_result?;
 
             let mut sessions: Vec<AcpSessionSummary> = res["sessions"]
                 .as_array()
@@ -3283,9 +3404,9 @@ pub async fn acp_list_sessions(
                             }
                             let title = item["title"]
                                 .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("Untitled thread")
-                                .to_string();
+                                .map(sanitize_session_title)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "Untitled thread".to_string());
                             let updated_at = item["updatedAt"].as_str().unwrap_or("").to_string();
                             Some(AcpSessionSummary {
                                 session_id,
@@ -3327,18 +3448,21 @@ pub async fn acp_list_sessions(
                             {
                                 return None;
                             }
-                            let raw_title = item["name"]
+                            let name_clean = item["name"]
                                 .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| {
-                                    item["preview"].as_str().filter(|s| !s.trim().is_empty())
-                                })
-                                .unwrap_or("Untitled thread");
-                            let title = raw_title
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            let title = truncate_chars(&title, 64);
+                                .map(sanitize_session_title)
+                                .unwrap_or_default();
+                            let preview_clean = item["preview"]
+                                .as_str()
+                                .map(sanitize_session_title)
+                                .unwrap_or_default();
+                            let title = if !name_clean.is_empty() {
+                                name_clean
+                            } else if !preview_clean.is_empty() {
+                                preview_clean
+                            } else {
+                                "Untitled thread".to_string()
+                            };
                             let updated_secs = item["updatedAt"].as_i64().unwrap_or(0);
                             let updated_at = unix_secs_to_iso8601(updated_secs);
                             Some(AcpSessionSummary {
@@ -3670,7 +3794,7 @@ pub struct InlineImageAttachment {
     pub data_base64: String,
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
     for chunk in bytes.chunks(3) {
@@ -3694,7 +3818,7 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut chunk = [0u8; 4];
     let mut len = 0usize;
@@ -3726,7 +3850,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn image_mime_for_path(path: &str) -> Option<&'static str> {
+pub fn image_mime_for_path(path: &str) -> Option<&'static str> {
     let lower = path.to_lowercase();
     if lower.ends_with(".png") {
         Some("image/png")
@@ -3753,7 +3877,7 @@ fn image_mime_for_path(path: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_attachment_path(workspace_dir: &str, raw: &str) -> String {
+pub fn resolve_attachment_path(workspace_dir: &str, raw: &str) -> String {
     let stripped = raw.trim().strip_prefix("file://").unwrap_or(raw.trim());
     let p = Path::new(stripped);
     if p.is_absolute() || workspace_dir.trim().is_empty() {
@@ -3786,8 +3910,10 @@ pub async fn acp_prompt(
     prompt: String,
     attached_paths: Option<Vec<String>>,
     inline_images: Option<Vec<InlineImageAttachment>>,
+    cwd: Option<String>,
 ) -> Result<Value, String> {
     let (
+        ctx_key,
         provider,
         stdin,
         pending,
@@ -3813,6 +3939,7 @@ pub async fn acp_prompt(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| proc.session_id.clone());
         (
+            key,
             proc.provider,
             proc.stdin.clone(),
             Arc::clone(&proc.pending),
@@ -3830,6 +3957,13 @@ pub async fn acp_prompt(
         )
     };
 
+    let effective_ws = cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&workspace_dir)
+        .to_string();
+
     match provider {
         AgentProvider::Antigravity => {
             let existing = {
@@ -3841,24 +3975,28 @@ pub async fn acp_prompt(
             let worker = if let Some(w) = existing {
                 w
             } else {
-                // Recover seamlessly by spawning a dedicated worker and loading the session
+                // Recover seamlessly by spawning a dedicated worker and silently loading the session
+                // (suppress historical replay chunks so old chat never bleeds into the new answer bubble)
                 let (w, _, _) = AgyWorker::spawn(
                     app.clone(),
-                    &workspace_dir,
+                    &effective_ws,
                     auto_approve,
                     Some(target_session_id.clone()),
                 )
                 .await?;
-                let load_res = w
-                    .request(
+                let load_res = {
+                    w.suppress_updates.store(true, Ordering::SeqCst);
+                    let _suppress_guard = BoolResetGuard(Arc::clone(&w.suppress_updates));
+                    w.request(
                         "session/load",
                         json!({
                             "sessionId": target_session_id,
-                            "cwd": workspace_dir,
+                            "cwd": &effective_ws,
                             "mcpServers": []
                         }),
                     )
-                    .await;
+                    .await
+                };
                 let loaded_model = load_res
                     .as_ref()
                     .ok()
@@ -3885,13 +4023,12 @@ pub async fn acp_prompt(
                 w
             };
 
-            let _guard = InFlightGuard::new(Arc::clone(&worker));
             let mut prompt_blocks: Vec<Value> = Vec::new();
             let mut path_refs: Vec<String> = Vec::new();
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
-                    let p = resolve_attachment_path(&workspace_dir, &raw_p);
+                    let p = resolve_attachment_path(&effective_ws, &raw_p);
                     path_refs.push(format!("@[{}]", p));
                     if let Some(mime) = image_mime_for_path(&p) {
                         if let Ok(meta) = tokio::fs::metadata(&p).await {
@@ -3958,7 +4095,7 @@ pub async fn acp_prompt(
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
-                    let p = resolve_attachment_path(&workspace_dir, &raw_p);
+                    let p = resolve_attachment_path(&effective_ws, &raw_p);
                     if image_mime_for_path(&p).is_some() {
                         input_items.push(json!({
                             "type": "localImage",
@@ -4027,6 +4164,7 @@ pub async fn acp_prompt(
                     target_session_id.clone(),
                     ActiveCodexTurn {
                         turn_id: None,
+                        cancel_requested: false,
                         done_tx: Some(done_tx),
                     },
                 );
@@ -4080,9 +4218,33 @@ pub async fn acp_prompt(
             };
 
             if let Some(turn_id) = start_val["turn"]["id"].as_str() {
-                let mut map = active_turns.lock().await;
-                if let Some(active) = map.get_mut(&target_session_id) {
-                    active.turn_id = Some(turn_id.to_string());
+                let should_interrupt = {
+                    let mut map = active_turns.lock().await;
+                    if let Some(active) = map.get_mut(&target_session_id) {
+                        active.turn_id = Some(turn_id.to_string());
+                        active.cancel_requested
+                    } else {
+                        false
+                    }
+                };
+                if should_interrupt {
+                    let interrupt_id = {
+                        let map = state.contexts.lock().await;
+                        map.get(&ctx_key)
+                            .map(|p| p.next_id.fetch_add(1, Ordering::SeqCst))
+                            .unwrap_or_else(|| id.wrapping_add(1))
+                    };
+                    let _ = send_request(
+                        &stdin,
+                        &pending,
+                        interrupt_id,
+                        "turn/interrupt",
+                        json!({
+                            "threadId": target_session_id,
+                            "turnId": turn_id
+                        }),
+                    )
+                    .await;
                 }
             }
 
@@ -4101,7 +4263,7 @@ pub async fn acp_prompt(
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
-                    let p = resolve_attachment_path(&workspace_dir, &raw_p);
+                    let p = resolve_attachment_path(&effective_ws, &raw_p);
                     if image_mime_for_path(&p).is_some() {
                         image_paths.push(p);
                     } else {
@@ -4170,7 +4332,7 @@ pub async fn acp_prompt(
             let should_resume = if already_started {
                 true
             } else {
-                let ws_c = workspace_dir.clone();
+                let ws_c = effective_ws.clone();
                 let sid_c = target_session_id.clone();
                 tokio::task::spawn_blocking(move || {
                     find_claude_session_file(&ws_c, &sid_c).is_some()
@@ -4210,7 +4372,7 @@ pub async fn acp_prompt(
                 cmd.args(["--session-id", &target_session_id]);
             }
 
-            cmd.current_dir(&workspace_dir)
+            cmd.current_dir(&effective_ws)
                 .env("PATH", build_enriched_path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -4648,9 +4810,17 @@ pub async fn acp_cancel(
         AgentProvider::Codex => {
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
             let turn_id = {
-                let map = active_turns.lock().await;
-                map.get(&target_session_id)
-                    .and_then(|t| t.turn_id.clone())
+                let mut map = active_turns.lock().await;
+                if let Some(active) = map.get_mut(&target_session_id) {
+                    if let Some(ref tid) = active.turn_id {
+                        Some(tid.clone())
+                    } else {
+                        active.cancel_requested = true;
+                        None
+                    }
+                } else {
+                    None
+                }
             };
             if let Some(tid) = turn_id {
                 let _ = send_request(
@@ -4822,7 +4992,7 @@ pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> (bool, String, String) {
+pub fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> (bool, String, String) {
     let raw = if !stdout.trim().is_empty() {
         stdout.trim()
     } else {
@@ -5336,7 +5506,7 @@ pub async fn acp_cancel_login(state: State<'_, AcpState>) -> Result<(), String> 
     Ok(())
 }
 
-fn build_codex_quota_group(name: String, snap: &Value) -> Option<QuotaGroup> {
+pub fn build_codex_quota_group(name: String, snap: &Value) -> Option<QuotaGroup> {
     let mut buckets = Vec::new();
     for (slot, key) in [("primary", "primary"), ("secondary", "secondary")] {
         let w = &snap[key];
@@ -5722,5 +5892,53 @@ mod tests {
         .unwrap();
         assert_eq!(eof, None);
         writer.await.unwrap();
+    }
+
+    #[test]
+    fn sanitize_session_title_strips_focus_and_context_metadata() {
+        assert_eq!(
+            sanitize_session_title(
+                "[Focus project: C:\\Users\\admin\\Documents\\IDE | Open workspace folders: C:\\a, C:\\b]\nfix git gutter bug"
+            ),
+            "fix git gutter bug"
+        );
+        assert_eq!(
+            sanitize_session_title(
+                "[Focus project: C:\\Users\\admin\\Documents\\IDE | Open workspa..."
+            ),
+            ""
+        );
+        assert_eq!(
+            sanitize_session_title(
+                "Check parallel thread crash\n\n[MatchBox Context]\n[Focus project: /repo]\n[Mode: Ask / Read-Only]"
+            ),
+            "Check parallel thread crash"
+        );
+        assert_eq!(
+            sanitize_session_title("@[src/App.tsx:L10-L20] refactor git status"),
+            "refactor git status"
+        );
+        assert_eq!(
+            sanitize_session_title(
+                "Attached image file(s) (please use the Read tool to view them):\n- /tmp/a.png\nexplain this UI bug"
+            ),
+            "explain this UI bug"
+        );
+    }
+
+    #[test]
+    fn session_matches_workspace_rejects_home_umbrella_for_unrelated_repos() {
+        let home = crate::deps::home_dir();
+        if home.is_empty() {
+            return;
+        }
+        let proj_a = Path::new(&home).join("Documents").join("IDE").to_string_lossy().to_string();
+        let proj_b = Path::new(&home).join("Desktop").join("OtherApp").to_string_lossy().to_string();
+        let unrelated = Path::new(&home).join("Projects").join("Secret").to_string_lossy().to_string();
+        let open = vec![proj_a.clone(), proj_b];
+
+        assert!(session_matches_workspace(&proj_a, Some(&home), &open));
+        assert!(!session_matches_workspace(&unrelated, Some(&home), &open));
+        assert!(!session_matches_workspace(&home, Some(&home), &open));
     }
 }

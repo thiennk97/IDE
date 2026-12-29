@@ -514,22 +514,31 @@ function revertGitHunk(view: EditorView, hunk: GitLineHunk) {
     return;
   }
   const oldText = oldLines.join("\n");
+  const baseHasNl = hunk.baseHasTrailingNewline !== false;
+  const docHasNl = doc.length > 0 && doc.sliceString(doc.length - 1) === "\n";
 
   if (hunk.newCount === 0) {
-    // Pure deletion: re-insert deleted lines
+    // Pure deletion: re-insert deleted lines preserving exact EOF trailing newline
     if (oldLines.length === 0) {
       view.dispatch({ effects: setGitPeekEffect.of(null) });
       return;
     }
-    if (hunk.newStart === 0) {
+    if (doc.length === 0) {
       view.dispatch({
-        changes: { from: 0, to: 0, insert: doc.length > 0 ? `${oldText}\n` : oldText },
+        changes: { from: 0, to: 0, insert: baseHasNl ? `${oldText}\n` : oldText },
+        effects: setGitPeekEffect.of(null),
+      });
+    } else if (hunk.newStart === 0) {
+      view.dispatch({
+        changes: { from: 0, to: 0, insert: `${oldText}\n` },
         effects: setGitPeekEffect.of(null),
       });
     } else {
       const anchor = doc.line(Math.max(1, Math.min(hunk.newStart, doc.lines)));
+      const insert =
+        anchor.to === doc.length && baseHasNl ? `\n${oldText}\n` : `\n${oldText}`;
       view.dispatch({
-        changes: { from: anchor.to, to: anchor.to, insert: `\n${oldText}` },
+        changes: { from: anchor.to, to: anchor.to, insert },
         effects: setGitPeekEffect.of(null),
       });
     }
@@ -541,31 +550,45 @@ function revertGitHunk(view: EditorView, hunk: GitLineHunk) {
   const endNo = Math.max(startNo, Math.min(hunk.hunkEnd, doc.lines));
   const startLine = doc.line(startNo);
   const endLine = doc.line(endNo);
+  const touchesLastContentLine = docHasNl
+    ? endLine.number >= doc.lines - 1 && doc.line(doc.lines).length === 0
+    : endLine.number === doc.lines;
 
   if (hunk.oldCount === 0) {
-    // Pure addition: remove added lines
-    if (endLine.number < doc.lines) {
-      view.dispatch({
-        changes: { from: startLine.from, to: endLine.to + 1, insert: "" },
-        effects: setGitPeekEffect.of(null),
-      });
-    } else if (startLine.number > 1) {
-      view.dispatch({
-        changes: { from: startLine.from - 1, to: endLine.to, insert: "" },
-        effects: setGitPeekEffect.of(null),
-      });
-    } else {
+    // Pure addition: remove added lines while preserving base EOF newline
+    if (startLine.number === 1 && touchesLastContentLine) {
       view.dispatch({
         changes: { from: 0, to: doc.length, insert: "" },
         effects: setGitPeekEffect.of(null),
       });
+    } else if (!touchesLastContentLine) {
+      view.dispatch({
+        changes: { from: startLine.from, to: Math.min(doc.length, endLine.to + 1), insert: "" },
+        effects: setGitPeekEffect.of(null),
+      });
+    } else {
+      view.dispatch({
+        changes: { from: startLine.from - 1, to: doc.length, insert: baseHasNl ? "\n" : "" },
+        effects: setGitPeekEffect.of(null),
+      });
     }
   } else {
-    // Modified lines: restore old lines
-    view.dispatch({
-      changes: { from: startLine.from, to: endLine.to, insert: oldText },
-      effects: setGitPeekEffect.of(null),
-    });
+    // Modified lines: restore old lines preserving base EOF newline
+    if (touchesLastContentLine) {
+      view.dispatch({
+        changes: {
+          from: startLine.from,
+          to: doc.length,
+          insert: baseHasNl ? `${oldText}\n` : oldText,
+        },
+        effects: setGitPeekEffect.of(null),
+      });
+    } else {
+      view.dispatch({
+        changes: { from: startLine.from, to: endLine.to, insert: oldText },
+        effects: setGitPeekEffect.of(null),
+      });
+    }
   }
   view.focus();
 }
@@ -646,7 +669,7 @@ class GitHunkPeekWidget extends WidgetType {
     revertBtn.textContent = "Revert hunk";
     if (isOldTruncated) {
       revertBtn.disabled = true;
-      revertBtn.title = "Hunk quá lớn (>80 dòng) — hãy dùng Git Panel để discard toàn bộ file";
+      revertBtn.title = "Hunk quá lớn (>120 dòng) — hãy dùng Git Panel để discard toàn bộ file";
     } else {
       revertBtn.addEventListener("mousedown", (e) => {
         e.preventDefault();

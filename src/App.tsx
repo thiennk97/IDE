@@ -193,8 +193,36 @@ const EMPTY_GIT_MAP: Record<string, GitDecorStatus> = {};
 const EMPTY_DIR_SET = new Set<string>();
 const EMPTY_DIAGNOSTICS: LspDiagnostic[] = [];
 const EMPTY_HUNKS: GitLineHunk[] = [];
+const EMPTY_GIT_STATUS: GitStatusSummary = { branch: "", changedCount: 0 };
 const NOOP_CURSOR = () => {};
 const EMPTY_COMMANDS: PaletteCommand[] = [];
+
+interface ProjectGitState {
+  status: GitStatusSummary;
+  changed: GitChangedFile[];
+  fileMap: Record<string, GitDecorStatus>;
+  dirtyDirs: Set<string>;
+}
+
+function sameGitHunks(a: GitLineHunk[] | undefined, b: GitLineHunk[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.line !== y.line ||
+      x.kind !== y.kind ||
+      x.hunkStart !== y.hunkStart ||
+      x.hunkEnd !== y.hunkEnd ||
+      x.oldCount !== y.oldCount ||
+      x.newCount !== y.newCount ||
+      x.baseHasTrailingNewline !== y.baseHasTrailingNewline
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const INITIAL_CURSOR_INFO: CursorSelectionInfo = {
   line: 1,
@@ -498,11 +526,7 @@ export default function App() {
   });
 
   const [workspaceFiles, setWorkspaceFiles] = useState<QuickOpenEntry[]>([]);
-  const [gitStatus, setGitStatus] = useState<GitStatusSummary>({
-    branch: "",
-    changedCount: 0,
-  });
-  const [gitChangedList, setGitChangedList] = useState<GitChangedFile[]>([]);
+  const [gitByProject, setGitByProject] = useState<Record<string, ProjectGitState>>({});
 
   const [leftTab, setLeftTab] = useState<"files" | "search" | "git">("files");
   const [showLeft, setShowLeft] = useState(true);
@@ -785,11 +809,8 @@ export default function App() {
     cursorStoreRef.current?.set(info);
   }, []);
 
-  // Git gutter (scoped to its owning file path so switching tabs never flashes stale markers)
-  const [gitHunksState, setGitHunksState] = useState<{ path: string; hunks: GitLineHunk[] }>({
-    path: "",
-    hunks: EMPTY_HUNKS,
-  });
+  // Per-path Git gutter cache (supports both Primary and Split panes with 0ms tab switch)
+  const [gitHunksByPath, setGitHunksByPath] = useState<Record<string, GitLineHunk[]>>({});
 
   // LSP state
   const [lspServers, setLspServers] = useState<
@@ -894,6 +915,10 @@ export default function App() {
         window.clearTimeout(timerId);
       }
       lspChangeTimersRef.current.clear();
+      for (const timerId of gutterTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      gutterTimersRef.current.clear();
     };
   }, []);
 
@@ -1159,30 +1184,69 @@ export default function App() {
   }, [allProjectDirs]);
 
   const gitMetaReqSeqRef = useRef(0);
-  const refreshGitMeta = useCallback(async (dir: string) => {
+  const refreshGitMeta = useCallback(async (dirs: string[]) => {
     const seq = ++gitMetaReqSeqRef.current;
-    if (!dir) {
-      setGitStatus({ branch: "", changedCount: 0 });
-      setGitChangedList([]);
+    const validDirs = dirs.filter(Boolean);
+    if (validDirs.length === 0) {
+      setGitByProject({});
       return;
     }
     try {
-      const [git, changed] = await Promise.all([getGitStatus(dir), gitChangedFiles(dir)]);
+      const results = await Promise.all(
+        validDirs.map(async (dir) => {
+          try {
+            const [status, changed] = await Promise.all([
+              getGitStatus(dir),
+              gitChangedFiles(dir),
+            ]);
+            const { fileMap, dirtyDirs } = buildGitDecorations(dir, changed);
+            return { dir, state: { status, changed, fileMap, dirtyDirs } as ProjectGitState };
+          } catch {
+            return {
+              dir,
+              state: {
+                status: EMPTY_GIT_STATUS,
+                changed: [],
+                fileMap: EMPTY_GIT_MAP,
+                dirtyDirs: EMPTY_DIR_SET,
+              } as ProjectGitState,
+            };
+          }
+        })
+      );
       if (seq !== gitMetaReqSeqRef.current) return;
-      setGitStatus(git);
-      setGitChangedList(changed);
+      const next: Record<string, ProjectGitState> = {};
+      for (const item of results) {
+        next[item.dir] = item.state;
+      }
+      setGitByProject(next);
     } catch {
       // ignore non-git or transient errors
     }
   }, []);
 
   useEffect(() => {
-    void refreshGitMeta(workspaceDir);
-  }, [workspaceDir, gitRefreshSeq, refreshGitMeta]);
+    void refreshGitMeta(allProjectDirs);
+  }, [allProjectDirs, gitRefreshSeq, refreshGitMeta]);
 
-  const { fileMap: gitFileMap, dirtyDirs: gitDirtyDirs } = useMemo(
-    () => buildGitDecorations(workspaceDir, gitChangedList),
-    [workspaceDir, gitChangedList]
+  const gitStatus = (workspaceDir && gitByProject[workspaceDir]?.status) || EMPTY_GIT_STATUS;
+  const { mergedGitFileMap, mergedGitFileMapLower } = useMemo(() => {
+    const exact: Record<string, GitDecorStatus> = {};
+    const lower: Record<string, GitDecorStatus> = {};
+    for (const st of Object.values(gitByProject)) {
+      for (const [k, v] of Object.entries(st.fileMap)) {
+        exact[k] = v;
+        if (!isMac) {
+          lower[k.toLowerCase()] = v;
+        }
+      }
+    }
+    return { mergedGitFileMap: exact, mergedGitFileMapLower: lower };
+  }, [gitByProject]);
+  const lookupGitDecor = useCallback(
+    (absPath: string): GitDecorStatus | undefined =>
+      mergedGitFileMap[absPath] ?? (!isMac ? mergedGitFileMapLower[absPath.toLowerCase()] : undefined),
+    [mergedGitFileMap, mergedGitFileMapLower]
   );
 
   // Listen to LSP publishDiagnostics events
@@ -1247,6 +1311,27 @@ export default function App() {
         lspChangeTimersRef.current.delete(p);
       }
     }
+    for (const [p, timerId] of Array.from(gutterTimersRef.current.entries())) {
+      if (predicate(p)) {
+        window.clearTimeout(timerId);
+        gutterTimersRef.current.delete(p);
+      }
+    }
+    for (const p of Array.from(gutterReqSeqByPathRef.current.keys())) {
+      if (predicate(p)) gutterReqSeqByPathRef.current.delete(p);
+    }
+    setGitHunksByPath((prev) => {
+      let changed = false;
+      const next: Record<string, GitLineHunk[]> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (predicate(k)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
     for (const p of Array.from(tabBuffersRef.current.keys())) {
       if (predicate(p)) {
         tabBuffersRef.current.delete(p);
@@ -1897,75 +1982,99 @@ export default function App() {
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
   const activeIsBinary = !activeTab || !!activeTab.isImageTab || !!activeTab.isMediaTab;
 
-  // Refresh Git gutter live using ref-backed buffer (zero App re-renders on keystroke)
-  const gutterReqSeqRef = useRef(0);
-  const gutterTimerRef = useRef<number | null>(null);
-  const refreshActiveGutter = useCallback(
-    async (overridePath?: string, liveContent?: string) => {
-      const targetPath = overridePath ?? activeTabPathRef.current;
-      const seq = ++gutterReqSeqRef.current;
-      if (!targetPath) {
-        setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
-        return;
-      }
+  // Refresh Git gutter live for both Primary and Split panes (0ms on tab switch, 180ms debounce on typing)
+  const gutterReqSeqByPathRef = useRef<Map<string, number>>(new Map());
+  const gutterTimersRef = useRef<Map<string, number>>(new Map());
+  const refreshFileGutter = useCallback(
+    async (targetPath: string, liveContent?: string) => {
+      if (!targetPath) return;
       const tab = tabsRef.current.find((t) => t.path === targetPath);
-      if (!tab || tab.isImageTab || tab.isMediaTab) {
-        setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
+      if (!tab || tab.isImageTab || tab.isMediaTab || tab.isUntitled) {
+        setGitHunksByPath((prev) => {
+          if (!(targetPath in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetPath];
+          return next;
+        });
         return;
       }
       const ownerRoot =
         projectsRef.current.find((p) => isSubpathOf(targetPath, p)) || workspaceDirRef.current;
-      if (!ownerRoot) {
-        setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
-        return;
-      }
+      if (!ownerRoot) return;
+      const nextSeq = (gutterReqSeqByPathRef.current.get(targetPath) ?? 0) + 1;
+      gutterReqSeqByPathRef.current.set(targetPath, nextSeq);
       const text = liveContent ?? tabBuffersRef.current.get(targetPath) ?? tab.content;
       try {
         const hunks = await gitFileGutter(ownerRoot, targetPath, text);
-        if (seq !== gutterReqSeqRef.current || activeTabPathRef.current !== targetPath) return;
-        setGitHunksState({ path: targetPath, hunks });
+        if (gutterReqSeqByPathRef.current.get(targetPath) !== nextSeq) return;
+        setGitHunksByPath((prev) => {
+          if (sameGitHunks(prev[targetPath], hunks)) return prev;
+          return { ...prev, [targetPath]: hunks };
+        });
       } catch {
-        if (seq !== gutterReqSeqRef.current || activeTabPathRef.current !== targetPath) return;
-        setGitHunksState({ path: targetPath, hunks: EMPTY_HUNKS });
+        if (gutterReqSeqByPathRef.current.get(targetPath) !== nextSeq) return;
+        setGitHunksByPath((prev) => {
+          if (prev[targetPath] && prev[targetPath].length === 0) return prev;
+          return { ...prev, [targetPath]: EMPTY_HUNKS };
+        });
       }
     },
     []
   );
 
-  const scheduleActiveGutterRefresh = useCallback(
+  const scheduleFileGutterRefresh = useCallback(
     (targetPath: string, liveContent?: string) => {
-      if (gutterTimerRef.current !== null) {
-        window.clearTimeout(gutterTimerRef.current);
+      const prevTimer = gutterTimersRef.current.get(targetPath);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
       }
-      gutterTimerRef.current = window.setTimeout(() => {
-        gutterTimerRef.current = null;
-        if (activeTabPathRef.current === targetPath) {
-          void refreshActiveGutter(targetPath, liveContent);
+      const timerId = window.setTimeout(() => {
+        gutterTimersRef.current.delete(targetPath);
+        if (activeTabPathRef.current === targetPath || splitTabPathRef.current === targetPath) {
+          void refreshFileGutter(targetPath, liveContent);
         }
       }, 180);
+      gutterTimersRef.current.set(targetPath, timerId);
     },
-    [refreshActiveGutter]
+    [refreshFileGutter]
   );
 
   useEffect(() => {
-    if (!activeTabPath || activeIsBinary) {
-      gutterReqSeqRef.current += 1;
-      if (gutterTimerRef.current !== null) {
-        window.clearTimeout(gutterTimerRef.current);
-        gutterTimerRef.current = null;
-      }
-      setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
-      return;
+    if (activeTabPath && !activeIsBinary) {
+      void refreshFileGutter(activeTabPath);
     }
-    scheduleActiveGutterRefresh(activeTabPath);
-    return () => {
-      gutterReqSeqRef.current += 1;
-      if (gutterTimerRef.current !== null) {
-        window.clearTimeout(gutterTimerRef.current);
-        gutterTimerRef.current = null;
-      }
-    };
-  }, [scheduleActiveGutterRefresh, activeTabPath, activeIsBinary, gitRefreshSeq, projects, workspaceDir]);
+    if (splitTabPath) {
+      void refreshFileGutter(splitTabPath);
+    }
+  }, [refreshFileGutter, activeTabPath, activeIsBinary, splitTabPath, gitRefreshSeq, projects, workspaceDir]);
+
+  // Live refresh open DiffViewer (working/staged) when git status updates
+  const diffRefreshSeqRef = useRef(0);
+  useEffect(() => {
+    const dv = diffViewRef.current;
+    if (!dv || dv.commitHash) return;
+    const ownerRoot =
+      projectsRef.current.find((p) => isSubpathOf(dv.absPath, p)) || workspaceDirRef.current;
+    if (!ownerRoot) return;
+    const seq = ++diffRefreshSeqRef.current;
+    void gitFileDiff(ownerRoot, dv.relPath, dv.staged)
+      .then((nextDiff) => {
+        if (seq !== diffRefreshSeqRef.current) return;
+        setDiffView((cur) => {
+          if (
+            !cur ||
+            cur.commitHash ||
+            cur.absPath !== dv.absPath ||
+            cur.staged !== dv.staged ||
+            cur.diffText === nextDiff
+          ) {
+            return cur;
+          }
+          return { ...cur, diffText: nextDiff };
+        });
+      })
+      .catch(() => {});
+  }, [gitRefreshSeq]);
 
   const refreshDeps = useCallback(async () => {
     setDepsLoading(true);
@@ -2734,6 +2843,26 @@ export default function App() {
       }
       const contentSnapshot = getTabLiveContent(tab);
       if (contentSnapshot === tab.savedContent) return;
+
+      // Conflict guard: never silently overwrite a file modified on disk (e.g. by a background Agent thread)
+      try {
+        const diskMtime = await getFileMtime(tab.path);
+        if (tab.mtime > 0 && diskMtime > 0 && diskMtime !== tab.mtime) {
+          if (silent) {
+            showToast(
+              `File ${tab.name} vừa thay đổi trên đĩa — tạm dừng Auto-Save để tránh ghi đè (${MOD_LABEL}+S để lưu hoặc tải lại)`
+            );
+            return;
+          }
+          const okOverwrite = window.confirm(
+            `File "${tab.name}" đã thay đổi trên đĩa sau lần tải cuối. Ghi đè bản trong Editor xuống đĩa?`
+          );
+          if (!okOverwrite) return;
+        }
+      } catch {
+        // ignore stat errors and continue save
+      }
+
       const cfg = extraSettingsRef.current;
       let formatted = contentSnapshot;
       if (formatted.length > 0) {
@@ -2863,8 +2992,11 @@ export default function App() {
         );
       }
 
-      if (activeTabPathRef.current === targetPath) {
-        scheduleActiveGutterRefresh(targetPath, nextContent);
+      if (
+        activeTabPathRef.current === targetPath ||
+        splitTabPathRef.current === targetPath
+      ) {
+        scheduleFileGutterRefresh(targetPath, nextContent);
       }
 
       const lspLang = detectLspLanguage(targetPath);
@@ -2889,7 +3021,7 @@ export default function App() {
         lspChangeTimersRef.current.set(pathSnapshot, timerId);
       }
     },
-    [scheduleActiveGutterRefresh]
+    [scheduleFileGutterRefresh]
   );
 
   const handleEditorChange = useCallback(
@@ -2928,22 +3060,38 @@ export default function App() {
     }
     const curTabs = tabsRef.current;
     const curActive = activeTabPathRef.current;
-    const candidate =
-      curTabs.find((t) => t.path !== curActive && !t.isImageTab && !t.isMediaTab) ||
-      curTabs.find((t) => t.path === curActive && !t.isImageTab && !t.isMediaTab);
+    const candidate = curTabs.find(
+      (t) => !isSamePath(t.path, curActive || "") && !t.isImageTab && !t.isMediaTab
+    );
     if (candidate) {
       setSplitTabPath(candidate.path);
     } else {
-      showToast("Mở ít nhất 1 file code để chia đôi màn hình");
+      showToast("Mở ít nhất 2 file code khác nhau để chia đôi màn hình");
     }
   }, [showToast]);
 
-  // Clear split pane if its tab was closed
+  // Keep split pane valid and prevent displaying the exact same file in both panes
+  const prevActiveForSplitRef = useRef<string | null>(activeTabPath);
   useEffect(() => {
-    if (splitTabPath && !tabs.some((t) => t.path === splitTabPath)) {
+    const prevActive = prevActiveForSplitRef.current;
+    prevActiveForSplitRef.current = activeTabPath;
+    if (!splitTabPath) return;
+    if (!tabs.some((t) => t.path === splitTabPath)) {
       setSplitTabPath(null);
+      return;
     }
-  }, [splitTabPath, tabs]);
+    if (activeTabPath && isSamePath(activeTabPath, splitTabPath)) {
+      if (
+        prevActive &&
+        !isSamePath(prevActive, activeTabPath) &&
+        tabs.some((t) => t.path === prevActive && !t.isImageTab && !t.isMediaTab)
+      ) {
+        setSplitTabPath(prevActive);
+      } else {
+        setSplitTabPath(null);
+      }
+    }
+  }, [splitTabPath, activeTabPath, tabs]);
 
   const openGitDiff = useCallback(
     async (relPath: string, absPath: string, staged: boolean) => {
@@ -2999,18 +3147,29 @@ export default function App() {
       if (!ownerRoot) return;
       const relPath = relativePathFrom(absPath, ownerRoot);
       try {
-        const diffText = await gitFileDiff(ownerRoot, relPath, false);
-        if (!diffText.trim()) {
-          showToast("File chưa có thay đổi nào so với HEAD");
+        const unstagedDiff = await gitFileDiff(ownerRoot, relPath, false);
+        if (unstagedDiff.trim()) {
+          setShowingFindResults(false);
+          setDiffView({ relPath, absPath, staged: false, diffText: unstagedDiff });
           return;
         }
-        setShowingFindResults(false);
-        setDiffView({ relPath, absPath, staged: false, diffText });
+        const stagedDiff = await gitFileDiff(ownerRoot, relPath, true);
+        if (stagedDiff.trim()) {
+          setShowingFindResults(false);
+          setDiffView({ relPath, absPath, staged: true, diffText: stagedDiff });
+          return;
+        }
+        const openTab = tabsRef.current.find((t) => isSamePath(t.path, absPath));
+        if (openTab && (openTab.isDirty || getTabLiveContent(openTab) !== openTab.savedContent)) {
+          showToast("Thay đổi đang nằm trong Editor chưa lưu — bấm Save để xem Git Diff");
+        } else {
+          showToast("File chưa có thay đổi nào so với HEAD");
+        }
       } catch (err) {
         showToast(String(err));
       }
     },
-    [showToast]
+    [showToast, getTabLiveContent]
   );
 
   const handleEditorShowCommitDiff = useCallback(
@@ -3461,6 +3620,36 @@ export default function App() {
     void syncOpenTabsFromDisk(false, { fromFocus: watcherActiveRef.current });
   }, [syncOpenTabsFromDisk]);
 
+  const handleRollbackComplete = useCallback(
+    async (absPaths: string[]) => {
+      if (absPaths.length > 0) {
+        const deletedPaths: string[] = [];
+        const existingPaths: string[] = [];
+        await Promise.all(
+          absPaths.map(async (p) => {
+            try {
+              const m = await getFileMtime(p);
+              if (m === 0) deletedPaths.push(p);
+              else existingPaths.push(p);
+            } catch {
+              existingPaths.push(p);
+            }
+          })
+        );
+        if (deletedPaths.length > 0) {
+          closeTabsWhere((t) => deletedPaths.some((dp) => isSamePath(t.path, dp)));
+        }
+        if (existingPaths.length > 0) {
+          await syncOpenTabsFromDisk(true, { fromWatcher: true, onlyPaths: existingPaths });
+        }
+      }
+      setTreeRefreshSeq((n) => n + 1);
+      setFilesRefreshSeq((n) => n + 1);
+      setGitRefreshSeq((n) => n + 1);
+    },
+    [closeTabsWhere, syncOpenTabsFromDisk]
+  );
+
   // Real-time OS File Watcher events: O(1) in-memory patching, scoped single-project rescan, zero-rescan atomic saves
   useEffect(() => {
     let disposed = false;
@@ -3562,8 +3751,8 @@ export default function App() {
         setGitRefreshSeq((n) => n + 1);
       }
 
-      // Live reload clean open tabs: check all tabs on branch/bulk switch, or ONLY matching tab(s) on file edit
-      if (ev.gitChanged || ev.rescanRoots.length > 0) {
+      // Live reload clean open tabs: check all tabs on branch/bulk switch/content overflow, or ONLY matching tab(s) on file edit
+      if (ev.gitChanged || ev.rescanRoots.length > 0 || ev.contentOverflow) {
         void syncOpenTabsFromDisk(false, { fromWatcher: true });
       } else if (allContentPaths.length > 0) {
         void syncOpenTabsFromDisk(false, { fromWatcher: true, onlyPaths: allContentPaths });
@@ -4059,6 +4248,11 @@ export default function App() {
     () => (splitTabPath ? tabs.find((t) => t.path === splitTabPath) || null : null),
     [splitTabPath, tabs]
   );
+
+  useEffect(() => {
+    if (!splitTab || splitTab.isImageTab || splitTab.isMediaTab) return;
+    void ensureLspForFile(splitTab.path, getTabLiveContent(splitTab), splitTab.docVersion);
+  }, [splitTab?.path, splitTab?.isImageTab, splitTab?.isMediaTab, lspServers, ensureLspForFile, getTabLiveContent]);
 
   const openTabPaths = useMemo(() => tabs.map((t) => t.path), [tabs]);
 
@@ -4734,6 +4928,7 @@ export default function App() {
                     projects.map((projDir, projIdx) => {
                       const projName = pathBasename(projDir) || projDir;
                       const isActiveProject = projDir === workspaceDir;
+                      const projGit = gitByProject[projDir];
                       const isCollapsed = !!collapsedProjects[projDir];
                       const isDragging = draggedProjectDir === projDir;
                       const dragPos =
@@ -4818,8 +5013,8 @@ export default function App() {
                               {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                             </span>
                             <span className="project-name">{projName}</span>
-                            {isActiveProject && gitStatus.changedCount > 0 && (
-                              <span className="project-git-count">{gitStatus.changedCount}</span>
+                            {projGit && projGit.status.changedCount > 0 && (
+                              <span className="project-git-count">{projGit.status.changedCount}</span>
                             )}
                             {projects.length > 1 && (
                               <span className="project-reorder-actions">
@@ -4860,8 +5055,8 @@ export default function App() {
                                   ? revealFileSeq
                                   : 0
                               }
-                              gitFileMap={isActiveProject ? gitFileMap : EMPTY_GIT_MAP}
-                              gitDirtyDirs={isActiveProject ? gitDirtyDirs : EMPTY_DIR_SET}
+                              gitFileMap={projGit?.fileMap ?? EMPTY_GIT_MAP}
+                              gitDirtyDirs={projGit?.dirtyDirs ?? EMPTY_DIR_SET}
                               onSelectFile={handleFileTreeSelectFile}
                               onContextMenuEntry={handleFileTreeContextMenu}
                               refreshTrigger={treeRefreshSeq}
@@ -4946,7 +5141,7 @@ export default function App() {
               {tabs.map((tab) => {
                 const isDirty = Boolean(tab.isDirty);
                 const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
-                const tabGitStatus = gitFileMap[tab.path];
+                const tabGitStatus = lookupGitDecor(tab.path);
                 const isDragging = tabDragGhost?.path === tab.path;
                 return (
                   <div
@@ -5182,9 +5377,7 @@ export default function App() {
                       jumpTarget={jumpTarget}
                       focusSeq={editorFocusSeq}
                       searchHighlight={activeSearchHighlight}
-                      gitHunks={
-                        gitHunksState.path === activeTab.path ? gitHunksState.hunks : EMPTY_HUNKS
-                      }
+                      gitHunks={gitHunksByPath[activeTab.path] || EMPTY_HUNKS}
                       diagnostics={activeDiagnostics}
                       lspReady={activeLspState?.status === "ready"}
                       onChange={handleEditorChange}
@@ -5214,7 +5407,12 @@ export default function App() {
                           onChange={(e) => setSplitTabPath(e.target.value)}
                         >
                           {tabs
-                            .filter((t) => !t.isImageTab && !t.isMediaTab)
+                            .filter(
+                              (t) =>
+                                !t.isImageTab &&
+                                !t.isMediaTab &&
+                                !isSamePath(t.path, activeTab.path)
+                            )
                             .map((t) => (
                               <option key={t.path} value={t.path}>
                                 {t.name}
@@ -5253,11 +5451,14 @@ export default function App() {
                           autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
                           jumpTarget={null}
                           searchHighlight={activeSearchHighlight}
-                          gitHunks={
-                            gitHunksState.path === splitTab.path ? gitHunksState.hunks : EMPTY_HUNKS
-                          }
+                          gitHunks={gitHunksByPath[splitTab.path] || EMPTY_HUNKS}
                           diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
-                          lspReady={false}
+                          lspReady={Boolean(
+                            (() => {
+                              const sl = detectLspLanguage(splitTab.path);
+                              return sl && lspServers[sl.serverKey]?.status === "ready";
+                            })()
+                          )}
                           onChange={handleSplitEditorChange}
                           onSave={handleSplitEditorSave}
                           onBlurSave={handleSplitEditorBlurSave}
@@ -5351,6 +5552,7 @@ export default function App() {
               onOpenAccount={handleOpenAccountModal}
               onOpenFile={stableOpenFileFromAgent}
               onAgentTurnComplete={handleAgentTurnComplete}
+              onRollbackComplete={handleRollbackComplete}
               onConnectionChange={handleAgentConnectionChange}
               onModelQuotaChange={setModelQuota}
             />
@@ -5647,7 +5849,7 @@ export default function App() {
           openTabPaths={openTabPaths}
           recentPaths={recentFilePaths}
           activeTabPath={activeTabPath}
-          gitFileMap={gitFileMap}
+          gitFileMap={mergedGitFileMap}
           onClose={handleCloseQuickOpen}
           onOpenFile={stableOpenFileFromAgent}
         />
@@ -6015,6 +6217,19 @@ export default function App() {
             </button>
 
             <div className="context-menu-sep" />
+
+            {!targetTab.isUntitled && (
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  setTabContextMenu(null);
+                  void syncOpenTabsFromDisk(true, { onlyPaths: [targetTab.path] });
+                }}
+              >
+                <RefreshCw size={13} />
+                <span>Reload from Disk</span>
+              </button>
+            )}
 
             <button
               className="context-menu-item"
