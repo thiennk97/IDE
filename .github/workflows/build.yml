@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Thêm Cmd+L xóa màn hình trong Terminal, cho phép kéo thả / Move Up / Move Down / Move to Top để sắp xếp thứ tự thư mục dự án ở Sidebar trái (lưu vĩnh viễn qua các lần mở lại app), và tự động thu gọn toàn bộ thư mục dự án khi khởi động IDE."
+          BODY="MatchBoxIDE ${TAG} — Thêm bộ chọn Active Project ngay trên Topbar (tự nhớ dự án active lần cuối, mặc định dự án đầu tiên nếu chưa có), giới hạn Quick Open (Cmd+P) trong dự án đang focus, và tối ưu mạnh hiệu năng tìm kiếm Quick Open (WeakMap index cache, zero-allocation top-50 scoring, chống race condition khi gõ/paste nhanh + Enter)."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

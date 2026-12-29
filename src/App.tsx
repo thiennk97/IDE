@@ -452,7 +452,10 @@ export default function App() {
   });
 
   const [workspaceDir, setWorkspaceDir] = useState<string>(() => {
-    return safeGetStorage(ACTIVE_PROJECT_KEY) || "";
+    const saved = safeGetStorage(ACTIVE_PROJECT_KEY);
+    if (saved && projects.includes(saved)) return saved;
+    if (projects.length > 0) return projects[0];
+    return saved || "";
   });
 
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>(() => {
@@ -482,6 +485,8 @@ export default function App() {
   const ideShellRef = useRef<HTMLDivElement>(null);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
   const [fontSize, setFontSize] = useState<number>(() => {
     const saved = Number(safeGetStorage(FONT_SIZE_KEY));
     return Number.isFinite(saved) && saved >= 10 && saved <= 22 ? saved : 14;
@@ -876,6 +881,24 @@ export default function App() {
   }, [themeMenuOpen]);
 
   useEffect(() => {
+    if (!projectMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(e.target as Node)) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProjectMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [projectMenuOpen]);
+
+  useEffect(() => {
     safeSetStorage(FONT_SIZE_KEY, String(fontSize));
   }, [fontSize]);
 
@@ -1253,6 +1276,23 @@ export default function App() {
     setWorkspaceDir(dir);
     setGitRefreshSeq((n) => n + 1);
   }, []);
+
+  const selectActiveProject = useCallback(
+    (dir: string) => {
+      if (!dir) return;
+      switchActiveProject(dir);
+      setCollapsedProjects(() => {
+        const next: Record<string, boolean> = {};
+        for (const p of projectsRef.current) {
+          next[p] = p !== dir;
+        }
+        next[dir] = false;
+        return next;
+      });
+      setProjectMenuOpen(false);
+    },
+    [switchActiveProject]
+  );
 
   const addProjectFolder = useCallback(async () => {
     try {
@@ -2986,6 +3026,7 @@ export default function App() {
       // 2. Upsert newly created files in-memory; also catch FSEvents coalesced Modify(Data) on brand-new files
       const atomicSavedExistingPaths: string[] = [];
       const sortedDirs = [...validDirs].sort((a, b) => b.length - a.length);
+      const clonedRoots = new Set<string>();
       const tryInsertNewFile = (absPath: string): boolean => {
         const key = normIndexPathKey(absPath);
         if (workspaceFilesSetRef.current.has(key)) {
@@ -2999,6 +3040,11 @@ export default function App() {
         if (!bucket) {
           bucket = [];
           workspaceFilesByRootRef.current.set(owner, bucket);
+          clonedRoots.add(owner);
+        } else if (!clonedRoots.has(owner)) {
+          bucket = bucket.slice();
+          workspaceFilesByRootRef.current.set(owner, bucket);
+          clonedRoots.add(owner);
         }
         bucket.push({ absPath, relPath, projectName: projName });
         workspaceFilesSetRef.current.add(key);
@@ -3114,6 +3160,10 @@ export default function App() {
   navigateWithHistoryRef.current = navigateWithHistory;
   const stableOpenFileFromAgent = useCallback((p: string, line?: number) => {
     navigateWithHistoryRef.current(p, line);
+  }, []);
+  const handleCloseQuickOpen = useCallback(() => {
+    setQuickOpenVisible(false);
+    setEditorFocusSeq((s) => s + 1);
   }, []);
   const handleOpenAccountModal = useCallback(() => setAccountModalOpen(true), []);
   const handleAgentConnectionChange = useCallback((connected: boolean, label: string) => {
@@ -3439,27 +3489,39 @@ export default function App() {
     [splitTabPath, tabs]
   );
 
+  const openTabPaths = useMemo(() => tabs.map((t) => t.path), [tabs]);
+
   const quickOpenEntries = useMemo<QuickOpenEntry[]>(() => {
-    if (!quickOpenVisible || tabs.length === 0) return workspaceFiles;
+    if (!quickOpenVisible) return [];
+    // Scope Cmd+P to the currently selected active project (workspaceDir)
+    const activeBucket = workspaceDir
+      ? workspaceFilesByRootRef.current.get(workspaceDir)
+      : undefined;
+    const baseEntries = activeBucket
+      ? activeBucket
+      : workspaceDir
+        ? workspaceFiles.filter((e) => isSubpathOf(e.absPath, workspaceDir))
+        : workspaceFiles;
+
+    if (tabs.length === 0) return baseEntries;
     const seen = new Set<string>();
-    for (let i = 0; i < workspaceFiles.length; i++) {
-      seen.add(workspaceFiles[i].absPath);
+    for (let i = 0; i < baseEntries.length; i++) {
+      seen.add(baseEntries[i].absPath);
     }
     const extras: QuickOpenEntry[] = [];
     for (const tab of tabs) {
+      if (workspaceDir && !isSubpathOf(tab.path, workspaceDir)) continue;
       if (seen.has(tab.path)) continue;
       seen.add(tab.path);
-      const owner = allProjectDirs.find((dir) => isSubpathOf(tab.path, dir));
-      const relPath = owner ? relativePathFrom(tab.path, owner) : tab.name;
-      const projectName = owner ? pathBasename(owner) : undefined;
+      const relPath = workspaceDir ? relativePathFrom(tab.path, workspaceDir) : tab.name;
       extras.push({
         absPath: tab.path,
         relPath,
-        projectName,
+        projectName: workspaceDir ? pathBasename(workspaceDir) : undefined,
       });
     }
-    return extras.length > 0 ? [...extras, ...workspaceFiles] : workspaceFiles;
-  }, [quickOpenVisible, workspaceFiles, tabs, allProjectDirs]);
+    return extras.length > 0 ? [...extras, ...baseEntries] : baseEntries;
+  }, [quickOpenVisible, workspaceDir, workspaceFiles, tabs]);
 
   const activeIsMarkdown = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isMarkdownPath(activeTab.path);
   const activeIsCsv = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isCsvPath(activeTab.path);
@@ -3790,10 +3852,67 @@ export default function App() {
             <img src="/mb-logo-app.png" alt="MatchBoxIDE" className="brand-logo" />
             <span className="brand-name">MatchBoxIDE</span>
           </div>
-          <button className="workspace-btn" onClick={addProjectFolder} title="Add Project Folder">
-            <FolderPlus size={13} />
-            <span>{workspaceDir ? workspaceName : "Add Project"}</span>
-          </button>
+          <div className="workspace-switcher" ref={projectMenuRef}>
+            <button
+              type="button"
+              className={`workspace-btn ${projectMenuOpen ? "open" : ""}`}
+              onClick={() => {
+                if (projects.length === 0) {
+                  void addProjectFolder();
+                } else {
+                  setProjectMenuOpen((v) => !v);
+                }
+              }}
+              title={
+                workspaceDir
+                  ? `Active Project: ${workspaceDir} (click để đổi dự án focus)`
+                  : "Add Project Folder"
+              }
+            >
+              <FolderOpen size={13} />
+              <span className="workspace-btn-label">
+                {workspaceDir ? workspaceName : "Add Project"}
+              </span>
+              {projects.length > 0 && <ChevronDown size={11} className="workspace-btn-caret" />}
+            </button>
+
+            {projectMenuOpen && (
+              <div className="workspace-popover">
+                <div className="workspace-popover-header">Active Project</div>
+                <div className="workspace-popover-list">
+                  {projects.map((projDir) => {
+                    const name = pathBasename(projDir) || projDir;
+                    const isSelected = projDir === workspaceDir;
+                    return (
+                      <button
+                        key={projDir}
+                        type="button"
+                        className={`workspace-option ${isSelected ? "selected" : ""}`}
+                        onClick={() => selectActiveProject(projDir)}
+                        title={projDir}
+                      >
+                        <FolderOpen size={13} className="workspace-option-icon" />
+                        <span className="workspace-option-name">{name}</span>
+                        {isSelected && <Check size={12} className="workspace-option-check" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="workspace-popover-sep" />
+                <button
+                  type="button"
+                  className="workspace-option add-project-opt"
+                  onClick={() => {
+                    setProjectMenuOpen(false);
+                    void addProjectFolder();
+                  }}
+                >
+                  <FolderPlus size={13} />
+                  <span className="workspace-option-name">Add Project Folder...</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div
@@ -4904,15 +5023,13 @@ export default function App() {
         <QuickOpenModal
           open={quickOpenVisible}
           entries={quickOpenEntries}
-          projectCount={allProjectDirs.length}
-          openTabPaths={tabs.map((t) => t.path)}
+          projectCount={1}
+          activeProjectName={workspaceDir ? workspaceName : undefined}
+          openTabPaths={openTabPaths}
           recentPaths={recentFilePaths}
           activeTabPath={activeTabPath}
           gitFileMap={gitFileMap}
-          onClose={() => {
-            setQuickOpenVisible(false);
-            setEditorFocusSeq((s) => s + 1);
-          }}
+          onClose={handleCloseQuickOpen}
           onOpenFile={stableOpenFileFromAgent}
         />
       )}

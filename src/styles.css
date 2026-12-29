@@ -285,8 +285,119 @@ body,
 }
 
 .workspace-btn:hover,
+.workspace-btn.open,
 .topbar-btn:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.workspace-switcher {
+  position: relative;
+  -webkit-app-region: no-drag;
+}
+
+.workspace-btn-label {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-btn-caret {
+  opacity: 0.7;
+  margin-left: 1px;
+}
+
+.workspace-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  min-width: 230px;
+  max-width: 320px;
+  padding: 5px;
+  border-radius: 8px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-light);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.workspace-popover-header {
+  padding: 4px 8px 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+}
+
+.workspace-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.workspace-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-option:hover {
+  background: var(--bg-hover);
+}
+
+.workspace-option.selected {
+  background: var(--bg-active);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.workspace-option-icon {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+
+.workspace-option-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-option-check {
+  flex-shrink: 0;
+  color: var(--accent-strong);
+}
+
+.workspace-popover-sep {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border-light);
+  opacity: 0.65;
+}
+
+.workspace-option.add-project-opt {
+  color: var(--text-muted);
+}
+
+.workspace-option.add-project-opt:hover {
+  color: var(--text);
 }
 
 .topbar-btn:disabled {
@@ -4045,6 +4156,7 @@ body,
 [data-theme="daylight"] .provider-switch-btn.active,
 [data-theme="daylight"] .agent-thread-tab.active,
 [data-theme="daylight"] .theme-option.selected,
+[data-theme="daylight"] .workspace-option.selected,
 [data-theme="daylight"] .topbar-btn.update-ready-btn:hover {
   color: #1f2328;
 }
@@ -4071,6 +4183,7 @@ body,
 [data-theme="daylight"] .context-menu,
 [data-theme="daylight"] .model-popover,
 [data-theme="daylight"] .theme-popover,
+[data-theme="daylight"] .workspace-popover,
 [data-theme="daylight"] .history-popover,
 [data-theme="daylight"] .quick-open-modal,
 [data-theme="daylight"] .update-modal {
