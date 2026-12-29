@@ -20,7 +20,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { getAllEditorThemes, type EditorThemeName } from "../lib/languages";
+import { getAllEditorThemes } from "../lib/languages";
 import { DEFAULT_ICON_PACK_ID, getAllIconPacks } from "../lib/iconPacks";
 import {
   DEFAULT_IDE_SETTINGS,
@@ -831,38 +831,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="settings-row">
                   <div className="settings-info">
-                    <div className="settings-label">Giao diện màu (Theme)</div>
-                    <div className="settings-desc">Đổi bảng màu toàn bộ IDE và trình soạn code</div>
+                    <div className="settings-label">Phong cách giao diện (UI Style)</div>
+                    <div className="settings-desc">
+                      Classic giữ nguyên phong cách Sublime cũ; Modern dùng kính mờ, viền mảnh & pill hiện đại
+                    </div>
                   </div>
-                  <select
-                    className="settings-select"
-                    value={settings.themeName}
-                    onChange={(e) => patch("themeName", e.target.value as EditorThemeName)}
-                  >
-                    {allThemes.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.custom ? `${t.label} (Custom)` : t.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="settings-row">
-                  <div className="settings-info">
-                    <div className="settings-label">Bộ Icon (File & Folder Icons)</div>
-                    <div className="settings-desc">Đổi icon cây thư mục & tab (hỗ trợ cài thêm ở tab Themes & Icons)</div>
+                  <div className="settings-segmented">
+                    <button
+                      type="button"
+                      className={settings.uiStyle !== "modern" ? "active" : ""}
+                      onClick={() => patch("uiStyle", "classic")}
+                    >
+                      Classic
+                    </button>
+                    <button
+                      type="button"
+                      className={settings.uiStyle === "modern" ? "active" : ""}
+                      onClick={() => patch("uiStyle", "modern")}
+                    >
+                      Modern
+                    </button>
                   </div>
-                  <select
-                    className="settings-select"
-                    value={settings.iconPackId || DEFAULT_ICON_PACK_ID}
-                    onChange={(e) => patch("iconPackId", e.target.value)}
-                  >
-                    {allIconPacks.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.builtin ? p.name : `${p.name} (Custom)`}
-                      </option>
-                    ))}
-                  </select>
                 </div>
 
                 <div className="settings-row">

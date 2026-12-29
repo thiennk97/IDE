@@ -682,6 +682,60 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+pub async fn read_clipboard_text() -> Result<String, String> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let output = Command::new("/usr/bin/pbpaste")
+                .env("LANG", "en_US.UTF-8")
+                .env("LC_ALL", "en_US.UTF-8")
+                .output()
+                .map_err(|e| format!("Failed reading clipboard: {}", e))?;
+            if !output.status.success() {
+                return Err(format!("pbpaste exited with status {}", output.status));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let output = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $c = Get-Clipboard -Raw; if ($null -ne $c) { [Console]::Out.Write($c) }",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed reading clipboard: {}", e))?;
+            if !output.status.success() {
+                return Err(format!("Get-Clipboard exited with status {}", output.status));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            for (bin, args) in [
+                ("wl-paste", &["--no-newline"][..]),
+                ("xclip", &["-o", "-selection", "clipboard"][..]),
+                ("xsel", &["--clipboard", "--output"][..]),
+            ] {
+                if let Ok(output) = Command::new(bin).args(args).output() {
+                    if output.status.success() {
+                        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+                    }
+                }
+            }
+            Err("No clipboard utility found (wl-paste/xclip/xsel)".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Clipboard task failed: {}", e))?
+}
+
 fn resolve_rg() -> String {
     crate::deps::resolve_rg()
 }

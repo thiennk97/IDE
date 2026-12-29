@@ -59,10 +59,12 @@ import {
 } from "@codemirror/language";
 import {
   SearchQuery,
+  closeSearchPanel,
   highlightSelectionMatches,
   openSearchPanel,
   search,
   searchKeymap,
+  searchPanelOpen,
   selectNextOccurrence,
   selectSelectionMatches,
   setSearchQuery,
@@ -106,6 +108,7 @@ import {
   lspCompletion,
   lspDefinition,
   lspHover,
+  readClipboardText,
   type GitBlameInfo,
   type GitLineHunk,
   type LspDiagnostic,
@@ -1133,6 +1136,15 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       },
     });
 
+    const toggleSearchPanel = (targetView: EditorView): boolean => {
+      if (searchPanelOpen(targetView.state)) {
+        const closed = closeSearchPanel(targetView);
+        targetView.focus();
+        return closed;
+      }
+      return openSearchPanel(targetView);
+    };
+
     const customKeymap = Prec.high(
       keymap.of([
         {
@@ -1276,9 +1288,16 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           run: cursorMatchingBracket,
         },
         {
-          key: "Mod-Alt-f",
+          key: "Mod-f",
+          scope: "editor search-panel",
           preventDefault: true,
-          run: openSearchPanel,
+          run: toggleSearchPanel,
+        },
+        {
+          key: "Mod-Alt-f",
+          scope: "editor search-panel",
+          preventDefault: true,
+          run: toggleSearchPanel,
         },
         {
           key: "F12",
@@ -1783,7 +1802,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     setCtxMenu(null);
     if (!view) return;
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await readClipboardText();
       if (text) {
         const sel = view.state.selection.main;
         view.dispatch({

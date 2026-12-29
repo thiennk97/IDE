@@ -362,6 +362,14 @@ export const deletePath = (path: string) => invoke<void>("delete_path", { path }
 
 export const revealInFinder = (path: string) => invoke<void>("reveal_in_finder", { path });
 
+export const readClipboardText = async (): Promise<string> => {
+  try {
+    return await invoke<string>("read_clipboard_text");
+  } catch {
+    return await navigator.clipboard.readText();
+  }
+};
+
 export const searchWorkspace = (opts: SearchOptions) =>
   invoke<SearchResponse>("search_workspace", {
     root: opts.root,

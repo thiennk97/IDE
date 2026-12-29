@@ -8049,3 +8049,385 @@ body.tab-dragging * {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ============================================================================
+   OPT-IN MODERN UI STYLE ("Modern — Sleek Glass")
+   Active ONLY when user selects UI Style: Modern in Settings (data-ui-style="modern").
+   Classic mode stays 100% untouched.
+   ============================================================================ */
+
+@keyframes mb-modern-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ide-shell[data-ui-style="modern"] {
+  --modern-hairline: rgba(255, 255, 255, 0.075);
+  --modern-hairline-strong: rgba(255, 255, 255, 0.13);
+  --modern-glass-surface: color-mix(in srgb, var(--bg-sidebar) 84%, transparent);
+  --modern-pill-hover: rgba(255, 255, 255, 0.065);
+  --modern-pill-active: color-mix(in srgb, var(--accent-strong) 14%, rgba(255, 255, 255, 0.05));
+  --modern-specular: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --modern-shadow-float: 0 22px 54px rgba(0, 0, 0, 0.52), 0 4px 16px rgba(0, 0, 0, 0.28);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.ide-shell[data-ui-style="modern"][data-theme="daylight"] {
+  --modern-hairline: rgba(15, 23, 42, 0.09);
+  --modern-hairline-strong: rgba(15, 23, 42, 0.15);
+  --modern-glass-surface: rgba(255, 255, 255, 0.84);
+  --modern-pill-hover: rgba(15, 23, 42, 0.055);
+  --modern-pill-active: color-mix(in srgb, var(--accent-strong) 12%, rgba(15, 23, 42, 0.03));
+  --modern-specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --modern-shadow-float: 0 18px 44px rgba(15, 23, 42, 0.16), 0 2px 10px rgba(15, 23, 42, 0.08);
+}
+
+/* 1. Topbar & Ghost Controls */
+.ide-shell[data-ui-style="modern"] .topbar {
+  border-bottom: 1px solid var(--modern-hairline);
+  background: color-mix(in srgb, var(--bg-chrome) 92%, var(--bg-editor));
+}
+
+.ide-shell[data-ui-style="modern"] .brand-name {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-btn,
+.ide-shell[data-ui-style="modern"] .topbar-btn {
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-btn {
+  background: var(--modern-pill-hover);
+  border-color: var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-btn:hover,
+.ide-shell[data-ui-style="modern"] .workspace-btn.open,
+.ide-shell[data-ui-style="modern"] .topbar-btn:hover:not(:disabled) {
+  background: var(--modern-pill-hover);
+  border-color: var(--modern-hairline-strong);
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-btn.open {
+  box-shadow: var(--modern-specular), 0 0 0 1px color-mix(in srgb, var(--accent-strong) 25%, transparent);
+}
+
+.ide-shell[data-ui-style="modern"] .topbar-btn.accent {
+  background: color-mix(in srgb, var(--accent-strong) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent-strong) 40%, transparent);
+  color: var(--accent-strong);
+  font-weight: 500;
+}
+
+.ide-shell[data-ui-style="modern"] .topbar-btn.accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-strong) 22%, transparent);
+}
+
+.ide-shell[data-ui-style="modern"] .icon-btn {
+  border-radius: 6px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .icon-btn:hover {
+  background: var(--modern-pill-hover);
+}
+
+/* 2. Frosted Glass Popovers, Menus & Modals */
+.ide-shell[data-ui-style="modern"] .modal-backdrop {
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-popover,
+.ide-shell[data-ui-style="modern"] .theme-popover,
+.ide-shell[data-ui-style="modern"] .model-popover,
+.ide-shell[data-ui-style="modern"] .history-popover,
+.ide-shell[data-ui-style="modern"] .context-menu,
+.ide-shell[data-ui-style="modern"] .quick-open-modal,
+.ide-shell[data-ui-style="modern"] .settings-modal,
+.ide-shell[data-ui-style="modern"] .update-modal,
+.ide-shell[data-ui-style="modern"] .account-modal {
+  background: var(--modern-glass-surface);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid var(--modern-hairline-strong);
+  border-radius: 11px;
+  box-shadow: var(--modern-specular), var(--modern-shadow-float);
+  animation: mb-modern-pop 115ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-popover-sep,
+.ide-shell[data-ui-style="modern"] .context-menu-sep {
+  background: var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-option,
+.ide-shell[data-ui-style="modern"] .theme-option,
+.ide-shell[data-ui-style="modern"] .context-menu-item {
+  border-radius: 7px;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-option:hover,
+.ide-shell[data-ui-style="modern"] .theme-option:hover,
+.ide-shell[data-ui-style="modern"] .context-menu-item:hover {
+  background: var(--modern-pill-hover);
+}
+
+.ide-shell[data-ui-style="modern"] .workspace-option.selected,
+.ide-shell[data-ui-style="modern"] .theme-option.selected {
+  background: var(--modern-pill-active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-strong) 26%, transparent);
+}
+
+/* Quick Open Sleek Raycast-style */
+.ide-shell[data-ui-style="modern"] .quick-open-input {
+  padding: 13px 16px;
+  font-size: 13.5px;
+  background: transparent;
+  border-bottom: 1px solid var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .quick-open-list {
+  padding: 6px;
+}
+
+.ide-shell[data-ui-style="modern"] .quick-open-item {
+  border-radius: 7px;
+  padding: 7px 10px;
+  margin-bottom: 1px;
+  transition: background 80ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .quick-open-item.selected {
+  background: var(--modern-pill-active);
+  box-shadow: inset 2px 0 0 var(--accent-strong);
+}
+
+.ide-shell[data-ui-style="modern"] .quick-open-footer {
+  border-top: 1px solid var(--modern-hairline);
+  background: color-mix(in srgb, var(--bg-chrome) 55%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3. Left & Right Sidebars + Floating Pill Tree Rows */
+.ide-shell[data-ui-style="modern"] .left-sidebar {
+  border-right: 1px solid var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .right-sidebar {
+  border-left: 1px solid var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .sidebar-tabs {
+  height: 34px;
+  padding: 0 8px;
+  gap: 3px;
+  background: transparent;
+  border-bottom: 1px solid var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .sidebar-tab {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-weight: 500;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .sidebar-tab:hover {
+  background: var(--modern-pill-hover);
+}
+
+.ide-shell[data-ui-style="modern"] .sidebar-tab.active {
+  background: var(--modern-pill-hover);
+  box-shadow: var(--modern-specular), inset 0 0 0 1px var(--modern-hairline);
+  color: var(--text);
+}
+
+.ide-shell[data-ui-style="modern"] .project-header {
+  margin: 2px 6px !important;
+  border-radius: 7px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.03em;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .project-header:hover {
+  background: var(--modern-pill-hover);
+}
+
+.ide-shell[data-ui-style="modern"] .tree-row {
+  margin: 1px 6px;
+  border-radius: 6px;
+  transition: background 95ms ease, color 95ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .tree-row:hover {
+  background: var(--modern-pill-hover);
+}
+
+.ide-shell[data-ui-style="modern"] .tree-row.active {
+  background: var(--modern-pill-active);
+  box-shadow: inset 2px 0 0 var(--accent-strong);
+}
+
+.ide-shell[data-ui-style="modern"] .pane-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0 1px;
+  background: transparent;
+  transition: background 140ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .pane-resizer:hover::after,
+.ide-shell[data-ui-style="modern"] .pane-resizer.dragging::after {
+  background: var(--accent-strong);
+}
+
+/* 4. Editor Tab Bar (Modern Clean Tabs with Accent Glow) */
+.ide-shell[data-ui-style="modern"] .tabs-bar {
+  height: 35px !important;
+  background: var(--bg-chrome) !important;
+  border-bottom: 1px solid var(--modern-hairline) !important;
+}
+
+.ide-shell[data-ui-style="modern"] .tabs-scroll {
+  padding: 5px 8px 0 8px;
+  gap: 3px !important;
+}
+
+.ide-shell[data-ui-style="modern"] .editor-tab {
+  height: 28px !important;
+  border-radius: 7px 7px 0 0 !important;
+  border: 1px solid transparent !important;
+  border-bottom: none !important;
+  color: var(--text-muted);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .editor-tab:hover {
+  background: var(--modern-pill-hover) !important;
+  color: var(--text);
+}
+
+.ide-shell[data-ui-style="modern"] .editor-tab.active {
+  height: 30px !important;
+  background: var(--bg-editor) !important;
+  border-color: var(--modern-hairline) !important;
+  box-shadow: inset 0 2px 0 var(--accent-strong) !important;
+}
+
+.ide-shell[data-ui-style="modern"] .tab-close {
+  border-radius: 5px;
+  transition: background 100ms ease, opacity 100ms ease;
+}
+
+/* 5. Agent Panel & Composer */
+.ide-shell[data-ui-style="modern"] .agent-header {
+  border-bottom: 1px solid var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .agent-composer {
+  border-top: 1px solid var(--modern-hairline);
+  background: transparent;
+  padding: 10px 11px 11px;
+}
+
+.ide-shell[data-ui-style="modern"] .composer-card {
+  border-radius: 12px;
+  border: 1px solid var(--modern-hairline-strong);
+  background: color-mix(in srgb, var(--bg-editor) 92%, var(--bg-chrome));
+  box-shadow: var(--modern-specular), 0 6px 20px rgba(0, 0, 0, 0.16);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent-strong) 75%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent-strong) 35%, transparent),
+    0 8px 26px color-mix(in srgb, var(--accent-strong) 12%, rgba(0, 0, 0, 0.24));
+}
+
+/* 6. Integrated Terminal — Theme-synced Surface */
+.ide-shell[data-ui-style="modern"] .terminal-drawer {
+  background: var(--bg-chrome);
+  border-top: 1px solid var(--modern-hairline-strong);
+}
+
+.ide-shell[data-ui-style="modern"] .terminal-header {
+  height: 32px;
+  background: color-mix(in srgb, var(--bg-tabbar) 85%, var(--bg-chrome));
+  border-bottom: 1px solid var(--modern-hairline);
+}
+
+.ide-shell[data-ui-style="modern"] .terminal-tab {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .terminal-tab.active {
+  background: var(--modern-pill-hover);
+  border-color: var(--modern-hairline);
+}
+
+/* 7. Statusbar, Welcome & Subtle Scrollbars */
+.ide-shell[data-ui-style="modern"] .statusbar {
+  height: 25px;
+  background: var(--bg-chrome);
+  border-top: 1px solid var(--modern-hairline);
+  font-variant-numeric: tabular-nums;
+}
+
+.ide-shell[data-ui-style="modern"] .status-version-btn,
+.ide-shell[data-ui-style="modern"] .status-quota,
+.ide-shell[data-ui-style="modern"] .status-theme-btn {
+  border-radius: 5px;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .status-version-btn:hover,
+.ide-shell[data-ui-style="modern"] .status-quota:hover,
+.ide-shell[data-ui-style="modern"] .status-theme-btn:hover {
+  background: var(--modern-pill-hover);
+}
+
+.ide-shell[data-ui-style="modern"] .welcome-btn {
+  border-radius: 8px;
+  border: 1px solid var(--modern-hairline-strong);
+  box-shadow: var(--modern-specular);
+  transition: transform 110ms ease, background 120ms ease, border-color 120ms ease;
+}
+
+.ide-shell[data-ui-style="modern"] .welcome-btn:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent-strong) 55%, transparent);
+}
+
+.ide-shell[data-ui-style="modern"] ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.ide-shell[data-ui-style="modern"] ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.16);
+  border-radius: 999px;
+}
+
+.ide-shell[data-ui-style="modern"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.34);
+}

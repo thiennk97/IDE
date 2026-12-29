@@ -544,6 +544,8 @@ export default function App() {
   rightWidthRef.current = rightWidth;
   const [resizingSide, setResizingSide] = useState<"left" | "right" | "terminal" | null>(null);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const quickOpenVisibleRef = useRef(quickOpenVisible);
+  quickOpenVisibleRef.current = quickOpenVisible;
   const [editorFocusSeq, setEditorFocusSeq] = useState(0);
   const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
@@ -571,6 +573,7 @@ export default function App() {
   const [newThreadSeq, setNewThreadSeq] = useState(0);
 
   const [extraSettings, setExtraSettings] = useState<{
+    uiStyle: "classic" | "modern";
     sidebarFontSize: number;
     chatFontSize: number;
     terminalFontSize: number;
@@ -590,6 +593,7 @@ export default function App() {
       if (raw) {
         const p = JSON.parse(raw);
         return {
+          uiStyle: p.uiStyle === "modern" ? "modern" : "classic",
           sidebarFontSize:
             typeof p.sidebarFontSize === "number" &&
             p.sidebarFontSize >= 11 &&
@@ -641,6 +645,7 @@ export default function App() {
       // ignore
     }
     return {
+      uiStyle: DEFAULT_IDE_SETTINGS.uiStyle,
       sidebarFontSize: DEFAULT_IDE_SETTINGS.sidebarFontSize,
       chatFontSize: DEFAULT_IDE_SETTINGS.chatFontSize,
       terminalFontSize: DEFAULT_IDE_SETTINGS.terminalFontSize,
@@ -2167,7 +2172,12 @@ export default function App() {
         raw.autocompleteMaxRendered ??
         raw.autoCompleteMaxRendered;
       const sidebarSz = raw.sidebarFontSize ?? raw.sidebar_font_size;
+      const uiStyleRaw = raw.uiStyle ?? raw.ui_style;
       return {
+        uiStyle:
+          uiStyleRaw === "modern" || uiStyleRaw === "classic"
+            ? uiStyleRaw
+            : prev.uiStyle,
         sidebarFontSize:
           typeof sidebarSz === "number" && sidebarSz >= 11 && sidebarSz <= 18
             ? sidebarSz
@@ -3242,7 +3252,10 @@ export default function App() {
         setCommandPaletteVisible((v) => !v);
       } else if (key === "p" && !e.shiftKey) {
         e.preventDefault();
-        if (projectsRef.current.length > 0 || workspaceDirRef.current) {
+        if (quickOpenVisibleRef.current) {
+          setQuickOpenVisible(false);
+          setEditorFocusSeq((s) => s + 1);
+        } else if (projectsRef.current.length > 0 || workspaceDirRef.current) {
           setQuickOpenVisible(true);
           const fallbackCooldown = watcherActiveRef.current ? 60_000 : 4_000;
           if (Date.now() - lastFilesRefreshAtRef.current >= fallbackCooldown) {
@@ -3434,6 +3447,7 @@ export default function App() {
     setIconPackId(next.iconPackId || DEFAULT_ICON_PACK_ID);
     setFontSize(next.editorFontSize);
     setExtraSettings({
+      uiStyle: next.uiStyle === "modern" ? "modern" : "classic",
       sidebarFontSize: next.sidebarFontSize,
       chatFontSize: next.chatFontSize,
       terminalFontSize: next.terminalFontSize,
@@ -3452,6 +3466,7 @@ export default function App() {
       void settingsSave({
         themeName: next.themeName,
         iconPackId: next.iconPackId || DEFAULT_ICON_PACK_ID,
+        uiStyle: next.uiStyle === "modern" ? "modern" : "classic",
         editorFontSize: next.editorFontSize,
         sidebarFontSize: next.sidebarFontSize,
         chatFontSize: next.chatFontSize,
@@ -3835,6 +3850,7 @@ export default function App() {
       ref={ideShellRef}
       className="ide-shell"
       data-theme={themeName}
+      data-ui-style={extraSettings.uiStyle}
       style={
         {
           "--chat-font-size": `${extraSettings.chatFontSize}px`,
@@ -4693,6 +4709,8 @@ export default function App() {
                   workspaceDir={workspaceDir}
                   height={terminalHeight}
                   fontSize={extraSettings.terminalFontSize}
+                  uiStyle={extraSettings.uiStyle}
+                  themeName={themeName}
                   onClose={handleCloseTerminal}
                   onStartResize={handleStartTerminalResize}
                 />

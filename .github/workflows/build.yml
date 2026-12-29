@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Thêm bộ chọn Active Project ngay trên Topbar (tự nhớ dự án active lần cuối, mặc định dự án đầu tiên nếu chưa có), giới hạn Quick Open (Cmd+P) trong dự án đang focus, và tối ưu mạnh hiệu năng tìm kiếm Quick Open (WeakMap index cache, zero-allocation top-50 scoring, chống race condition khi gõ/paste nhanh + Enter)."
+          BODY="MatchBoxIDE ${TAG} — Sửa lỗi hiện popup Paste khi nhấn Cmd+V trong Terminal & chuột phải Paste trong Editor (đọc clipboard native từ Rust), thêm tùy chọn Phong cách giao diện (UI Style: Classic / Modern kính mờ hiện đại, mặc định Classic) trong Settings, dọn gọn mục Theme & Icon trùng ở tab Chung, và hỗ trợ nhấn lại Cmd+P / Cmd+F để đóng nhanh."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

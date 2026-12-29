@@ -1,9 +1,12 @@
 import type { EditorThemeName } from "./languages";
 import { DEFAULT_ICON_PACK_ID } from "./iconPacks";
 
+export type UiStyle = "classic" | "modern";
+
 export interface IdeSettings {
   themeName: EditorThemeName;
   iconPackId: string;
+  uiStyle: UiStyle;
   editorFontSize: number;
   sidebarFontSize: number;
   chatFontSize: number;
@@ -23,6 +26,7 @@ export interface IdeSettings {
 export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   themeName: "mariana",
   iconPackId: DEFAULT_ICON_PACK_ID,
+  uiStyle: "classic",
   editorFontSize: 14,
   sidebarFontSize: 13.5,
   chatFontSize: 14.5,

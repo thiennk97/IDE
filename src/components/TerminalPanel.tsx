@@ -3,14 +3,18 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { Plus, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
-import { onTermExit, onTermOutput, termKill, termResize, termSpawn, termWrite } from "../lib/tauri";
+import { onTermExit, onTermOutput, readClipboardText, termKill, termResize, termSpawn, termWrite } from "../lib/tauri";
 import { pathBasename } from "../lib/pathUtils";
+
+import type { UiStyle } from "../lib/ideSettings";
 
 interface TerminalPanelProps {
   open: boolean;
   workspaceDir: string;
   height: number;
   fontSize: number;
+  uiStyle?: UiStyle;
+  themeName?: string;
   onClose: () => void;
   onStartResize: () => void;
 }
@@ -30,11 +34,59 @@ interface TermInstance {
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
+const CLASSIC_XTERM_THEME = {
+  background: "#13171e",
+  foreground: "#d8dee9",
+  cursor: "#ff8a4c",
+  selectionBackground: "rgba(102, 153, 204, 0.35)",
+  black: "#1b212a",
+  red: "#ec5f67",
+  green: "#99c794",
+  yellow: "#fac863",
+  blue: "#6699cc",
+  magenta: "#c594c5",
+  cyan: "#5fb3b3",
+  white: "#d8dee9",
+  brightBlack: "#65737e",
+  brightRed: "#f97b58",
+  brightGreen: "#a9dc76",
+  brightYellow: "#ffd866",
+  brightBlue: "#78dce8",
+  brightMagenta: "#ab9df2",
+  brightCyan: "#78dce8",
+  brightWhite: "#ffffff",
+};
+
+function resolveXtermTheme(uiStyle: UiStyle, hostEl: HTMLElement | null) {
+  if (uiStyle !== "modern" || !hostEl || typeof window === "undefined") {
+    return CLASSIC_XTERM_THEME;
+  }
+  const shell = hostEl.closest(".ide-shell") || document.documentElement;
+  const cs = window.getComputedStyle(shell);
+  const bg = cs.getPropertyValue("--bg-chrome").trim() || "#13171e";
+  const fg = cs.getPropertyValue("--text").trim() || "#d8dee9";
+  const cursor = cs.getPropertyValue("--accent-strong").trim() || "#ff8a4c";
+  const isLight = shell.getAttribute("data-theme") === "daylight";
+  return {
+    ...CLASSIC_XTERM_THEME,
+    background: bg,
+    foreground: fg,
+    cursor,
+    selectionBackground: isLight ? "rgba(9, 105, 218, 0.2)" : "rgba(102, 153, 204, 0.32)",
+    black: isLight ? "#1f2328" : "#1b212a",
+    white: isLight ? "#59636e" : "#d8dee9",
+    brightBlack: isLight ? "#6e7781" : "#65737e",
+    brightWhite: isLight ? "#0f172a" : "#ffffff",
+  };
+}
+
 export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
   open,
   workspaceDir,
   height,
   fontSize,
+  uiStyle = "classic",
+  themeName,
   onClose,
   onStartResize,
 }) => {
@@ -46,6 +98,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
   const instancesRef = useRef<Record<string, TermInstance>>({});
   const activeIdRef = useRef<string>("");
   const fontSizeRef = useRef<number>(fontSize);
+  const uiStyleRef = useRef<UiStyle>(uiStyle);
   const openRef = useRef<boolean>(open);
   const tabsRef = useRef<TermTab[]>(tabs);
   const pendingOutputRef = useRef<Record<string, string[]>>({});
@@ -55,6 +108,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
 
   openRef.current = open;
   tabsRef.current = tabs;
+  uiStyleRef.current = uiStyle;
 
   const fitAndSync = (id: string) => {
     if (!openRef.current) return;
@@ -86,6 +140,16 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
       fitAndSync(activeIdRef.current);
     }
   }, [fontSize]);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      const nextTheme = resolveXtermTheme(uiStyle, stageRef.current);
+      for (const inst of Object.values(instancesRef.current)) {
+        inst.xterm.options.theme = nextTheme;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [uiStyle, themeName]);
 
   // Global PTY output & exit listeners
   useEffect(() => {
@@ -173,28 +237,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
           '"Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas, monospace',
         lineHeight: 1.3,
         scrollback: 5000,
-        theme: {
-          background: "#13171e",
-          foreground: "#d8dee9",
-          cursor: "#ff8a4c",
-          selectionBackground: "rgba(102, 153, 204, 0.35)",
-          black: "#1b212a",
-          red: "#ec5f67",
-          green: "#99c794",
-          yellow: "#fac863",
-          blue: "#6699cc",
-          magenta: "#c594c5",
-          cyan: "#5fb3b3",
-          white: "#d8dee9",
-          brightBlack: "#65737e",
-          brightRed: "#f97b58",
-          brightGreen: "#a9dc76",
-          brightYellow: "#ffd866",
-          brightBlue: "#78dce8",
-          brightMagenta: "#ab9df2",
-          brightCyan: "#78dce8",
-          brightWhite: "#ffffff",
-        },
+        theme: resolveXtermTheme(uiStyleRef.current, stageRef.current),
       });
       const fit = new FitAddon();
       xterm.loadAddon(fit);
@@ -272,8 +315,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
         ) {
           ev.preventDefault();
           ev.stopPropagation();
-          void navigator.clipboard
-            .readText()
+          void readClipboardText()
             .then((text) => {
               if (text) xterm.paste(text);
             })

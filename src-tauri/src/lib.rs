@@ -154,6 +154,7 @@ pub fn run() {
             fs_ops::rename_path,
             fs_ops::delete_path,
             fs_ops::reveal_in_finder,
+            fs_ops::read_clipboard_text,
             fs_ops::search_workspace,
             fs_ops::find_symbol_definitions,
             fs_ops::get_git_status,
