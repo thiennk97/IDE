@@ -2841,50 +2841,6 @@ body,
   color: var(--text-muted);
 }
 
-/* Per-thread Code / Ask (Read-Only Investigation) Mode Pill */
-.mode-toggle-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border-light);
-  background: var(--bg-elevated);
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.mode-toggle-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-
-.mode-toggle-btn.code {
-  color: var(--text);
-}
-
-.mode-toggle-btn.ask {
-  border-color: rgba(97, 175, 239, 0.55);
-  background: rgba(97, 175, 239, 0.15);
-  color: #8cc8ff;
-}
-
-.mode-toggle-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-[data-theme="daylight"] .mode-toggle-btn.ask {
-  border-color: rgba(9, 105, 218, 0.4);
-  background: rgba(9, 105, 218, 0.1);
-  color: #0550ae;
-}
-
 .model-picker-btn {
   display: inline-flex;
   align-items: center;
@@ -5262,17 +5218,6 @@ body.tab-dragging * {
   flex-shrink: 0;
 }
 
-.thread-tab-mode-badge {
-  font-size: 9px;
-  font-weight: 700;
-  text-transform: uppercase;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: rgba(97, 175, 239, 0.2);
-  color: #8cc8ff;
-  flex-shrink: 0;
-}
-
 .thread-count-pill {
   margin-left: auto;
   font-family: var(--font-mono);
@@ -5287,11 +5232,6 @@ body.tab-dragging * {
 .thread-count-pill.full {
   color: var(--yellow);
   background: rgba(250, 200, 99, 0.14);
-}
-
-[data-theme="daylight"] .thread-tab-mode-badge {
-  background: rgba(9, 105, 218, 0.12);
-  color: #0550ae;
 }
 
 [data-theme="daylight"] .thread-count-pill {

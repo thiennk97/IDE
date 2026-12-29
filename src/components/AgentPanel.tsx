@@ -12,7 +12,6 @@ import {
   ChevronUp,
   Circle,
   Clock,
-  Code2,
   Copy,
   CornerDownLeft,
   Eraser,
@@ -177,8 +176,6 @@ const THREAD_TITLES_STORAGE_KEY = "matchbox_thread_titles_v1";
 const MAX_SAVED_THREAD_TITLES = 200;
 const MAX_STORED_CHECKPOINT_SESSIONS = 40;
 
-type ThreadMode = "code" | "ask";
-
 interface StoredPromptCheckpoint {
   userIndex: number;
   textPrefix: string;
@@ -330,7 +327,6 @@ interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
-  mode?: ThreadMode;
   attachments?: string[];
   attachmentTargets?: ChatAttachmentTarget[];
   thoughts?: string;
@@ -343,7 +339,6 @@ interface ChatMessage {
 interface QueuedPromptItem {
   id: string;
   rawPrompt: string;
-  mode?: ThreadMode;
   refs: LineContextRef[];
   files: string[];
   images: PastedImageItem[];
@@ -372,7 +367,6 @@ interface ThreadState {
   focusedProjectDir?: string;
   lastSentFocusDir?: string;
   focusDirty?: boolean;
-  mode?: ThreadMode;
   isInitializing?: boolean;
   title: string;
   messages: ChatMessage[];
@@ -1077,14 +1071,12 @@ function createEmptyThread(
   systemText?: string,
   workspaceDir = "",
   focusedProjectDir?: string,
-  mode: ThreadMode = "code",
   isInitializing = false
 ): ThreadState {
   return {
     sessionId,
     workspaceDir,
     focusedProjectDir,
-    mode,
     isInitializing,
     title,
     messages: systemText
@@ -1467,7 +1459,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const messages = activeThread?.messages || [];
   const isStreaming = !!activeThread?.isStreaming;
   const isInitializing = !!activeThread?.isInitializing;
-  const activeThreadMode: ThreadMode = activeThread?.mode || "code";
   const isLoadingHistory = !!activeThread?.isLoadingHistory;
   const usage = activeThread?.usage || null;
   const currentModelId = activeThread?.modelId || defaultModelId;
@@ -1697,14 +1688,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       ...t,
       focusedProjectDir: dir,
       focusDirty: true,
-    }));
-  };
-
-  const handleToggleThreadMode = () => {
-    if (!currentSessionId || isStreaming || isInitializing) return;
-    updateThread(currentSessionId, (t) => ({
-      ...t,
-      mode: t.mode === "ask" ? "code" : "ask",
     }));
   };
 
@@ -2636,7 +2619,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     const refPrefixes = item.refs.map((r) => `@[${r.path}:${r.lineRange}]`);
     const baseText = item.rawPrompt.trim() || "Please inspect the attached file(s).";
     const existingThread = threadsByIdRef.current[sessionId];
-    const effectiveMode: ThreadMode = item.mode || existingThread?.mode || "code";
     const priorUserCount = existingThread
       ? existingThread.messages.filter((m) => m.role === "user").length
       : 0;
@@ -2670,11 +2652,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     } else if (focusChangedMidThread && focusDir) {
       contextLines.push(`[Focus project: ${focusDir}]`);
     }
-    if (effectiveMode === "ask") {
-      contextLines.push(
-        "[Mode: Ask / Read-Only Investigation — ONLY read files, search code, and analyze root causes. Do NOT create, edit, or delete any workspace files, and do NOT run commands that mutate files or Git state.]"
-      );
-    }
 
     // Keep the user's actual prompt on line 1 so Antigravity/Codex/Claude generate clean history titles
     const finalPrompt =
@@ -2693,7 +2670,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       id: userMsgId,
       role: "user",
       text: userDisplayText,
-      mode: effectiveMode,
       attachments: item.attachmentLabels.length > 0 ? item.attachmentLabels : undefined,
       attachmentTargets: item.attachmentTargets.length > 0 ? item.attachmentTargets : undefined,
     };
@@ -2727,35 +2703,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       scrollToBottomNow();
     }
 
-    // In Ask (Read-Only) mode, skip checkpointing for 0ms dispatch.
-    // In Code mode, scope checkpoint strictly to the focused project repo when set.
-    if (effectiveMode !== "ask") {
-      const checkpointRoots = focusDir
-        ? [focusDir]
-        : Array.from(
-            new Set(
-              [
-                existingThread?.workspaceDir,
-                workspaceDirRef.current,
-                ...openProjectsRef.current,
-              ].filter((d): d is string => Boolean(d && d.trim()))
-            )
-          );
-      if (checkpointRoots.length > 0) {
-        try {
-          const capturedCheckpoints = await gitCreateCheckpoints(checkpointRoots);
-          if (capturedCheckpoints.length > 0) {
-            saveSessionCheckpoint(sessionId, priorUserCount, userDisplayText, capturedCheckpoints);
-            updateThread(sessionId, (t) => ({
-              ...t,
-              messages: t.messages.map((m) =>
-                m.id === userMsgId ? { ...m, checkpoints: capturedCheckpoints } : m
-              ),
-            }));
-          }
-        } catch {
-          // non-git workspace or git unavailable — gracefully skip checkpoint
+    // Scope checkpoint strictly to the focused project repo when set.
+    const checkpointRoots = focusDir
+      ? [focusDir]
+      : Array.from(
+          new Set(
+            [
+              existingThread?.workspaceDir,
+              workspaceDirRef.current,
+              ...openProjectsRef.current,
+            ].filter((d): d is string => Boolean(d && d.trim()))
+          )
+        );
+    if (checkpointRoots.length > 0) {
+      try {
+        const capturedCheckpoints = await gitCreateCheckpoints(checkpointRoots);
+        if (capturedCheckpoints.length > 0) {
+          saveSessionCheckpoint(sessionId, priorUserCount, userDisplayText, capturedCheckpoints);
+          updateThread(sessionId, (t) => ({
+            ...t,
+            messages: t.messages.map((m) =>
+              m.id === userMsgId ? { ...m, checkpoints: capturedCheckpoints } : m
+            ),
+          }));
         }
+      } catch {
+        // non-git workspace or git unavailable — gracefully skip checkpoint
       }
     }
 
@@ -2874,7 +2847,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     const item: QueuedPromptItem = {
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       rawPrompt,
-      mode: threadsByIdRef.current[sessionId]?.mode || "code",
       refs: refsToSend,
       files: filesToSend,
       images: imagesToSend,
@@ -3238,7 +3210,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       `Started new ${providerLabel} thread • ${pathBasename(defaultFocus || targetDir)}.`,
       targetDir,
       defaultFocus,
-      "code",
       true
     );
     setThreadsById((prev) => ({ ...prev, [tempId]: optimisticThread }));
@@ -3356,7 +3327,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       oldThread?.focusedProjectDir !== undefined
         ? oldThread.focusedProjectDir
         : activeProjectDirRef.current || openProjectsRef.current[0] || "";
-    const preservedMode: ThreadMode = oldThread?.mode || "code";
     const sessionDir = preservedFocus || targetDir;
     const optimisticThread = createEmptyThread(
       tempId,
@@ -3365,7 +3335,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       `Cleared chat • Started fresh ${providerLabel} session (${pathBasename(preservedFocus || targetDir)}).`,
       sessionDir,
       preservedFocus,
-      preservedMode,
       true
     );
 
@@ -4042,7 +4011,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                 key={tid}
                 className={`agent-thread-tab ${isActive ? "active" : ""} ${t.isStreaming ? "running" : ""}`}
                 onClick={() => handleSwitchThreadTab(tid)}
-                title={`${t.title}${t.mode === "ask" ? " [Ask · Read-Only]" : ""}${t.focusedProjectDir ? ` (${pathBasename(t.focusedProjectDir)})` : ""}`}
+                title={`${t.title}${t.focusedProjectDir ? ` (${pathBasename(t.focusedProjectDir)})` : ""}`}
               >
                 {t.isStreaming ? (
                   <LogoLoading size={13} className="thread-tab-spinner" />
@@ -4050,9 +4019,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                   <span className="thread-tab-done-dot" />
                 ) : null}
                 <span className="agent-thread-tab-title">{t.title}</span>
-                {t.mode === "ask" && (
-                  <span className="thread-tab-mode-badge">Ask</span>
-                )}
                 {t.queue.length > 0 && (
                   <span className="thread-tab-queue-badge">
                     +{t.queue.length}
@@ -4437,21 +4403,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                 aria-label="Đính kèm file / PDF / ảnh"
               >
                 <Paperclip size={13} />
-              </button>
-
-              <button
-                type="button"
-                className={`mode-toggle-btn ${activeThreadMode === "ask" ? "ask" : "code"}`}
-                onClick={handleToggleThreadMode}
-                disabled={status !== "ready" || isStreaming || isInitializing}
-                title={
-                  activeThreadMode === "ask"
-                    ? "Chế độ Ask (Chỉ đọc / điều tra bug, không sửa file & bỏ qua checkpoint) — bấm để chuyển về Code"
-                    : "Chế độ Code (Cho phép sửa file & tạo Git checkpoint) — bấm để chuyển sang Ask (chỉ điều tra)"
-                }
-              >
-                {activeThreadMode === "ask" ? <Search size={11} /> : <Code2 size={11} />}
-                <span>{activeThreadMode === "ask" ? "Ask" : "Code"}</span>
               </button>
 
               <div className="project-picker-wrap" ref={projectMenuRef}>

@@ -4,9 +4,7 @@ IDE desktop siêu nhẹ lấy cảm hứng từ Sublime Text (Tauri 2 + CodeMirr
 
 ## Multiple Threads (Đa luồng Agent)
 - Mở tối đa **5 tab thread cùng lúc** (`x/5`); khi chạm `5/5`, nút `+` sẽ khóa và mở hội thoại từ **History** sẽ tự thay vào tab đang rảnh.
-- Mỗi tab giữ riêng **Project Focus**, **Model**, **bản nháp** và chọn được 1 trong 2 chế độ ở góc dưới ô chat:
-  - **`Code`**: Agent sửa file, chạy lệnh và hỗ trợ **Rollback** (có thể chọn từng file cần khôi phục).
-  - **`Ask`**: Chế độ chỉ đọc (không sửa file), phù hợp để hỏi đáp hoặc điều tra bug song song.
+- Mỗi tab giữ riêng **Project Focus**, **Model**, **bản nháp** và hỗ trợ **Rollback** (có thể chọn từng file cần khôi phục).
 
 ## Chạy Development & Test Local
 ```bash
