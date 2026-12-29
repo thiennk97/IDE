@@ -634,6 +634,10 @@ export const QuickOpenModal: React.FC<QuickOpenModalProps> = ({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           placeholder={
             distinctProjectCount > 1
               ? "Goto Anything (all projects)... vd: schema.rb, proj file, file:line"

@@ -140,6 +140,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = React.memo(({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Find in files (Enter → Find Results tab)"
             className="search-input"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
           />
           <button
             type="button"
@@ -173,6 +177,10 @@ export const SearchPanel: React.FC<SearchPanelProps> = React.memo(({
             onChange={(e) => setIncludeGlob(e.target.value)}
             placeholder="Where: *.rb, app/** (optional)"
             className="search-where-input"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
           />
           {query.trim().length > 0 && (
             <button

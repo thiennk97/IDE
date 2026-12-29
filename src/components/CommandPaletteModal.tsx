@@ -81,6 +81,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             placeholder="Command Palette — gõ tên lệnh, theme, cài đặt..."
           />
           <Search size={13} className="muted-icon" />

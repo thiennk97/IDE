@@ -1319,6 +1319,19 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     );
 
     const updateListener = EditorView.updateListener.of((update) => {
+      // Ensure CodeMirror search/replace inputs never trigger macOS autocorrect / predictive text
+      const searchInputs = update.view.dom.querySelectorAll<HTMLInputElement>(
+        ".cm-panel.cm-search input.cm-textfield:not([data-no-ac])"
+      );
+      if (searchInputs.length > 0) {
+        searchInputs.forEach((inp) => {
+          inp.setAttribute("data-no-ac", "1");
+          inp.setAttribute("autocomplete", "off");
+          inp.setAttribute("autocorrect", "off");
+          inp.setAttribute("autocapitalize", "off");
+          inp.setAttribute("spellcheck", "false");
+        });
+      }
       if (update.docChanged) {
         if (update.state.doc.length > LARGE_FILE_THRESHOLD) {
           pendingChange = true;
@@ -1371,6 +1384,12 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     const extensions = [
       gitGutterExtension,
       workspaceSearchHighlightField,
+      EditorView.contentAttributes.of({
+        autocomplete: "off",
+        autocorrect: "off",
+        autocapitalize: "off",
+        spellcheck: "false",
+      }),
       search(),
       lineNumbers({
         domEventHandlers: {
