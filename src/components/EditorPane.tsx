@@ -683,10 +683,11 @@ const gitGutterExtension = [
 const themeCompartment = new Compartment();
 const tabSizeCompartment = new Compartment();
 const wordWrapCompartment = new Compartment();
+const autocompleteCompartment = new Compartment();
 
 const LARGE_FILE_THRESHOLD = 50 * 1024;
 const LARGE_FILE_DEBOUNCE_MS = 120;
-const IMPLICIT_COMPLETION_DEBOUNCE_MS = 120;
+const DEFAULT_COMPLETION_DEBOUNCE_MS = 120;
 
 interface EditorPaneProps {
   workspaceDir: string;
@@ -699,7 +700,12 @@ interface EditorPaneProps {
   fontSize: number;
   tabSize?: number;
   wordWrap?: boolean;
+  autoComplete?: boolean;
+  autoCompleteOnTyping?: boolean;
+  autoCompleteDelayMs?: number;
+  autoCompleteMaxRendered?: number;
   jumpTarget: { line: number; seq: number } | null;
+  focusSeq?: number;
   searchHighlight?: SearchHighlightSpec | null;
   gitHunks: GitLineHunk[];
   diagnostics: LspDiagnostic[];
@@ -748,7 +754,12 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   fontSize,
   tabSize = 2,
   wordWrap = false,
+  autoComplete = true,
+  autoCompleteOnTyping = true,
+  autoCompleteDelayMs = DEFAULT_COMPLETION_DEBOUNCE_MS,
+  autoCompleteMaxRendered = 100,
   jumpTarget,
+  focusSeq = 0,
   searchHighlight = null,
   gitHunks,
   diagnostics,
@@ -784,6 +795,13 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const fontSizeRef = useRef(fontSize);
   const tabSizeRef = useRef(tabSize);
   const wordWrapRef = useRef(wordWrap);
+  const autoCompleteRef = useRef(autoComplete);
+  const autoCompleteOnTypingRef = useRef(autoCompleteOnTyping);
+  const autoCompleteDelayMsRef = useRef(autoCompleteDelayMs);
+  const autoCompleteMaxRenderedRef = useRef(autoCompleteMaxRendered);
+  const lspCompletionOverrideRef = useRef<
+    ((context: CompletionContext) => Promise<CompletionResult | null>)[] | undefined
+  >(undefined);
   const latestFilePathRef = useRef(filePath);
   const latestVersionRef = useRef(version);
   const onChangeForFileRef = useRef<{ filePath: string; fn: (value: string) => void }>({
@@ -821,6 +839,10 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   fontSizeRef.current = fontSize;
   tabSizeRef.current = tabSize;
   wordWrapRef.current = wordWrap;
+  autoCompleteRef.current = autoComplete;
+  autoCompleteOnTypingRef.current = autoCompleteOnTyping;
+  autoCompleteDelayMsRef.current = autoCompleteDelayMs;
+  autoCompleteMaxRenderedRef.current = autoCompleteMaxRendered;
   latestFilePathRef.current = filePath;
   latestVersionRef.current = version;
   if (onChangeForFileRef.current.filePath === filePath) {
@@ -929,18 +951,21 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       if (!word && !context.explicit) return null;
 
       if (!context.explicit) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, IMPLICIT_COMPLETION_DEBOUNCE_MS);
-          context.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { onDocChange: true }
-          );
-        });
-        if (context.aborted || !lspReadyRef.current) return null;
+        const delayMs = Math.max(0, autoCompleteDelayMsRef.current);
+        if (delayMs > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delayMs);
+            context.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { onDocChange: true }
+            );
+          });
+          if (context.aborted || !lspReadyRef.current) return null;
+        }
       }
 
       const lineObj = context.state.doc.lineAt(context.pos);
@@ -1332,6 +1357,16 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       }
     });
 
+    lspCompletionOverrideRef.current = lspLang ? [lspCompletionSource] : undefined;
+
+    const initialAutocompleteExt = autoCompleteRef.current
+      ? autocompletion({
+          activateOnTyping: autoCompleteOnTypingRef.current,
+          maxRenderedOptions: autoCompleteMaxRenderedRef.current,
+          override: lspCompletionOverrideRef.current,
+        })
+      : [];
+
     const initialTabSize = tabSizeRef.current;
     const extensions = [
       gitGutterExtension,
@@ -1367,9 +1402,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       createIndentGuidesExtension(filePath),
       themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
       ...detectLanguageExtension(filePath),
-      autocompletion({
-        override: lspLang ? [lspCompletionSource] : undefined,
-      }),
+      autocompleteCompartment.of(initialAutocompleteExt),
       lspHoverExtension,
       cmdClickDefHandler,
       customKeymap,
@@ -1502,6 +1535,22 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     });
   }, [wordWrap]);
 
+  // Reconfigure autocompletion live when settings.json / SettingsModal changes
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const ext = autoComplete
+      ? autocompletion({
+          activateOnTyping: autoCompleteOnTyping,
+          maxRenderedOptions: autoCompleteMaxRendered,
+          override: lspCompletionOverrideRef.current,
+        })
+      : [];
+    view.dispatch({
+      effects: autocompleteCompartment.reconfigure(ext),
+    });
+  }, [autoComplete, autoCompleteOnTyping, autoCompleteMaxRendered]);
+
   // Sync formatted buffer back into CodeMirror on save (e.g. EOF newline / trim trailing spaces) without resetting cursor.
   // Track content in a ref and guard by lastSyncedSeqRef so normal keystrokes never trigger a redundant full doc.toString() compare.
   const latestContentPropRef = useRef(content);
@@ -1623,6 +1672,20 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     });
     view.focus();
   }, [jumpTarget, filePath, version]);
+
+  // Explicitly focus editor when requested (e.g. after Quick Open / opening a file)
+  useEffect(() => {
+    if (!focusSeq) return;
+    const view = viewRef.current;
+    if (!view) return;
+    view.focus();
+    const raf = requestAnimationFrame(() => {
+      if (viewRef.current === view) {
+        view.focus();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusSeq, filePath, version]);
 
   // Clamp right-click context menu inside viewport bounds & dismiss on click/Esc/blur
   useLayoutEffect(() => {
@@ -1778,7 +1841,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           ctxMenu.startLine === ctxMenu.endLine
             ? `L${ctxMenu.lineNo}`
             : `L${ctxMenu.startLine}-L${ctxMenu.endLine}`;
-        const relFile = workspaceDir ? relativePathFrom(workspaceDir, filePath) : pathBasename(filePath);
+        const relFile = workspaceDir ? relativePathFrom(filePath, workspaceDir) : pathBasename(filePath);
         const pathWithLine =
           ctxMenu.startLine === ctxMenu.endLine
             ? `${relFile}:${ctxMenu.lineNo}`

@@ -10,6 +10,10 @@ export interface IdeSettings {
   terminalFontSize: number;
   tabSize: 2 | 4;
   wordWrap: boolean;
+  autoComplete: boolean;
+  autoCompleteOnTyping: boolean;
+  autoCompleteDelayMs: number;
+  autoCompleteMaxRendered: number;
   autoSaveOnBlur: boolean;
   ensureNewlineAtEofOnSave: boolean;
   trimTrailingWhitespaceOnSave: boolean;
@@ -25,6 +29,10 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   terminalFontSize: 13,
   tabSize: 2,
   wordWrap: false,
+  autoComplete: true,
+  autoCompleteOnTyping: true,
+  autoCompleteDelayMs: 120,
+  autoCompleteMaxRendered: 100,
   autoSaveOnBlur: true,
   ensureNewlineAtEofOnSave: true,
   trimTrailingWhitespaceOnSave: false,

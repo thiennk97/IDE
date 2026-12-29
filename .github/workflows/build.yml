@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Tối ưu hiệu năng cốt lõi: gộp stream delta (24ms/4KB) với đọc dòng cancel-safe cho ACP/Codex/Claude, tách CursorStore bằng useSyncExternalStore tránh re-render App khi gõ phím, memoize các panel & CodeLine/Markdown, tối ưu parser merge-conflict 1-pass, và thêm header responsive (@container) cho AgentPanel khi thu hẹp sidebar phải."
+          BODY="MatchBoxIDE ${TAG} — Auto-focus editor sau khi chọn file từ Cmd/Ctrl+P, sửa Copy Relative Path bị ngược tham số, nâng z-index menu chuột phải không bị thanh Cmd+F che, và hỗ trợ cấu hình autocomplete (auto_complete, auto_complete_on_typing, auto_complete_delay_ms, auto_complete_max_rendered) trong settings.json."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

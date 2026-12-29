@@ -935,6 +935,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <label className="settings-row clickable">
                   <div className="settings-info">
+                    <div className="settings-label">Tiên đoán từ / Gợi ý code (Autocomplete)</div>
+                    <div className="settings-desc">
+                      <code>auto_complete</code> — bật/tắt popup gợi ý code khi gõ hoặc bấm Ctrl+Space
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoComplete}
+                    onChange={(e) => patch("autoComplete", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
+                    <div className="settings-label">Tự bật gợi ý ngay khi đang gõ</div>
+                    <div className="settings-desc">
+                      <code>auto_complete_on_typing</code> — tắt nếu chỉ muốn gợi ý khi bấm Ctrl+Space
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoCompleteOnTyping}
+                    disabled={!settings.autoComplete}
+                    onChange={(e) => patch("autoCompleteOnTyping", e.target.checked)}
+                    className="settings-toggle"
+                  />
+                </label>
+
+                <label className="settings-row clickable">
+                  <div className="settings-info">
                     <div className="settings-label">Tự động lưu khi chuyển tab / rời editor</div>
                     <div className="settings-desc">
                       Tự lưu file chưa lưu để Agent luôn đọc đúng bản mới nhất

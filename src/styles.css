@@ -4407,7 +4407,7 @@ body.tab-dragging * {
 /* Sidebar Right-Click Context Menu & File Prompt Modal */
 .context-menu {
   position: fixed;
-  z-index: 200;
+  z-index: 1000;
   min-width: 215px;
   padding: 5px;
   border-radius: 8px;

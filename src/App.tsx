@@ -525,6 +525,7 @@ export default function App() {
   rightWidthRef.current = rightWidth;
   const [resizingSide, setResizingSide] = useState<"left" | "right" | "terminal" | null>(null);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const [editorFocusSeq, setEditorFocusSeq] = useState(0);
   const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
@@ -556,6 +557,10 @@ export default function App() {
     terminalFontSize: number;
     tabSize: 2 | 4;
     wordWrap: boolean;
+    autoComplete: boolean;
+    autoCompleteOnTyping: boolean;
+    autoCompleteDelayMs: number;
+    autoCompleteMaxRendered: number;
     autoSaveOnBlur: boolean;
     ensureNewlineAtEofOnSave: boolean;
     trimTrailingWhitespaceOnSave: boolean;
@@ -584,6 +589,26 @@ export default function App() {
               : DEFAULT_IDE_SETTINGS.terminalFontSize,
           tabSize: p.tabSize === 4 ? 4 : 2,
           wordWrap: !!p.wordWrap,
+          autoComplete:
+            typeof p.autoComplete === "boolean"
+              ? p.autoComplete
+              : DEFAULT_IDE_SETTINGS.autoComplete,
+          autoCompleteOnTyping:
+            typeof p.autoCompleteOnTyping === "boolean"
+              ? p.autoCompleteOnTyping
+              : DEFAULT_IDE_SETTINGS.autoCompleteOnTyping,
+          autoCompleteDelayMs:
+            typeof p.autoCompleteDelayMs === "number" &&
+            p.autoCompleteDelayMs >= 0 &&
+            p.autoCompleteDelayMs <= 1000
+              ? Math.round(p.autoCompleteDelayMs)
+              : DEFAULT_IDE_SETTINGS.autoCompleteDelayMs,
+          autoCompleteMaxRendered:
+            typeof p.autoCompleteMaxRendered === "number" &&
+            p.autoCompleteMaxRendered >= 10 &&
+            p.autoCompleteMaxRendered <= 500
+              ? Math.round(p.autoCompleteMaxRendered)
+              : DEFAULT_IDE_SETTINGS.autoCompleteMaxRendered,
           autoSaveOnBlur: p.autoSaveOnBlur !== false,
           ensureNewlineAtEofOnSave:
             typeof p.ensureNewlineAtEofOnSave === "boolean"
@@ -602,6 +627,10 @@ export default function App() {
       terminalFontSize: DEFAULT_IDE_SETTINGS.terminalFontSize,
       tabSize: DEFAULT_IDE_SETTINGS.tabSize,
       wordWrap: DEFAULT_IDE_SETTINGS.wordWrap,
+      autoComplete: DEFAULT_IDE_SETTINGS.autoComplete,
+      autoCompleteOnTyping: DEFAULT_IDE_SETTINGS.autoCompleteOnTyping,
+      autoCompleteDelayMs: DEFAULT_IDE_SETTINGS.autoCompleteDelayMs,
+      autoCompleteMaxRendered: DEFAULT_IDE_SETTINGS.autoCompleteMaxRendered,
       autoSaveOnBlur: DEFAULT_IDE_SETTINGS.autoSaveOnBlur,
       ensureNewlineAtEofOnSave: DEFAULT_IDE_SETTINGS.ensureNewlineAtEofOnSave,
       trimTrailingWhitespaceOnSave: DEFAULT_IDE_SETTINGS.trimTrailingWhitespaceOnSave,
@@ -1257,6 +1286,7 @@ export default function App() {
         setActiveTabPath(existing.path);
         if (!existing.isImageTab && !existing.isMediaTab) {
           if (line) setJumpTarget({ line, seq: Date.now() });
+          setEditorFocusSeq((s) => s + 1);
           void ensureLspForFile(existing.path, existing.content, existing.docVersion);
         }
         return;
@@ -1328,6 +1358,7 @@ export default function App() {
           });
           setActiveTabPath(absPath);
           if (line) setJumpTarget({ line, seq: Date.now() });
+          setEditorFocusSeq((s) => s + 1);
           void ensureLspForFile(absPath, normalizedText, 1);
         } catch (textErr) {
           // Fallback gracefully to MediaViewer for any unknown binary file
@@ -2002,6 +2033,18 @@ export default function App() {
         raw.trimTrailingWhitespaceOnSave;
       const tabSz = raw.tabSize ?? raw.tab_size;
       const wrapVal = raw.wordWrap ?? raw.word_wrap;
+      const autoCompleteVal = raw.auto_complete ?? raw.autocomplete ?? raw.autoComplete;
+      const autoCompleteTypingVal =
+        raw.auto_complete_on_typing ?? raw.autocomplete_on_typing ?? raw.autoCompleteOnTyping;
+      const autoCompleteDelayVal =
+        raw.auto_complete_delay_ms ??
+        raw.auto_complete_delay ??
+        raw.autocompleteDelayMs ??
+        raw.autoCompleteDelayMs;
+      const autoCompleteMaxVal =
+        raw.auto_complete_max_rendered ??
+        raw.autocompleteMaxRendered ??
+        raw.autoCompleteMaxRendered;
       const sidebarSz = raw.sidebarFontSize ?? raw.sidebar_font_size;
       return {
         sidebarFontSize:
@@ -2022,6 +2065,24 @@ export default function App() {
             : prev.terminalFontSize,
         tabSize: tabSz === 4 ? 4 : tabSz === 2 ? 2 : prev.tabSize,
         wordWrap: typeof wrapVal === "boolean" ? wrapVal : prev.wordWrap,
+        autoComplete:
+          typeof autoCompleteVal === "boolean" ? autoCompleteVal : prev.autoComplete,
+        autoCompleteOnTyping:
+          typeof autoCompleteTypingVal === "boolean"
+            ? autoCompleteTypingVal
+            : prev.autoCompleteOnTyping,
+        autoCompleteDelayMs:
+          typeof autoCompleteDelayVal === "number" &&
+          autoCompleteDelayVal >= 0 &&
+          autoCompleteDelayVal <= 1000
+            ? Math.round(autoCompleteDelayVal)
+            : prev.autoCompleteDelayMs,
+        autoCompleteMaxRendered:
+          typeof autoCompleteMaxVal === "number" &&
+          autoCompleteMaxVal >= 10 &&
+          autoCompleteMaxVal <= 500
+            ? Math.round(autoCompleteMaxVal)
+            : prev.autoCompleteMaxRendered,
         autoSaveOnBlur:
           typeof raw.autoSaveOnBlur === "boolean" ? raw.autoSaveOnBlur : prev.autoSaveOnBlur,
         ensureNewlineAtEofOnSave:
@@ -2360,7 +2421,7 @@ export default function App() {
     async (absPath: string) => {
       const ownerRoot = projectsRef.current.find((p) => isSubpathOf(absPath, p)) || workspaceDirRef.current;
       if (!ownerRoot) return;
-      const relPath = relativePathFrom(ownerRoot, absPath);
+      const relPath = relativePathFrom(absPath, ownerRoot);
       try {
         const diffText = await gitFileDiff(ownerRoot, relPath, false);
         if (!diffText.trim()) {
@@ -2384,7 +2445,7 @@ export default function App() {
     ) => {
       const ownerRoot = projectsRef.current.find((p) => isSubpathOf(absPath, p)) || workspaceDirRef.current;
       if (!ownerRoot) return;
-      const relPath = relativePathFrom(ownerRoot, absPath);
+      const relPath = relativePathFrom(absPath, ownerRoot);
       const shortHash = commitHash.slice(0, 7);
       try {
         const diffText = await gitShowCommitDiff(
@@ -2851,7 +2912,7 @@ export default function App() {
         }
         const owner = sortedDirs.find((dir) => isSubpathOf(absPath, dir));
         if (!owner) return false;
-        const relPath = relativePathFrom(owner, absPath);
+        const relPath = relativePathFrom(absPath, owner);
         const projName = labels.get(owner) || pathBasename(owner);
         let bucket = workspaceFilesByRootRef.current.get(owner);
         if (!bucket) {
@@ -3238,6 +3299,10 @@ export default function App() {
       terminalFontSize: next.terminalFontSize,
       tabSize: next.tabSize,
       wordWrap: next.wordWrap,
+      autoComplete: next.autoComplete,
+      autoCompleteOnTyping: next.autoCompleteOnTyping,
+      autoCompleteDelayMs: next.autoCompleteDelayMs,
+      autoCompleteMaxRendered: next.autoCompleteMaxRendered,
       autoSaveOnBlur: next.autoSaveOnBlur,
       ensureNewlineAtEofOnSave: next.ensureNewlineAtEofOnSave,
       trimTrailingWhitespaceOnSave: next.trimTrailingWhitespaceOnSave,
@@ -3253,6 +3318,10 @@ export default function App() {
         terminalFontSize: next.terminalFontSize,
         tabSize: next.tabSize,
         wordWrap: next.wordWrap,
+        auto_complete: next.autoComplete,
+        auto_complete_on_typing: next.autoCompleteOnTyping,
+        auto_complete_delay_ms: next.autoCompleteDelayMs,
+        auto_complete_max_rendered: next.autoCompleteMaxRendered,
         autoSaveOnBlur: next.autoSaveOnBlur,
         ensure_newline_at_eof_on_save: next.ensureNewlineAtEofOnSave,
         trim_trailing_whitespace_on_save: next.trimTrailingWhitespaceOnSave,
@@ -3282,7 +3351,7 @@ export default function App() {
       if (seen.has(tab.path)) continue;
       seen.add(tab.path);
       const owner = allProjectDirs.find((dir) => isSubpathOf(tab.path, dir));
-      const relPath = owner ? relativePathFrom(owner, tab.path) : tab.name;
+      const relPath = owner ? relativePathFrom(tab.path, owner) : tab.name;
       const projectName = owner ? pathBasename(owner) : undefined;
       extras.push({
         absPath: tab.path,
@@ -4201,7 +4270,12 @@ export default function App() {
                       fontSize={fontSize}
                       tabSize={extraSettings.tabSize}
                       wordWrap={extraSettings.wordWrap}
+                      autoComplete={extraSettings.autoComplete}
+                      autoCompleteOnTyping={extraSettings.autoCompleteOnTyping}
+                      autoCompleteDelayMs={extraSettings.autoCompleteDelayMs}
+                      autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
                       jumpTarget={jumpTarget}
+                      focusSeq={editorFocusSeq}
                       searchHighlight={activeSearchHighlight}
                       gitHunks={gitHunks}
                       diagnostics={activeDiagnostics}
@@ -4258,6 +4332,10 @@ export default function App() {
                           fontSize={fontSize}
                           tabSize={extraSettings.tabSize}
                           wordWrap={extraSettings.wordWrap}
+                          autoComplete={extraSettings.autoComplete}
+                          autoCompleteOnTyping={extraSettings.autoCompleteOnTyping}
+                          autoCompleteDelayMs={extraSettings.autoCompleteDelayMs}
+                          autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
                           jumpTarget={null}
                           searchHighlight={activeSearchHighlight}
                           gitHunks={EMPTY_HUNKS}
@@ -4648,7 +4726,10 @@ export default function App() {
           recentPaths={recentFilePaths}
           activeTabPath={activeTabPath}
           gitFileMap={gitFileMap}
-          onClose={() => setQuickOpenVisible(false)}
+          onClose={() => {
+            setQuickOpenVisible(false);
+            setEditorFocusSeq((s) => s + 1);
+          }}
           onOpenFile={stableOpenFileFromAgent}
         />
       )}
