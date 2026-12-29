@@ -98,12 +98,14 @@ import {
   detectLanguageExtension,
   detectLspLanguage,
   getSublimeThemeExtensions,
+  hasLoadedLanguageExtension,
+  loadLanguageExtension,
   type EditorThemeName,
 } from "../lib/languages";
 import { createIndentGuidesExtension } from "../lib/indentGuides";
 import { mergeConflictsExtension } from "../lib/mergeConflicts";
 import { renderLspHoverDom } from "../lib/hoverMarkdown";
-import { isMac, MOD_SYMBOL, pathBasename, relativePathFrom, SHIFT_SYMBOL } from "../lib/pathUtils";
+import { isMac, isSamePath, MOD_SYMBOL, pathBasename, relativePathFrom, SHIFT_SYMBOL } from "../lib/pathUtils";
 import {
   findSymbolDefinitions,
   gitLineBlame,
@@ -182,24 +184,34 @@ function findMatchesInLineText(
   return results;
 }
 
-function buildWorkspaceSearchDecorations(
-  state: EditorState,
+function buildViewportSearchDecorations(
+  view: EditorView,
   spec: SearchHighlightSpec | null
 ): DecorationSet {
   if (!spec || !spec.query.trim()) return Decoration.none;
   const mark = Decoration.mark({ class: "cm-workspace-search-match" });
   const builder = new RangeSetBuilder<Decoration>();
-  const doc = state.doc;
-  const MAX_HIGHLIGHTS = 2000;
+  const doc = view.state.doc;
+  const MAX_HIGHLIGHTS = 1000;
+  const seenLines = new Set<number>();
   let count = 0;
 
-  for (let ln = 1; ln <= doc.lines && count < MAX_HIGHLIGHTS; ln++) {
-    const lineObj = doc.line(ln);
-    const hits = findMatchesInLineText(lineObj.text, spec);
-    for (const [s, e] of hits) {
-      if (count >= MAX_HIGHLIGHTS) break;
-      builder.add(lineObj.from + s, lineObj.from + e, mark);
-      count++;
+  for (const { from, to } of view.visibleRanges) {
+    if (count >= MAX_HIGHLIGHTS) break;
+    let pos = from;
+    while (pos <= to && count < MAX_HIGHLIGHTS) {
+      const lineObj = doc.lineAt(pos);
+      if (!seenLines.has(lineObj.number)) {
+        seenLines.add(lineObj.number);
+        const hits = findMatchesInLineText(lineObj.text, spec);
+        for (const [s, e] of hits) {
+          if (count >= MAX_HIGHLIGHTS) break;
+          builder.add(lineObj.from + s, lineObj.from + e, mark);
+          count++;
+        }
+      }
+      if (lineObj.to >= to) break;
+      pos = lineObj.to + 1;
     }
   }
   return builder.finish();
@@ -207,63 +219,132 @@ function buildWorkspaceSearchDecorations(
 
 const setWorkspaceSearchEffect = StateEffect.define<SearchHighlightSpec | null>();
 
-const workspaceSearchHighlightField = StateField.define<{
-  spec: SearchHighlightSpec | null;
-  deco: DecorationSet;
-}>({
+const workspaceSearchSpecField = StateField.define<SearchHighlightSpec | null>({
   create() {
-    return { spec: null, deco: Decoration.none };
+    return null;
   },
   update(value, tr) {
     for (const e of tr.effects) {
-      if (e.is(setWorkspaceSearchEffect)) {
-        return {
-          spec: e.value,
-          deco: buildWorkspaceSearchDecorations(tr.state, e.value),
-        };
-      }
-    }
-    if (tr.docChanged && value.spec) {
-      return {
-        spec: value.spec,
-        deco: buildWorkspaceSearchDecorations(tr.state, value.spec),
-      };
+      if (e.is(setWorkspaceSearchEffect)) return e.value;
     }
     return value;
   },
-  provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
 });
 
-// Preserve per-file undo/redo history, selection & scroll position across tab switches
-interface CachedEditorSnapshot {
+const workspaceSearchHighlightPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildViewportSearchDecorations(
+        view,
+        view.state.field(workspaceSearchSpecField)
+      );
+    }
+    update(update: ViewUpdate) {
+      const prevSpec = update.startState.field(workspaceSearchSpecField);
+      const nextSpec = update.state.field(workspaceSearchSpecField);
+      if (prevSpec !== nextSpec) {
+        this.decorations = buildViewportSearchDecorations(update.view, nextSpec);
+        return;
+      }
+      if (nextSpec && (update.docChanged || update.viewportChanged)) {
+        this.decorations = buildViewportSearchDecorations(update.view, nextSpec);
+      }
+    }
+  },
+  {
+    decorations: (v) => v.decorations,
+  }
+);
+
+const workspaceSearchHighlightExtension = [
+  workspaceSearchSpecField,
+  workspaceSearchHighlightPlugin,
+];
+
+// Keep live EditorState objects in RAM per EditorPane instance so tab switching is 0ms
+// (no JSON serialization/deserialization, no EditorView DOM teardown, preserves parse tree & history)
+interface CachedEditorStateEntry {
+  version: number;
+  state: EditorState;
+  scrollTop: number;
+  scrollLeft: number;
+  themeKey: string;
+  tabSize: number;
+  wordWrap: boolean;
+  rulerKey: string;
+  acKey: string;
+  langLoaded: boolean;
+}
+const MAX_CACHED_EDITOR_STATES = 30;
+const MAX_CACHED_DOC_LENGTH = 2_000_000;
+
+// Fallback serialized snapshot cache populated ONLY when EditorPane unmounts
+// (e.g. viewing Git Diff / Find Results / Image / Preview) so undo history & scroll survive remount
+interface UnmountEditorSnapshot {
   version: number;
   doc: string;
   json: unknown;
   scrollTop: number;
   scrollLeft: number;
 }
-const MAX_CACHED_EDITOR_SNAPSHOTS = 30;
-const editorSnapshotCache = new Map<string, CachedEditorSnapshot>();
+const MAX_UNMOUNT_SNAPSHOTS = 30;
+const MAX_UNMOUNT_SNAPSHOT_DOC_LENGTH = 1_000_000;
+const unmountSnapshotCache = new Map<string, UnmountEditorSnapshot>();
+let lastConsumedJumpSeq = 0;
 
-function saveEditorSnapshot(filePath: string, version: number, view: EditorView) {
-  try {
-    const doc = view.state.doc.toString();
-    // Skip caching huge files (> 1 MB) to keep memory footprint lean
-    if (doc.length > 1_000_000) return;
-    const json = view.state.toJSON({ history: historyField });
-    if (editorSnapshotCache.has(filePath)) {
-      editorSnapshotCache.delete(filePath);
+const mountedEditorFlushers = new Set<() => boolean>();
+const mountedCachePruners = new Set<(predicate: (filePath: string) => boolean) => void>();
+
+function makeUnmountSnapshotKey(paneId: "primary" | "split", filePath: string): string {
+  return `${paneId}:${filePath}`;
+}
+
+export function flushAllPendingEditorChanges(): void {
+  for (const flush of mountedEditorFlushers) {
+    flush();
+  }
+}
+
+export function evictEditorSnapshotsWhere(predicate: (filePath: string) => boolean): void {
+  for (const key of Array.from(unmountSnapshotCache.keys())) {
+    const colonIdx = key.indexOf(":");
+    const rawPath = colonIdx >= 0 ? key.slice(colonIdx + 1) : key;
+    if (predicate(rawPath)) {
+      unmountSnapshotCache.delete(key);
     }
-    editorSnapshotCache.set(filePath, {
+  }
+  for (const prune of mountedCachePruners) {
+    prune(predicate);
+  }
+}
+
+function saveUnmountSnapshot(
+  paneId: "primary" | "split",
+  filePath: string,
+  version: number,
+  state: EditorState,
+  scrollTop: number,
+  scrollLeft: number
+) {
+  try {
+    if (state.doc.length > MAX_UNMOUNT_SNAPSHOT_DOC_LENGTH) return;
+    const doc = state.doc.toString();
+    const json = state.toJSON({ history: historyField });
+    const cacheKey = makeUnmountSnapshotKey(paneId, filePath);
+    if (unmountSnapshotCache.has(cacheKey)) {
+      unmountSnapshotCache.delete(cacheKey);
+    }
+    unmountSnapshotCache.set(cacheKey, {
       version,
       doc,
       json,
-      scrollTop: view.scrollDOM.scrollTop,
-      scrollLeft: view.scrollDOM.scrollLeft,
+      scrollTop,
+      scrollLeft,
     });
-    if (editorSnapshotCache.size > MAX_CACHED_EDITOR_SNAPSHOTS) {
-      const oldestKey = editorSnapshotCache.keys().next().value;
-      if (oldestKey) editorSnapshotCache.delete(oldestKey);
+    if (unmountSnapshotCache.size > MAX_UNMOUNT_SNAPSHOTS) {
+      const oldestKey = unmountSnapshotCache.keys().next().value;
+      if (oldestKey) unmountSnapshotCache.delete(oldestKey);
     }
   } catch {
     // ignore serialization errors
@@ -427,6 +508,11 @@ function findAnchorHunkForLine(hunks: GitLineHunk[], lineNo: number): GitLineHun
 function revertGitHunk(view: EditorView, hunk: GitLineHunk) {
   const doc = view.state.doc;
   const oldLines = hunk.oldLines ?? [];
+  if (hunk.oldCount > oldLines.length) {
+    // Guard against silently truncating hunks whose preview was capped at MAX_HUNK_PREVIEW_LINES
+    view.dispatch({ effects: setGitPeekEffect.of(null) });
+    return;
+  }
   const oldText = oldLines.join("\n");
 
   if (hunk.newCount === 0) {
@@ -550,15 +636,24 @@ class GitHunkPeekWidget extends WidgetType {
       actions.appendChild(copyBtn);
     }
 
+    const newLines = this.hunk.newLines ?? [];
+    const isOldTruncated = this.hunk.oldCount > oldLines.length;
+    const isNewTruncated = this.hunk.newCount > newLines.length;
+
     const revertBtn = document.createElement("button");
     revertBtn.type = "button";
     revertBtn.className = "cm-git-peek-btn revert";
     revertBtn.textContent = "Revert hunk";
-    revertBtn.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      revertGitHunk(view, this.hunk);
-    });
+    if (isOldTruncated) {
+      revertBtn.disabled = true;
+      revertBtn.title = "Hunk quá lớn (>80 dòng) — hãy dùng Git Panel để discard toàn bộ file";
+    } else {
+      revertBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        revertGitHunk(view, this.hunk);
+      });
+    }
     actions.appendChild(revertBtn);
 
     const closeBtn = document.createElement("button");
@@ -580,7 +675,6 @@ class GitHunkPeekWidget extends WidgetType {
     const body = document.createElement("div");
     body.className = "cm-git-peek-body";
 
-    const newLines = this.hunk.newLines ?? [];
     if (oldLines.length === 0 && newLines.length === 0) {
       const empty = document.createElement("div");
       empty.className = "cm-git-peek-line empty";
@@ -612,6 +706,14 @@ class GitHunkPeekWidget extends WidgetType {
         row.appendChild(sign);
         row.appendChild(code);
         body.appendChild(row);
+      }
+      if (isOldTruncated || isNewTruncated) {
+        const omittedOld = Math.max(0, this.hunk.oldCount - oldLines.length);
+        const omittedNew = Math.max(0, this.hunk.newCount - newLines.length);
+        const note = document.createElement("div");
+        note.className = "cm-git-peek-line empty";
+        note.textContent = `… (${omittedOld} dòng cũ / ${omittedNew} dòng mới đã rút gọn)`;
+        body.appendChild(note);
       }
     }
 
@@ -690,6 +792,7 @@ const tabSizeCompartment = new Compartment();
 const wordWrapCompartment = new Compartment();
 const rulerCompartment = new Compartment();
 const autocompleteCompartment = new Compartment();
+const languageCompartment = new Compartment();
 
 function createRulerExtension(enabled: boolean, column: number) {
   if (!enabled || !Number.isFinite(column) || column < 20) return [];
@@ -749,7 +852,16 @@ const LARGE_FILE_THRESHOLD = 50 * 1024;
 const LARGE_FILE_DEBOUNCE_MS = 120;
 const DEFAULT_COMPLETION_DEBOUNCE_MS = 120;
 
+export interface EditorJumpTarget {
+  path?: string;
+  line: number;
+  endLine?: number;
+  col?: number;
+  seq: number;
+}
+
 interface EditorPaneProps {
+  paneId?: "primary" | "split";
   workspaceDir: string;
   filePath: string;
   content: string;
@@ -766,19 +878,21 @@ interface EditorPaneProps {
   autoCompleteOnTyping?: boolean;
   autoCompleteDelayMs?: number;
   autoCompleteMaxRendered?: number;
-  jumpTarget: { line: number; seq: number } | null;
+  jumpTarget: EditorJumpTarget | null;
   focusSeq?: number;
   searchHighlight?: SearchHighlightSpec | null;
   gitHunks: GitLineHunk[];
   diagnostics: LspDiagnostic[];
   lspReady: boolean;
-  onChange: (value: string) => void;
+  onChange: (value: string, targetFilePath?: string) => void;
   onSave: () => void;
   onBlurSave: () => void;
   onCursorChange: (info: CursorSelectionInfo) => void;
   onInlineAgentPrompt: (prompt: string, selection: CursorSelectionInfo) => void;
-  onNavigateToLocation: (path: string, line: number) => void;
+  onNavigateToLocation: (path: string, line?: number, endLine?: number, col?: number) => void;
   onShowDefinitions: (symbol: string, defs: SymbolDefinition[]) => void;
+  onFlushLsp?: (filePath: string, content: string) => Promise<void>;
+  onConsumeJumpTarget?: (seq: number) => void;
   onNotify: (msg: string) => void;
   onClearSearchHighlight?: () => void;
   onSendToChat?: (filePath: string, startLine: number, endLine: number) => void;
@@ -806,6 +920,7 @@ interface EditorContextMenuState {
 }
 
 export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
+  paneId = "primary",
   workspaceDir,
   filePath,
   content,
@@ -835,6 +950,8 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   onInlineAgentPrompt,
   onNavigateToLocation,
   onShowDefinitions,
+  onFlushLsp,
+  onConsumeJumpTarget,
   onNotify,
   onClearSearchHighlight,
   onSendToChat,
@@ -850,12 +967,16 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const onCursorChangeRef = useRef(onCursorChange);
   const onNavigateRef = useRef(onNavigateToLocation);
   const onShowDefinitionsRef = useRef(onShowDefinitions);
+  const onFlushLspRef = useRef(onFlushLsp);
+  const onConsumeJumpTargetRef = useRef(onConsumeJumpTarget);
+  const paneIdRef = useRef(paneId);
   const onNotifyRef = useRef(onNotify);
   const onClearSearchHighlightRef = useRef(onClearSearchHighlight);
   const searchHighlightRef = useRef<SearchHighlightSpec | null>(searchHighlight);
   const workspaceDirRef = useRef(workspaceDir);
   const lspReadyRef = useRef(lspReady);
   const themeNameRef = useRef(themeName);
+  const themeRevisionRef = useRef(themeRevision);
   const fontSizeRef = useRef(fontSize);
   const tabSizeRef = useRef(tabSize);
   const wordWrapRef = useRef(wordWrap);
@@ -865,15 +986,20 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const autoCompleteOnTypingRef = useRef(autoCompleteOnTyping);
   const autoCompleteDelayMsRef = useRef(autoCompleteDelayMs);
   const autoCompleteMaxRenderedRef = useRef(autoCompleteMaxRendered);
+  const jumpTargetRef = useRef<EditorJumpTarget | null>(jumpTarget);
+  const lastAppliedJumpSeqRef = useRef<number>(lastConsumedJumpSeq);
+  const stateCacheRef = useRef<Map<string, CachedEditorStateEntry>>(new Map());
+  const activeLoadedRef = useRef<{ filePath: string; version: number; langLoaded: boolean } | null>(null);
+  const pendingChangeRef = useRef<{
+    filePath: string;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
   const lspCompletionOverrideRef = useRef<
     ((context: CompletionContext) => Promise<CompletionResult | null>)[] | undefined
   >(undefined);
   const latestFilePathRef = useRef(filePath);
   const latestVersionRef = useRef(version);
-  const onChangeForFileRef = useRef<{ filePath: string; fn: (value: string) => void }>({
-    filePath,
-    fn: onChange,
-  });
+  const searchPanelOpenByViewRef = useRef<boolean>(false);
 
   const [inlineOpen, setInlineOpen] = useState(false);
   const [inlineInput, setInlineInput] = useState("");
@@ -896,12 +1022,16 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   onCursorChangeRef.current = onCursorChange;
   onNavigateRef.current = onNavigateToLocation;
   onShowDefinitionsRef.current = onShowDefinitions;
+  onFlushLspRef.current = onFlushLsp;
+  onConsumeJumpTargetRef.current = onConsumeJumpTarget;
+  paneIdRef.current = paneId;
   onNotifyRef.current = onNotify;
   onClearSearchHighlightRef.current = onClearSearchHighlight;
   searchHighlightRef.current = searchHighlight;
   workspaceDirRef.current = workspaceDir;
   lspReadyRef.current = lspReady;
   themeNameRef.current = themeName;
+  themeRevisionRef.current = themeRevision;
   fontSizeRef.current = fontSize;
   tabSizeRef.current = tabSize;
   wordWrapRef.current = wordWrap;
@@ -911,17 +1041,33 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   autoCompleteOnTypingRef.current = autoCompleteOnTyping;
   autoCompleteDelayMsRef.current = autoCompleteDelayMs;
   autoCompleteMaxRenderedRef.current = autoCompleteMaxRendered;
+  jumpTargetRef.current = jumpTarget;
   latestFilePathRef.current = filePath;
   latestVersionRef.current = version;
-  if (onChangeForFileRef.current.filePath === filePath) {
-    onChangeForFileRef.current.fn = onChange;
-  }
 
-  const getWordRangeAtPos = (view: EditorView, pos: number) => {
+  const isRubyLikeFile = (p: string): boolean => {
+    const lower = p.toLowerCase();
+    const base = lower.split(/[\\/]/).pop() || "";
+    return (
+      lower.endsWith(".rb") ||
+      lower.endsWith(".rake") ||
+      lower.endsWith(".gemspec") ||
+      lower.endsWith(".ru") ||
+      lower.endsWith(".erb") ||
+      base === "gemfile" ||
+      base === "rakefile"
+    );
+  };
+
+  const getWordRangeAtPos = (view: EditorView, pos: number, targetPath = latestFilePathRef.current) => {
     const lineObj = view.state.doc.lineAt(pos);
     const text = lineObj.text;
     const offset = pos - lineObj.from;
-    const isWordChar = (ch: string) => /[\w!?]/.test(ch);
+    // Only Ruby allows `?` / `!` as part of method names; in JS/TS `foo?.bar` and `foo!.bar` are operators!
+    const allowRubySuffix = isRubyLikeFile(targetPath);
+    const isWordChar = allowRubySuffix
+      ? (ch: string) => /[\w!?]/.test(ch)
+      : (ch: string) => /[\w$]/.test(ch);
     let start = offset;
     let end = offset;
     while (start > 0 && isWordChar(text[start - 1])) start--;
@@ -933,44 +1079,108 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     };
   };
 
-  const extractWordAtPos = (view: EditorView, pos: number): string =>
-    getWordRangeAtPos(view, pos).word;
+  const extractWordAtPos = (view: EditorView, pos: number, targetPath = latestFilePathRef.current): string =>
+    getWordRangeAtPos(view, pos, targetPath).word;
+
+  const flushPendingEditorChange = (expectedView?: EditorView | null): boolean => {
+    const pending = pendingChangeRef.current;
+    if (!pending) return false;
+    if (pending.timer !== null) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    const targetPath = pending.filePath;
+    pendingChangeRef.current = null;
+    const activeView = expectedView ?? viewRef.current;
+    if (activeView && viewRef.current === activeView) {
+      onChangeRef.current(activeView.state.doc.toString(), targetPath);
+      return true;
+    }
+    return false;
+  };
 
   const triggerDefinitionAtPos = async (view: EditorView, pos: number) => {
-    const lspLang = detectLspLanguage(filePath);
+    const activePath = latestFilePathRef.current;
+    const lspLang = detectLspLanguage(activePath);
     const safePos = Math.max(0, Math.min(pos, view.state.doc.length));
     const lineObj = view.state.doc.lineAt(safePos);
-    const symbol = extractWordAtPos(view, safePos);
+    const wordRange = getWordRangeAtPos(view, safePos, activePath);
+    const symbol = wordRange.word;
+    const wordStartCol = wordRange.from - lineObj.from + 1;
+    const wordEndCol = wordRange.to - lineObj.from + 1;
 
     // 1. Try LSP Go to Definition first when server is ready
     if (lspLang && lspReadyRef.current) {
       try {
-        const loc = await lspDefinition(
+        // Flush any buffered/debounced edits to the LSP server so line numbers are 100% up-to-date
+        flushPendingEditorChange(view);
+        if (onFlushLspRef.current) {
+          await onFlushLspRef.current(activePath, view.state.doc.toString());
+        }
+        if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
+
+        const locs = await lspDefinition(
           lspLang.serverKey,
-          filePath,
+          activePath,
           lineObj.number - 1,
           safePos - lineObj.from
         );
-        if (viewRef.current !== view) return;
-        if (loc) {
-          onNavigateRef.current(loc.path, loc.line);
+        if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
+
+        // Ignore self-hits (e.g. tsserver resolving cursor on an import specifier to the exact same token),
+        // while still allowing definitions earlier/later on the same line (e.g. `(x) => x + 1`).
+        const nonSelf = locs.filter(
+          (loc) =>
+            !(
+              isSamePath(loc.path, activePath) &&
+              loc.line === lineObj.number &&
+              loc.col >= wordStartCol &&
+              loc.col <= wordEndCol
+            )
+        );
+        if (nonSelf.length === 1) {
+          onNavigateRef.current(nonSelf[0].path, nonSelf[0].line, undefined, nonSelf[0].col);
           return;
         }
+        if (nonSelf.length > 1) {
+          const root = workspaceDirRef.current;
+          const mapped: SymbolDefinition[] = nonSelf.map((loc) => ({
+            path: loc.path,
+            relPath: root ? relativePathFrom(loc.path, root) : pathBasename(loc.path),
+            line: loc.line,
+            text: `${pathBasename(loc.path)}:${loc.line}:${loc.col}`,
+          }));
+          onShowDefinitionsRef.current(symbol || pathBasename(activePath), mapped);
+          return;
+        }
+        // Cursor is already on the true definition (unless it's an import/re-export/require line where
+        // tsserver can echo back an unresolved specifier and Ripgrep may still locate the target).
+        if (locs.length > 0 && nonSelf.length === 0) {
+          const isImportLike = /^\s*(import|export)\b|\bfrom\s+['"]|\brequire\s*\(/.test(
+            lineObj.text
+          );
+          if (!isImportLike) {
+            onNavigateRef.current(locs[0].path, locs[0].line, undefined, locs[0].col);
+            return;
+          }
+        }
       } catch {
-        if (viewRef.current !== view) return;
+        if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
         // fallback to ripgrep below
       }
     }
 
     // 2. Instant Sublime-style Ripgrep symbol definition fallback
-    if (viewRef.current !== view) return;
+    if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
     const root = workspaceDirRef.current;
     if (!symbol || symbol.length < 2 || !root) return;
 
     try {
       const defs = await findSymbolDefinitions(root, symbol);
-      if (viewRef.current !== view) return;
-      const filtered = defs.filter((d) => !(d.path === filePath && d.line === lineObj.number));
+      if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
+      const filtered = defs.filter(
+        (d) => !(isSamePath(d.path, activePath) && d.line === lineObj.number)
+      );
       const candidates = filtered.length > 0 ? filtered : defs;
 
       if (candidates.length === 1) {
@@ -981,35 +1191,116 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         onNotifyRef.current(`No definition found for "${symbol}"`);
       }
     } catch {
-      if (viewRef.current !== view) return;
+      if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
       onNotifyRef.current(`Definition search failed for "${symbol}"`);
     }
   };
+
+  // Destroy the single reusable EditorView only when EditorPane unmounts,
+  // preserving undo/redo history, selection & scroll across Diff/Find/Image/Preview unmounts
+  useEffect(() => {
+    const flusher = () => flushPendingEditorChange(viewRef.current);
+    const pruner = (predicate: (p: string) => boolean) => {
+      for (const cachedPath of Array.from(stateCacheRef.current.keys())) {
+        if (predicate(cachedPath)) {
+          stateCacheRef.current.delete(cachedPath);
+        }
+      }
+      if (pendingChangeRef.current && predicate(pendingChangeRef.current.filePath)) {
+        if (pendingChangeRef.current.timer !== null) {
+          clearTimeout(pendingChangeRef.current.timer);
+        }
+        pendingChangeRef.current = null;
+      }
+    };
+    mountedEditorFlushers.add(flusher);
+    mountedCachePruners.add(pruner);
+    return () => {
+      mountedEditorFlushers.delete(flusher);
+      mountedCachePruners.delete(pruner);
+      flushPendingEditorChange(viewRef.current);
+      const currentPaneId = paneIdRef.current;
+      for (const [cachedPath, entry] of stateCacheRef.current.entries()) {
+        saveUnmountSnapshot(
+          currentPaneId,
+          cachedPath,
+          entry.version,
+          entry.state,
+          entry.scrollTop,
+          entry.scrollLeft
+        );
+      }
+      const curView = viewRef.current;
+      const curLoaded = activeLoadedRef.current;
+      if (curView && curLoaded) {
+        saveUnmountSnapshot(
+          currentPaneId,
+          curLoaded.filePath,
+          curLoaded.version,
+          curView.state,
+          curView.scrollDOM.scrollTop,
+          curView.scrollDOM.scrollLeft
+        );
+      }
+      curView?.destroy();
+      viewRef.current = null;
+      stateCacheRef.current.clear();
+      activeLoadedRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const parent = containerRef.current;
     if (!parent) return;
 
-    onChangeForFileRef.current = { filePath, fn: onChangeRef.current };
+    let cancelled = false;
+    const currentThemeKey = `${themeNameRef.current}:${fontSizeRef.current}:${themeRevisionRef.current}`;
+    const currentRulerKey = `${rulerEnabledRef.current}:${rulerColumnRef.current}`;
+    const currentAcKey = `${autoCompleteRef.current}:${autoCompleteOnTypingRef.current}:${autoCompleteMaxRenderedRef.current}`;
+
+    // Save outgoing tab's live EditorState in RAM (0ms switch back, no JSON serialization)
+    const prevLoaded = activeLoadedRef.current;
+    const existingView = viewRef.current;
+    if (existingView && prevLoaded) {
+      const isExternalReload =
+        prevLoaded.filePath === filePath && prevLoaded.version !== version;
+      if (isExternalReload) {
+        if (pendingChangeRef.current?.filePath === filePath) {
+          if (pendingChangeRef.current.timer !== null) {
+            clearTimeout(pendingChangeRef.current.timer);
+          }
+          pendingChangeRef.current = null;
+        }
+        stateCacheRef.current.delete(filePath);
+        unmountSnapshotCache.delete(makeUnmountSnapshotKey(paneIdRef.current, filePath));
+      } else if (prevLoaded.filePath !== filePath) {
+        flushPendingEditorChange(existingView);
+        if (existingView.state.doc.length <= MAX_CACHED_DOC_LENGTH) {
+          const cache = stateCacheRef.current;
+          if (cache.has(prevLoaded.filePath)) {
+            cache.delete(prevLoaded.filePath);
+          }
+          cache.set(prevLoaded.filePath, {
+            version: prevLoaded.version,
+            state: existingView.state,
+            scrollTop: existingView.scrollDOM.scrollTop,
+            scrollLeft: existingView.scrollDOM.scrollLeft,
+            themeKey: currentThemeKey,
+            tabSize: tabSizeRef.current,
+            wordWrap: wordWrapRef.current,
+            rulerKey: currentRulerKey,
+            acKey: currentAcKey,
+            langLoaded: prevLoaded.langLoaded,
+          });
+          if (cache.size > MAX_CACHED_EDITOR_STATES) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey) cache.delete(oldestKey);
+          }
+        }
+      }
+    }
 
     const lspLang = detectLspLanguage(filePath);
-    let view: EditorView | null = null;
-    let changeTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingChange = false;
-
-    const flushPendingChange = (emitFn?: (value: string) => void): boolean => {
-      if (changeTimer !== null) {
-        clearTimeout(changeTimer);
-        changeTimer = null;
-      }
-      if (pendingChange && view && viewRef.current === view) {
-        pendingChange = false;
-        const fn = emitFn ?? onChangeForFileRef.current.fn;
-        fn(view.state.doc.toString());
-        return true;
-      }
-      return false;
-    };
 
     const lspCompletionSource = async (
       context: CompletionContext
@@ -1064,7 +1355,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         if (!lspLang || !lspReadyRef.current) return null;
         const safePos = Math.max(0, Math.min(pos, hoverView.state.doc.length));
         const lineObj = hoverView.state.doc.lineAt(safePos);
-        const wordRange = getWordRangeAtPos(hoverView, safePos);
+        const wordRange = getWordRangeAtPos(hoverView, safePos, filePath);
         try {
           const text = await lspHover(
             lspLang.serverKey,
@@ -1072,7 +1363,9 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
             lineObj.number - 1,
             safePos - lineObj.from
           );
-          if (viewRef.current !== hoverView || !text) return null;
+          if (viewRef.current !== hoverView || latestFilePathRef.current !== filePath || !text) {
+            return null;
+          }
           const dom = renderLspHoverDom(text, (targetPath, targetLine) => {
             onNavigateRef.current(targetPath, targetLine);
           });
@@ -1119,7 +1412,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         const selectedText = activeSel.empty
           ? ""
           : targetView.state.sliceDoc(activeSel.from, Math.min(activeSel.to, activeSel.from + 4000));
-        const word = extractWordAtPos(targetView, clickPos);
+        const word = extractWordAtPos(targetView, clickPos, latestFilePathRef.current);
         const hasHunk = Boolean(
           findAnchorHunkForLine(targetView.state.field(gitHunksDataField), lineObj.number)
         );
@@ -1188,15 +1481,9 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         }
         return false;
       },
-      blur() {
-        const flushed = flushPendingChange();
-        if (flushed) {
-          setTimeout(() => {
-            if (view && viewRef.current === view) onBlurSaveRef.current();
-          }, 0);
-        } else {
-          onBlurSaveRef.current();
-        }
+      blur(_event, targetView) {
+        flushPendingEditorChange(targetView);
+        onBlurSaveRef.current();
         return false;
       },
     });
@@ -1240,15 +1527,9 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         {
           key: "Mod-s",
           preventDefault: true,
-          run: () => {
-            const flushed = flushPendingChange();
-            if (flushed) {
-              setTimeout(() => {
-                if (view && viewRef.current === view) onSaveRef.current();
-              }, 0);
-            } else {
-              onSaveRef.current();
-            }
+          run: (targetView) => {
+            flushPendingEditorChange(targetView);
+            onSaveRef.current();
             return true;
           },
         },
@@ -1388,7 +1669,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
               targetView.dispatch({ effects: setGitPeekEffect.of(null) });
               return true;
             }
-            if (targetView.state.field(workspaceSearchHighlightField).spec) {
+            if (targetView.state.field(workspaceSearchSpecField)) {
               targetView.dispatch({ effects: setWorkspaceSearchEffect.of(null) });
               onClearSearchHighlightRef.current?.();
               return true;
@@ -1402,36 +1683,45 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       ])
     );
 
-    const updateListener = EditorView.updateListener.of((update) => {
-      // Ensure CodeMirror search/replace inputs never trigger macOS autocorrect / predictive text
-      const searchInputs = update.view.dom.querySelectorAll<HTMLInputElement>(
+    const disableSearchPanelAutocorrect = (targetView: EditorView) => {
+      const searchInputs = targetView.dom.querySelectorAll<HTMLInputElement>(
         ".cm-panel.cm-search input.cm-textfield:not([data-no-ac])"
       );
-      if (searchInputs.length > 0) {
-        searchInputs.forEach((inp) => {
-          inp.setAttribute("data-no-ac", "1");
-          inp.setAttribute("autocomplete", "off");
-          inp.setAttribute("autocorrect", "off");
-          inp.setAttribute("autocapitalize", "off");
-          inp.setAttribute("spellcheck", "false");
-        });
+      searchInputs.forEach((inp) => {
+        inp.setAttribute("data-no-ac", "1");
+        inp.setAttribute("autocomplete", "off");
+        inp.setAttribute("autocorrect", "off");
+        inp.setAttribute("autocapitalize", "off");
+        inp.setAttribute("spellcheck", "false");
+      });
+    };
+
+    const updateListener = EditorView.updateListener.of((update) => {
+      // Only touch DOM when CodeMirror search panel transitions closed -> open on the live EditorView
+      const isSearchOpen = searchPanelOpen(update.state);
+      if (isSearchOpen && !searchPanelOpenByViewRef.current) {
+        disableSearchPanelAutocorrect(update.view);
       }
+      searchPanelOpenByViewRef.current = isSearchOpen;
+
       if (update.docChanged) {
         if (update.state.doc.length > LARGE_FILE_THRESHOLD) {
-          pendingChange = true;
-          if (changeTimer !== null) {
-            clearTimeout(changeTimer);
+          const prev = pendingChangeRef.current;
+          if (prev?.timer !== null && prev?.timer !== undefined) {
+            clearTimeout(prev.timer);
           }
-          changeTimer = setTimeout(() => {
-            flushPendingChange();
+          const timer = setTimeout(() => {
+            flushPendingEditorChange(update.view);
           }, LARGE_FILE_DEBOUNCE_MS);
+          pendingChangeRef.current = { filePath, timer };
         } else {
-          if (changeTimer !== null) {
-            clearTimeout(changeTimer);
-            changeTimer = null;
+          if (pendingChangeRef.current?.filePath === filePath) {
+            if (pendingChangeRef.current.timer !== null) {
+              clearTimeout(pendingChangeRef.current.timer);
+            }
+            pendingChangeRef.current = null;
           }
-          pendingChange = false;
-          onChangeForFileRef.current.fn(update.state.doc.toString());
+          onChangeRef.current(update.state.doc.toString(), filePath);
         }
       }
       if (update.selectionSet || update.docChanged) {
@@ -1464,87 +1754,204 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         })
       : [];
 
-    const initialTabSize = tabSizeRef.current;
-    const extensions = [
-      gitGutterExtension,
-      workspaceSearchHighlightField,
-      EditorView.contentAttributes.of({
-        autocomplete: "off",
-        autocorrect: "off",
-        autocapitalize: "off",
-        spellcheck: "false",
-      }),
-      search(),
-      lineNumbers({
-        domEventHandlers: {
-          mousedown(targetView, line) {
-            return toggleGitPeekAtPos(targetView, line.from);
-          },
-        },
-      }),
-      highlightActiveLineGutter(),
-      mergeConflictsExtension,
-      highlightSpecialChars(),
-      history(),
-      foldGutter(),
-      drawSelection(),
-      dropCursor(),
-      EditorState.allowMultipleSelections.of(true),
-      tabSizeCompartment.of([
-        EditorState.tabSize.of(initialTabSize),
-        indentUnit.of(" ".repeat(initialTabSize)),
-      ]),
-      wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
-      rulerCompartment.of(createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)),
-      indentOnInput(),
-      bracketMatching(),
-      closeBrackets(),
-      rectangularSelection(),
-      crosshairCursor(),
-      highlightActiveLine(),
-      highlightSelectionMatches(),
-      createIndentGuidesExtension(filePath),
-      themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
-      ...detectLanguageExtension(filePath),
-      autocompleteCompartment.of(initialAutocompleteExt),
-      lspHoverExtension,
-      cmdClickDefHandler,
-      customKeymap,
-      keymap.of([
-        indentWithTab,
-        ...closeBracketsKeymap,
-        ...defaultKeymap,
-        ...searchKeymap,
-        ...historyKeymap,
-        ...foldKeymap,
-      ]),
-      updateListener,
-    ];
-
-    const cached = editorSnapshotCache.get(filePath);
-    let state: EditorState;
+    const cached = stateCacheRef.current.get(filePath);
+    let view = viewRef.current;
     let restoredScroll: { top: number; left: number } | null = null;
-    if (cached && cached.version === version && cached.doc === content) {
-      try {
-        state = EditorState.fromJSON(cached.json, { extensions }, { history: historyField });
-        restoredScroll = { top: cached.scrollTop, left: cached.scrollLeft };
-      } catch {
+    let langLoaded = hasLoadedLanguageExtension(filePath);
+
+    if (
+      cached &&
+      cached.version === version &&
+      cached.state.doc.length === content.length &&
+      cached.state.doc.toString() === content
+    ) {
+      stateCacheRef.current.delete(filePath);
+      unmountSnapshotCache.delete(makeUnmountSnapshotKey(paneIdRef.current, filePath));
+      if (!view) {
+        view = new EditorView({ state: cached.state, parent });
+        viewRef.current = view;
+      } else {
+        view.setState(cached.state);
+      }
+
+      // Sync only compartments that changed while this tab was inactive
+      const reconfigureEffects: StateEffect<unknown>[] = [];
+      if (cached.themeKey !== currentThemeKey) {
+        reconfigureEffects.push(
+          themeCompartment.reconfigure(
+            getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)
+          )
+        );
+      }
+      if (cached.tabSize !== tabSizeRef.current) {
+        reconfigureEffects.push(
+          tabSizeCompartment.reconfigure([
+            EditorState.tabSize.of(tabSizeRef.current),
+            indentUnit.of(" ".repeat(tabSizeRef.current)),
+          ])
+        );
+      }
+      if (cached.wordWrap !== wordWrapRef.current) {
+        reconfigureEffects.push(
+          wordWrapCompartment.reconfigure(wordWrapRef.current ? EditorView.lineWrapping : [])
+        );
+      }
+      if (cached.rulerKey !== currentRulerKey) {
+        reconfigureEffects.push(
+          rulerCompartment.reconfigure(
+            createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)
+          )
+        );
+      }
+      if (cached.acKey !== currentAcKey) {
+        reconfigureEffects.push(autocompleteCompartment.reconfigure(initialAutocompleteExt));
+      }
+      if (!cached.langLoaded && langLoaded) {
+        reconfigureEffects.push(languageCompartment.reconfigure(detectLanguageExtension(filePath)));
+      }
+      langLoaded = cached.langLoaded || langLoaded;
+      if (reconfigureEffects.length > 0) {
+        view.dispatch({ effects: reconfigureEffects });
+      }
+      restoredScroll = { top: cached.scrollTop, left: cached.scrollLeft };
+    } else {
+      const initialTabSize = tabSizeRef.current;
+      const extensions = [
+        gitGutterExtension,
+        workspaceSearchHighlightExtension,
+        EditorView.contentAttributes.of({
+          autocomplete: "off",
+          autocorrect: "off",
+          autocapitalize: "off",
+          spellcheck: "false",
+        }),
+        search(),
+        lineNumbers({
+          domEventHandlers: {
+            mousedown(targetView, line) {
+              return toggleGitPeekAtPos(targetView, line.from);
+            },
+          },
+        }),
+        highlightActiveLineGutter(),
+        mergeConflictsExtension,
+        highlightSpecialChars(),
+        history(),
+        foldGutter(),
+        drawSelection(),
+        dropCursor(),
+        EditorState.allowMultipleSelections.of(true),
+        tabSizeCompartment.of([
+          EditorState.tabSize.of(initialTabSize),
+          indentUnit.of(" ".repeat(initialTabSize)),
+        ]),
+        wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
+        rulerCompartment.of(createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)),
+        indentOnInput(),
+        bracketMatching(),
+        closeBrackets(),
+        rectangularSelection(),
+        crosshairCursor(),
+        highlightActiveLine(),
+        highlightSelectionMatches(),
+        createIndentGuidesExtension(filePath),
+        themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
+        languageCompartment.of(detectLanguageExtension(filePath)),
+        autocompleteCompartment.of(initialAutocompleteExt),
+        lspHoverExtension,
+        cmdClickDefHandler,
+        customKeymap,
+        keymap.of([
+          indentWithTab,
+          ...closeBracketsKeymap,
+          ...defaultKeymap,
+          ...searchKeymap,
+          ...historyKeymap,
+          ...foldKeymap,
+        ]),
+        updateListener,
+      ];
+
+      let state: EditorState;
+      const unmountSnapKey = makeUnmountSnapshotKey(paneIdRef.current, filePath);
+      const unmountSnap = unmountSnapshotCache.get(unmountSnapKey);
+      if (
+        unmountSnap &&
+        unmountSnap.version === version &&
+        unmountSnap.doc.length === content.length &&
+        unmountSnap.doc === content
+      ) {
+        unmountSnapshotCache.delete(unmountSnapKey);
+        try {
+          state = EditorState.fromJSON(unmountSnap.json, { extensions }, { history: historyField });
+          restoredScroll = { top: unmountSnap.scrollTop, left: unmountSnap.scrollLeft };
+        } catch {
+          state = EditorState.create({ doc: content, extensions });
+        }
+      } else {
+        if (unmountSnap) unmountSnapshotCache.delete(unmountSnapKey);
         state = EditorState.create({ doc: content, extensions });
       }
-    } else {
-      state = EditorState.create({ doc: content, extensions });
+      if (!view) {
+        view = new EditorView({ state, parent });
+        viewRef.current = view;
+      } else {
+        view.setState(state);
+      }
     }
 
-    view = new EditorView({ state, parent });
-    viewRef.current = view;
+    activeLoadedRef.current = { filePath, version, langLoaded };
 
-    if (restoredScroll) {
-      const { top, left } = restoredScroll;
+    // Sync search panel autocorrect attributes whenever a cached state with an open search panel is restored
+    const restoredSearchOpen = searchPanelOpen(view.state);
+    searchPanelOpenByViewRef.current = restoredSearchOpen;
+    if (restoredSearchOpen) {
+      const activeView = view;
+      disableSearchPanelAutocorrect(activeView);
       requestAnimationFrame(() => {
-        if (viewRef.current === view) {
-          view.scrollDOM.scrollTop = top;
-          view.scrollDOM.scrollLeft = left;
+        if (!cancelled && viewRef.current === activeView) {
+          disableSearchPanelAutocorrect(activeView);
         }
+      });
+    }
+
+    // Lazy-load language grammar chunk on demand if not yet cached
+    if (!langLoaded) {
+      const activeView = view;
+      void loadLanguageExtension(filePath).then((exts) => {
+        if (cancelled) return;
+        if (viewRef.current !== activeView || latestFilePathRef.current !== filePath) return;
+        if (exts.length > 0) {
+          activeView.dispatch({ effects: languageCompartment.reconfigure(exts) });
+        }
+        if (activeLoadedRef.current?.filePath === filePath) {
+          activeLoadedRef.current.langLoaded = true;
+        }
+      });
+    }
+
+    // Only restore cached scroll position when there is NO pending jumpTarget for this file
+    // (fixes race where restoredScroll overwrote Go-to-Definition scroll on the next rAF!)
+    const pendingJump = jumpTargetRef.current;
+    const hasPendingJumpForFile = Boolean(
+      pendingJump &&
+        pendingJump.seq !== lastAppliedJumpSeqRef.current &&
+        pendingJump.seq !== lastConsumedJumpSeq &&
+        (!pendingJump.path || isSamePath(pendingJump.path, filePath))
+    );
+    if (restoredScroll && !hasPendingJumpForFile) {
+      const { top, left } = restoredScroll;
+      const activeView = view;
+      const appliedJumpSeqBefore = lastAppliedJumpSeqRef.current;
+      requestAnimationFrame(() => {
+        if (cancelled || viewRef.current !== activeView || latestFilePathRef.current !== filePath) {
+          return;
+        }
+        if (lastAppliedJumpSeqRef.current !== appliedJumpSeqBefore) {
+          return;
+        }
+        activeView.scrollDOM.scrollTop = top;
+        activeView.scrollDOM.scrollLeft = left;
       });
     }
 
@@ -1563,23 +1970,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     onCursorChangeRef.current(initialInfo);
 
     return () => {
-      const isExternalReload =
-        latestFilePathRef.current === filePath && latestVersionRef.current !== version;
-      if (isExternalReload) {
-        if (changeTimer !== null) {
-          clearTimeout(changeTimer);
-          changeTimer = null;
-        }
-        pendingChange = false;
-        editorSnapshotCache.delete(filePath);
-      } else {
-        flushPendingChange(onChangeForFileRef.current.fn);
-        if (view) {
-          saveEditorSnapshot(filePath, version, view);
-        }
-      }
-      view?.destroy();
-      viewRef.current = null;
+      cancelled = true;
     };
   }, [filePath, version]);
 
@@ -1668,7 +2059,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   // Track content in a ref and guard by lastSyncedSeqRef so normal keystrokes never trigger a redundant full doc.toString() compare.
   const latestContentPropRef = useRef(content);
   latestContentPropRef.current = content;
-  const lastSyncedSeqRef = useRef(0);
+  const lastSyncedSeqRef = useRef(contentSyncSeq);
   useEffect(() => {
     if (!contentSyncSeq || contentSyncSeq === lastSyncedSeqRef.current) return;
     lastSyncedSeqRef.current = contentSyncSeq;
@@ -1761,29 +2152,77 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     view.dispatch({ effects });
   }, [searchHighlight, filePath, version]);
 
-  // Jump to line (and select the matched search text on that line when coming from Search)
+  // Jump to line / line range / column (and select matched search text when coming from Search)
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpTarget) return;
+    if (jumpTarget.path && !isSamePath(jumpTarget.path, filePath)) return;
+    if (jumpTarget.seq === lastAppliedJumpSeqRef.current || jumpTarget.seq === lastConsumedJumpSeq) {
+      return;
+    }
+    lastAppliedJumpSeqRef.current = jumpTarget.seq;
+    lastConsumedJumpSeq = jumpTarget.seq;
+    onConsumeJumpTargetRef.current?.(jumpTarget.seq);
+
     const rawLine = Number.isFinite(jumpTarget.line) ? Math.floor(jumpTarget.line) : 1;
-    const clamped = Math.max(1, Math.min(rawLine, view.state.doc.lines));
-    const lineObj = view.state.doc.line(clamped);
+    const clampedStart = Math.max(1, Math.min(rawLine, view.state.doc.lines));
+    const lineObj = view.state.doc.line(clampedStart);
+    const rawEnd =
+      jumpTarget.endLine && Number.isFinite(jumpTarget.endLine)
+        ? Math.floor(jumpTarget.endLine)
+        : undefined;
+    const clampedEnd =
+      rawEnd && rawEnd > clampedStart
+        ? Math.max(clampedStart, Math.min(rawEnd, view.state.doc.lines))
+        : undefined;
+
     const activeSearch = searchHighlightRef.current;
-    let selection: { anchor: number; head?: number } = { anchor: lineObj.from };
+    let selection: { anchor: number; head?: number };
     let scrollPos = lineObj.from;
-    if (activeSearch && activeSearch.query.trim()) {
+
+    if (clampedEnd) {
+      const endLineObj = view.state.doc.line(clampedEnd);
+      selection = { anchor: lineObj.from, head: endLineObj.to };
+      scrollPos = lineObj.from;
+    } else if (jumpTarget.col && Number.isFinite(jumpTarget.col) && jumpTarget.col > 1) {
+      const colOffset = Math.min(Math.floor(jumpTarget.col) - 1, lineObj.length);
+      scrollPos = lineObj.from + colOffset;
+      selection = { anchor: scrollPos };
+    } else if (activeSearch && activeSearch.query.trim()) {
       const hits = findMatchesInLineText(lineObj.text, activeSearch);
       if (hits.length > 0) {
         const [start, end] = hits[0];
         selection = { anchor: lineObj.from + start, head: lineObj.from + end };
         scrollPos = lineObj.from + start;
+      } else {
+        selection = { anchor: lineObj.from };
       }
+    } else {
+      selection = { anchor: lineObj.from };
     }
+
     view.dispatch({
       selection,
       effects: EditorView.scrollIntoView(scrollPos, { y: "center" }),
     });
     view.focus();
+
+    // Re-center once after CodeMirror finishes measuring newly mounted / wrapped lines
+    const targetSeq = jumpTarget.seq;
+    const rafId = requestAnimationFrame(() => {
+      if (
+        viewRef.current !== view ||
+        latestFilePathRef.current !== filePath ||
+        lastAppliedJumpSeqRef.current !== targetSeq
+      ) {
+        return;
+      }
+      const safePos = Math.max(0, Math.min(scrollPos, view.state.doc.length));
+      view.dispatch({
+        effects: EditorView.scrollIntoView(safePos, { y: "center" }),
+      });
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [jumpTarget, filePath, version]);
 
   // Explicitly focus editor when requested (e.g. after Quick Open / opening a file)

@@ -101,12 +101,64 @@ fn build_enriched_path() -> String {
     crate::deps::build_enriched_path()
 }
 
+fn percent_encode_path(normalized: &str) -> String {
+    let bytes = normalized.as_bytes();
+    let mut out = String::with_capacity(normalized.len() + 16);
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_win_drive_colon = b == b':' && idx == 1 && bytes[0].is_ascii_alphabetic();
+        let unreserved_or_pchar = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
+            )
+            || is_win_drive_colon;
+        if unreserved_or_pchar {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 fn path_to_uri(path: &str) -> String {
     let normalized = path.replace('\\', "/");
-    let encoded = normalized
-        .replace('%', "%25")
-        .replace(' ', "%20")
-        .replace('#', "%23");
+    let encoded = percent_encode_path(&normalized);
     if encoded.starts_with('/') {
         format!("file://{}", encoded)
     } else {
@@ -116,14 +168,11 @@ fn path_to_uri(path: &str) -> String {
 }
 
 fn uri_to_path(uri: &str) -> String {
-    let mut rest = uri
-        .strip_prefix("file://")
-        .unwrap_or(uri)
-        .replace("%3A", ":")
-        .replace("%3a", ":")
-        .replace("%23", "#")
-        .replace("%20", " ")
-        .replace("%25", "%");
+    let stripped = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))
+        .unwrap_or(uri);
+    let mut rest = percent_decode_utf8(stripped);
     // Strip leading slash before Windows drive letter: /C:/foo -> C:/foo
     let bytes = rest.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
@@ -706,6 +755,27 @@ pub async fn lsp_hover(
     Ok(if trimmed.is_empty() { None } else { Some(trimmed) })
 }
 
+fn parse_lsp_location(loc: &Value) -> Option<LspLocation> {
+    // Supports both Location ({uri, range}) and LocationLink ({targetUri, targetSelectionRange})
+    let uri = loc
+        .get("uri")
+        .or_else(|| loc.get("targetUri"))
+        .and_then(|u| u.as_str())?;
+    let range = loc
+        .get("range")
+        .or_else(|| loc.get("targetSelectionRange"))
+        .or_else(|| loc.get("targetRange"))?;
+
+    let target_line = (range["start"]["line"].as_u64().unwrap_or(0) as usize).saturating_add(1);
+    let target_col = (range["start"]["character"].as_u64().unwrap_or(0) as usize).saturating_add(1);
+
+    Some(LspLocation {
+        path: uri_to_path(uri),
+        line: target_line,
+        col: target_col,
+    })
+}
+
 #[tauri::command]
 pub async fn lsp_definition(
     state: State<'_, LspState>,
@@ -713,11 +783,11 @@ pub async fn lsp_definition(
     path: String,
     line: usize,
     character: usize,
-) -> Result<Option<LspLocation>, String> {
+) -> Result<Vec<LspLocation>, String> {
     let (stdin, pending, id) = {
         let servers = state.servers.lock().await;
         let Some(proc) = servers.get(&language) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         (
             Arc::clone(&proc.stdin),
@@ -738,40 +808,33 @@ pub async fn lsp_definition(
     )
     .await?;
 
-    let first = if let Some(arr) = res.as_array() {
-        arr.first()
+    let mut locations: Vec<LspLocation> = Vec::new();
+    if let Some(arr) = res.as_array() {
+        for item in arr {
+            if let Some(parsed) = parse_lsp_location(item) {
+                if !locations
+                    .iter()
+                    .any(|x| x.path == parsed.path && x.line == parsed.line && x.col == parsed.col)
+                {
+                    locations.push(parsed);
+                }
+            }
+        }
     } else if res.is_object() {
-        Some(&res)
-    } else {
-        None
-    };
+        if let Some(parsed) = parse_lsp_location(&res) {
+            locations.push(parsed);
+        }
+    }
 
-    let Some(loc) = first else {
-        return Ok(None);
-    };
+    // Prefer actual source implementations over ambient `.d.ts` declarations when both exist
+    locations.sort_by_key(|loc| {
+        let lower = loc.path.to_ascii_lowercase();
+        let is_dts = lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts");
+        let is_node_modules = lower.contains("/node_modules/") || lower.contains("\\node_modules\\");
+        (is_node_modules, is_dts)
+    });
 
-    // Supports both Location ({uri, range}) and LocationLink ({targetUri, targetSelectionRange})
-    let uri = loc
-        .get("uri")
-        .or_else(|| loc.get("targetUri"))
-        .and_then(|u| u.as_str());
-    let range = loc
-        .get("range")
-        .or_else(|| loc.get("targetSelectionRange"))
-        .or_else(|| loc.get("targetRange"));
-
-    let (Some(uri), Some(range)) = (uri, range) else {
-        return Ok(None);
-    };
-
-    let target_line = (range["start"]["line"].as_u64().unwrap_or(0) as usize).saturating_add(1);
-    let target_col = (range["start"]["character"].as_u64().unwrap_or(0) as usize).saturating_add(1);
-
-    Ok(Some(LspLocation {
-        path: uri_to_path(uri),
-        line: target_line,
-        col: target_col,
-    }))
+    Ok(locations)
 }
 
 fn completion_kind_name(kind: u64) -> &'static str {

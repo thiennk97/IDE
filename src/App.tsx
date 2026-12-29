@@ -141,7 +141,10 @@ import type { AvailableUpdateInfo, UpdateStatus } from "./components/UpdateModal
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
 import {
   EditorPane,
+  evictEditorSnapshotsWhere,
+  flushAllPendingEditorChanges,
   type CursorSelectionInfo,
+  type EditorJumpTarget,
   type SearchHighlightSpec,
 } from "./components/EditorPane";
 import {
@@ -367,6 +370,7 @@ interface OpenTab {
   name: string;
   content: string;
   savedContent: string;
+  isDirty?: boolean;
   mtime: number;
   version: number;
   docVersion: number;
@@ -572,6 +576,8 @@ export default function App() {
   const [terminalHeight, setTerminalHeight] = useState<number>(240);
   const [splitTabPath, setSplitTabPath] = useState<string | null>(null);
   const [previewModeByPath, setPreviewModeByPath] = useState<Record<string, boolean>>({});
+  const previewModeByPathRef = useRef(previewModeByPath);
+  previewModeByPathRef.current = previewModeByPath;
   const [newThreadSeq, setNewThreadSeq] = useState(0);
 
   const [extraSettings, setExtraSettings] = useState<{
@@ -678,6 +684,7 @@ export default function App() {
   const settingsJsonLoadedRef = useRef(false);
   const settingsSaveTimerRef = useRef<number | null>(null);
   const [contentSyncSeq, setContentSyncSeq] = useState(0);
+  const [splitContentSyncSeq, setSplitContentSyncSeq] = useState(0);
 
   useEffect(() => {
     safeSetStorage(IDE_SETTINGS_KEY, JSON.stringify(extraSettings));
@@ -755,7 +762,19 @@ export default function App() {
   const [diffView, setDiffView] = useState<DiffViewState | null>(null);
   const [findResultsTab, setFindResultsTab] = useState<FindResultsTabState | null>(null);
   const [showingFindResults, setShowingFindResults] = useState(false);
-  const [jumpTarget, setJumpTarget] = useState<{ line: number; seq: number } | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<EditorJumpTarget | null>(null);
+  const jumpSeqRef = useRef(1);
+  const handleConsumeJumpTarget = useCallback((seq: number) => {
+    setJumpTarget((cur) => (cur && cur.seq === seq ? null : cur));
+  }, []);
+  const tabVersionSeqRef = useRef(1);
+  const lspEpochRef = useRef(0);
+  // Live text buffer per open tab path — updated on keystrokes WITHOUT triggering App re-renders!
+  const tabBuffersRef = useRef<Map<string, string>>(new Map());
+  const getTabLiveContent = useCallback((tab: OpenTab): string => {
+    const live = tabBuffersRef.current.get(tab.path);
+    return live !== undefined ? live : tab.content;
+  }, []);
   const cursorStoreRef = useRef<CursorStore | null>(null);
   if (!cursorStoreRef.current) {
     cursorStoreRef.current = createCursorStore();
@@ -766,8 +785,11 @@ export default function App() {
     cursorStoreRef.current?.set(info);
   }, []);
 
-  // Git gutter
-  const [gitHunks, setGitHunks] = useState<GitLineHunk[]>([]);
+  // Git gutter (scoped to its owning file path so switching tabs never flashes stale markers)
+  const [gitHunksState, setGitHunksState] = useState<{ path: string; hunks: GitLineHunk[] }>({
+    path: "",
+    hunks: EMPTY_HUNKS,
+  });
 
   // LSP state
   const [lspServers, setLspServers] = useState<
@@ -1225,11 +1247,18 @@ export default function App() {
         lspChangeTimersRef.current.delete(p);
       }
     }
+    for (const p of Array.from(tabBuffersRef.current.keys())) {
+      if (predicate(p)) {
+        tabBuffersRef.current.delete(p);
+      }
+    }
+    evictEditorSnapshotsWhere(predicate);
   }, []);
 
   const ensureLspForFile = useCallback(
     async (filePath: string, content: string, docVersion: number) => {
-      const dir = workspaceDirRef.current;
+      const dir =
+        projectsRef.current.find((p) => isSubpathOf(filePath, p)) || workspaceDirRef.current;
       if (!dir) return;
       const lspLang = detectLspLanguage(filePath);
       if (!lspLang) return;
@@ -1238,6 +1267,7 @@ export default function App() {
       const current = lspServersRef.current[key];
 
       if (!current && !lspStartingRef.current.has(key)) {
+        const epoch = lspEpochRef.current;
         lspStartingRef.current.add(key);
         setLspServers((prev) => ({
           ...prev,
@@ -1245,17 +1275,25 @@ export default function App() {
         }));
         try {
           const st = await lspStart(dir, key);
-          if (workspaceDirRef.current !== dir) return;
+          if (
+            epoch !== lspEpochRef.current ||
+            (workspaceDirRef.current !== dir &&
+              !projectsRef.current.some((p) => isSamePath(p, dir)))
+          ) {
+            return;
+          }
           setLspServers((prev) => ({
             ...prev,
             [key]: { name: st.serverName, status: "ready" },
           }));
           if (!lspOpenedRef.current.has(filePath)) {
             lspOpenedRef.current.add(filePath);
-            await lspDidOpen(key, filePath, lspLang.languageId, content, docVersion);
+            const liveText = tabBuffersRef.current.get(filePath) ?? content;
+            const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
+            await lspDidOpen(key, filePath, lspLang.languageId, liveText, liveVer);
           }
         } catch (err) {
-          if (workspaceDirRef.current !== dir) return;
+          if (epoch !== lspEpochRef.current) return;
           setLspServers((prev) => ({
             ...prev,
             [key]: { name: key, status: "error", error: String(err) },
@@ -1267,9 +1305,49 @@ export default function App() {
       }
 
       if (current?.status === "ready" && !lspOpenedRef.current.has(filePath)) {
+        const pendingTimer = lspChangeTimersRef.current.get(filePath);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          lspChangeTimersRef.current.delete(filePath);
+        }
         lspOpenedRef.current.add(filePath);
+        const liveText = tabBuffersRef.current.get(filePath) ?? content;
+        const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
         try {
-          await lspDidOpen(key, filePath, lspLang.languageId, content, docVersion);
+          await lspDidOpen(key, filePath, lspLang.languageId, liveText, liveVer);
+        } catch {
+          // ignore
+        }
+      }
+    },
+    []
+  );
+
+  const flushLspForFile = useCallback(
+    async (targetPath: string, liveContent: string) => {
+      const lspLang = detectLspLanguage(targetPath);
+      if (!lspLang || lspServersRef.current[lspLang.serverKey]?.status !== "ready") return;
+      const key = lspLang.serverKey;
+      const pendingTimer = lspChangeTimersRef.current.get(targetPath);
+      if (pendingTimer !== undefined) {
+        window.clearTimeout(pendingTimer);
+        lspChangeTimersRef.current.delete(targetPath);
+      }
+      if (!lspOpenedRef.current.has(targetPath)) {
+        const ver = docVersionsRef.current.get(targetPath) ?? 1;
+        lspOpenedRef.current.add(targetPath);
+        try {
+          await lspDidOpen(key, targetPath, lspLang.languageId, liveContent, ver);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (pendingTimer !== undefined) {
+        const nextVer = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
+        docVersionsRef.current.set(targetPath, nextVer);
+        try {
+          await lspDidChange(key, targetPath, liveContent, nextVer);
         } catch {
           // ignore
         }
@@ -1280,6 +1358,7 @@ export default function App() {
 
   const switchActiveProject = useCallback((dir: string) => {
     if (dir === workspaceDirRef.current) return;
+    lspEpochRef.current += 1;
     void lspStopAll().catch(() => {});
     lspOpenedRef.current.clear();
     lspStartingRef.current.clear();
@@ -1406,8 +1485,16 @@ export default function App() {
   );
 
   const openFile = useCallback(
-    async (absPath: string, line?: number, ownerProject?: string, forceText = false) => {
+    async (
+      absPath: string,
+      line?: number,
+      ownerProject?: string,
+      forceText = false,
+      endLine?: number,
+      col?: number
+    ) => {
       if (activeTabPathRef.current && activeTabPathRef.current !== absPath) {
+        flushAllPendingEditorChanges();
         autoSaveRef.current();
       }
       setDiffView(null);
@@ -1420,9 +1507,14 @@ export default function App() {
       if (existing && !(forceText && (existing.isImageTab || existing.isMediaTab))) {
         setActiveTabPath(existing.path);
         if (!existing.isImageTab && !existing.isMediaTab) {
-          if (line) setJumpTarget({ line, seq: Date.now() });
+          if (line && line > 0) {
+            setPreviewModeByPath((prev) =>
+              prev[existing.path] ? { ...prev, [existing.path]: false } : prev
+            );
+            setJumpTarget({ path: existing.path, line, endLine, col, seq: ++jumpSeqRef.current });
+          }
           setEditorFocusSeq((s) => s + 1);
-          void ensureLspForFile(existing.path, existing.content, existing.docVersion);
+          void ensureLspForFile(existing.path, getTabLiveContent(existing), existing.docVersion);
         }
         return;
       }
@@ -1436,8 +1528,9 @@ export default function App() {
             name,
             content: "",
             savedContent: "",
+            isDirty: false,
             mtime: meta.mtime,
-            version: 1,
+            version: ++tabVersionSeqRef.current,
             docVersion: 1,
             isImageTab: true,
             imageMimeType: inferImageMimeType(absPath, meta.mimeType),
@@ -1458,8 +1551,9 @@ export default function App() {
             name,
             content: "",
             savedContent: "",
+            isDirty: false,
             mtime: meta.mtime,
-            version: 1,
+            version: ++tabVersionSeqRef.current,
             docVersion: 1,
             isMediaTab: true,
             mediaKind: meta.kind,
@@ -1478,13 +1572,15 @@ export default function App() {
           const res = await readFileText(absPath);
           const normalizedText = res.content.replace(/\r\n/g, "\n");
           docVersionsRef.current.set(absPath, 1);
+          tabBuffersRef.current.set(absPath, normalizedText);
           const newTab: OpenTab = {
             path: absPath,
             name,
             content: normalizedText,
             savedContent: normalizedText,
+            isDirty: false,
             mtime: res.mtime,
-            version: 1,
+            version: ++tabVersionSeqRef.current,
             docVersion: 1,
           };
           setTabs((prev) => {
@@ -1492,7 +1588,12 @@ export default function App() {
             return [...filtered, newTab];
           });
           setActiveTabPath(absPath);
-          if (line) setJumpTarget({ line, seq: Date.now() });
+          if (line && line > 0) {
+            setPreviewModeByPath((prev) =>
+              prev[absPath] ? { ...prev, [absPath]: false } : prev
+            );
+            setJumpTarget({ path: absPath, line, endLine, col, seq: ++jumpSeqRef.current });
+          }
           setEditorFocusSeq((s) => s + 1);
           void ensureLspForFile(absPath, normalizedText, 1);
         } catch (textErr) {
@@ -1504,8 +1605,9 @@ export default function App() {
               name,
               content: "",
               savedContent: "",
+              isDirty: false,
               mtime: meta.mtime,
-              version: 1,
+              version: ++tabVersionSeqRef.current,
               docVersion: 1,
               isMediaTab: true,
               mediaKind: meta.kind,
@@ -1525,7 +1627,7 @@ export default function App() {
         showToast(String(err));
       }
     },
-    [showToast, ensureLspForFile, switchActiveProject]
+    [showToast, ensureLspForFile, switchActiveProject, getTabLiveContent]
   );
 
   const recordClosedTab = useCallback((tab: OpenTab, line?: number) => {
@@ -1634,8 +1736,9 @@ export default function App() {
   );
 
   const closeSavedTabs = useCallback(() => {
-    closeTabsWhere((t) => t.content === t.savedContent);
-  }, [closeTabsWhere]);
+    flushAllPendingEditorChanges();
+    closeTabsWhere((t) => !t.isDirty && getTabLiveContent(t) === t.savedContent);
+  }, [closeTabsWhere, getTabLiveContent]);
 
   const closeAllTabs = useCallback(() => {
     closeTabsWhere(() => true);
@@ -1794,49 +1897,75 @@ export default function App() {
   const activeTab = tabs.find((t) => t.path === activeTabPath) || null;
   const activeIsBinary = !activeTab || !!activeTab.isImageTab || !!activeTab.isMediaTab;
 
-  // Refresh Git gutter live (uses owning repo root + live buffer so undoing/rolling back clears markers immediately)
-  const activeTabContent =
-    activeTab && !activeTab.isImageTab && !activeTab.isMediaTab ? activeTab.content : undefined;
-
+  // Refresh Git gutter live using ref-backed buffer (zero App re-renders on keystroke)
   const gutterReqSeqRef = useRef(0);
+  const gutterTimerRef = useRef<number | null>(null);
   const refreshActiveGutter = useCallback(
-    async (liveContent?: string) => {
+    async (overridePath?: string, liveContent?: string) => {
+      const targetPath = overridePath ?? activeTabPathRef.current;
       const seq = ++gutterReqSeqRef.current;
-      if (!activeTabPath) {
-        setGitHunks([]);
+      if (!targetPath) {
+        setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
         return;
       }
-      const ownerRoot = projects.find((p) => isSubpathOf(activeTabPath, p)) || workspaceDir;
+      const tab = tabsRef.current.find((t) => t.path === targetPath);
+      if (!tab || tab.isImageTab || tab.isMediaTab) {
+        setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
+        return;
+      }
+      const ownerRoot =
+        projectsRef.current.find((p) => isSubpathOf(targetPath, p)) || workspaceDirRef.current;
       if (!ownerRoot) {
-        setGitHunks([]);
+        setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
         return;
       }
+      const text = liveContent ?? tabBuffersRef.current.get(targetPath) ?? tab.content;
       try {
-        const hunks = await gitFileGutter(ownerRoot, activeTabPath, liveContent);
-        if (seq !== gutterReqSeqRef.current) return;
-        setGitHunks(hunks);
+        const hunks = await gitFileGutter(ownerRoot, targetPath, text);
+        if (seq !== gutterReqSeqRef.current || activeTabPathRef.current !== targetPath) return;
+        setGitHunksState({ path: targetPath, hunks });
       } catch {
-        if (seq !== gutterReqSeqRef.current) return;
-        setGitHunks([]);
+        if (seq !== gutterReqSeqRef.current || activeTabPathRef.current !== targetPath) return;
+        setGitHunksState({ path: targetPath, hunks: EMPTY_HUNKS });
       }
     },
-    [projects, workspaceDir, activeTabPath]
+    []
+  );
+
+  const scheduleActiveGutterRefresh = useCallback(
+    (targetPath: string, liveContent?: string) => {
+      if (gutterTimerRef.current !== null) {
+        window.clearTimeout(gutterTimerRef.current);
+      }
+      gutterTimerRef.current = window.setTimeout(() => {
+        gutterTimerRef.current = null;
+        if (activeTabPathRef.current === targetPath) {
+          void refreshActiveGutter(targetPath, liveContent);
+        }
+      }, 180);
+    },
+    [refreshActiveGutter]
   );
 
   useEffect(() => {
     if (!activeTabPath || activeIsBinary) {
       gutterReqSeqRef.current += 1;
-      setGitHunks([]);
+      if (gutterTimerRef.current !== null) {
+        window.clearTimeout(gutterTimerRef.current);
+        gutterTimerRef.current = null;
+      }
+      setGitHunksState({ path: "", hunks: EMPTY_HUNKS });
       return;
     }
-    const timer = window.setTimeout(() => {
-      void refreshActiveGutter(activeTabContent);
-    }, 180);
+    scheduleActiveGutterRefresh(activeTabPath);
     return () => {
       gutterReqSeqRef.current += 1;
-      window.clearTimeout(timer);
+      if (gutterTimerRef.current !== null) {
+        window.clearTimeout(gutterTimerRef.current);
+        gutterTimerRef.current = null;
+      }
     };
-  }, [refreshActiveGutter, activeTabPath, activeIsBinary, activeTabContent, gitRefreshSeq]);
+  }, [scheduleActiveGutterRefresh, activeTabPath, activeIsBinary, gitRefreshSeq, projects, workspaceDir]);
 
   const refreshDeps = useCallback(async () => {
     setDepsLoading(true);
@@ -2081,15 +2210,51 @@ export default function App() {
         const oldPath = filePrompt.oldPath;
         const newPath = joinPath(filePrompt.targetDir, name);
         if (oldPath !== newPath) {
+          flushAllPendingEditorChanges();
           await renamePath(oldPath, newPath);
+          // Migrate live text buffers before pruning old paths
+          for (const [bufPath, bufText] of Array.from(tabBuffersRef.current.entries())) {
+            if (bufPath === oldPath) {
+              tabBuffersRef.current.set(newPath, bufText);
+            } else if (isSubpathOf(bufPath, oldPath)) {
+              tabBuffersRef.current.set(`${newPath}${bufPath.slice(oldPath.length)}`, bufText);
+            }
+          }
+          setPreviewModeByPath((prev) => {
+            let changed = false;
+            const next: Record<string, boolean> = { ...prev };
+            for (const [p, on] of Object.entries(prev)) {
+              if (p === oldPath) {
+                next[newPath] = on;
+                changed = true;
+              } else if (isSubpathOf(p, oldPath)) {
+                next[`${newPath}${p.slice(oldPath.length)}`] = on;
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
           setTabs((prev) =>
             prev.map((t) => {
               if (t.path === oldPath) {
-                return { ...t, path: newPath, name: pathBasename(newPath) || name };
+                const live = tabBuffersRef.current.get(newPath) ?? t.content;
+                return {
+                  ...t,
+                  path: newPath,
+                  name: pathBasename(newPath) || name,
+                  content: live,
+                  version: ++tabVersionSeqRef.current,
+                };
               }
               if (isSubpathOf(t.path, oldPath)) {
                 const updated = `${newPath}${t.path.slice(oldPath.length)}`;
-                return { ...t, path: updated };
+                const live = tabBuffersRef.current.get(updated) ?? t.content;
+                return {
+                  ...t,
+                  path: updated,
+                  content: live,
+                  version: ++tabVersionSeqRef.current,
+                };
               }
               return t;
             })
@@ -2099,6 +2264,11 @@ export default function App() {
             setActiveTabPath(newPath);
           } else if (activeTabPath && isSubpathOf(activeTabPath, oldPath)) {
             setActiveTabPath(`${newPath}${activeTabPath.slice(oldPath.length)}`);
+          }
+          if (splitTabPath === oldPath) {
+            setSplitTabPath(newPath);
+          } else if (splitTabPath && isSubpathOf(splitTabPath, oldPath)) {
+            setSplitTabPath(`${newPath}${splitTabPath.slice(oldPath.length)}`);
           }
           setTreeRefreshSeq((n) => n + 1);
           setFilesRefreshSeq((n) => n + 1);
@@ -2133,8 +2303,8 @@ export default function App() {
 
   useEffect(() => {
     if (!activeTab || activeTab.isImageTab || activeTab.isMediaTab) return;
-    void ensureLspForFile(activeTab.path, activeTab.content, activeTab.docVersion);
-  }, [activeTab?.path, activeTab?.isImageTab, activeTab?.isMediaTab, lspServers, ensureLspForFile]);
+    void ensureLspForFile(activeTab.path, getTabLiveContent(activeTab), activeTab.docVersion);
+  }, [activeTab?.path, activeTab?.isImageTab, activeTab?.isMediaTab, lspServers, ensureLspForFile, getTabLiveContent]);
 
   // Persist open tabs, active tab, and split tab so reopening the IDE restores the exact session
   useEffect(() => {
@@ -2172,7 +2342,7 @@ export default function App() {
             content: "",
             savedContent: "",
             mtime: meta.mtime,
-            version: 1,
+            version: ++tabVersionSeqRef.current,
             docVersion: 1,
             isImageTab: true,
             imageMimeType: inferImageMimeType(absPath, meta.mimeType),
@@ -2187,7 +2357,7 @@ export default function App() {
             content: "",
             savedContent: "",
             mtime: meta.mtime,
-            version: 1,
+            version: ++tabVersionSeqRef.current,
             docVersion: 1,
             isMediaTab: true,
             mediaKind: meta.kind,
@@ -2199,13 +2369,15 @@ export default function App() {
           const res = await readFileText(absPath);
           const normalizedText = res.content.replace(/\r\n/g, "\n");
           docVersionsRef.current.set(absPath, 1);
+          tabBuffersRef.current.set(absPath, normalizedText);
           return {
             path: absPath,
             name,
             content: normalizedText,
             savedContent: normalizedText,
+            isDirty: false,
             mtime: res.mtime,
-            version: 1,
+            version: ++tabVersionSeqRef.current,
             docVersion: 1,
           };
         } catch (textErr) {
@@ -2217,7 +2389,7 @@ export default function App() {
               content: "",
               savedContent: "",
               mtime: meta.mtime,
-              version: 1,
+              version: ++tabVersionSeqRef.current,
               docVersion: 1,
               isMediaTab: true,
               mediaKind: meta.kind,
@@ -2458,11 +2630,13 @@ export default function App() {
       name,
       content: "",
       savedContent: "",
+      isDirty: false,
       mtime: 0,
-      version: 1,
+      version: ++tabVersionSeqRef.current,
       docVersion: 1,
       isUntitled: true,
     };
+    tabBuffersRef.current.set(virtualPath, "");
     setTabs((prev) => [...prev, draftTab]);
     setActiveTabPath(virtualPath);
     setDiffView(null);
@@ -2471,6 +2645,7 @@ export default function App() {
 
   const saveTabByPath = useCallback(
     async (targetPath: string, silent = false) => {
+      flushAllPendingEditorChanges();
       const tab = tabsRef.current.find((t) => t.path === targetPath);
       if (!tab || tab.isImageTab || tab.isMediaTab) return;
       if (tab.isUntitled) {
@@ -2481,7 +2656,7 @@ export default function App() {
         const chosenPath = await pickSaveFilePath(defaultSavePath);
         if (!chosenPath) return;
 
-        const contentSnapshot = tab.content;
+        const contentSnapshot = getTabLiveContent(tab);
         const cfg = extraSettingsRef.current;
         let formatted = contentSnapshot;
         if (formatted.length > 0) {
@@ -2502,6 +2677,17 @@ export default function App() {
           const newMtime = await writeFileText(chosenPath, formatted);
           lastInternalSaveRef.current = { path: chosenPath, at: Date.now() };
           const newName = pathBasename(chosenPath) || tab.name;
+          const latestBuf = tabBuffersRef.current.get(tab.path) ?? contentSnapshot;
+          const nextBuf = didFormat && latestBuf === contentSnapshot ? formatted : latestBuf;
+          tabBuffersRef.current.delete(tab.path);
+          tabBuffersRef.current.set(chosenPath, nextBuf);
+          const editorsVisible =
+            !diffViewRef.current &&
+            !showingFindResultsRef.current &&
+            !(activeTabPathRef.current && previewModeByPathRef.current[activeTabPathRef.current]);
+          const isActivePrimary = editorsVisible && activeTabPathRef.current === tab.path;
+          const isActiveSplit = editorsVisible && splitTabPathRef.current === tab.path;
+          const isDisplayed = isActivePrimary || isActiveSplit;
           setTabs((prev) => {
             const withoutDup = prev.filter(
               (t) => t.path === tab.path || !isSamePath(t.path, chosenPath)
@@ -2513,11 +2699,16 @@ export default function App() {
                     path: chosenPath,
                     name: newName,
                     isUntitled: false,
-                    content: didFormat && t.content === contentSnapshot ? formatted : t.content,
+                    content: nextBuf,
                     savedContent:
-                      t.content === contentSnapshot || t.content === formatted
+                      latestBuf === contentSnapshot || latestBuf === formatted
                         ? formatted
                         : t.savedContent,
+                    isDirty: nextBuf !== formatted,
+                    version:
+                      didFormat && !isDisplayed && latestBuf === contentSnapshot
+                        ? ++tabVersionSeqRef.current
+                        : t.version,
                     mtime: newMtime,
                   }
                 : t
@@ -2525,11 +2716,14 @@ export default function App() {
           });
           if (activeTabPathRef.current === tab.path) {
             setActiveTabPath(chosenPath);
+            if (isActivePrimary && didFormat && latestBuf === contentSnapshot) {
+              setContentSyncSeq((n) => n + 1);
+            }
+          }
+          if (isActiveSplit && didFormat && latestBuf === contentSnapshot) {
+            setSplitContentSyncSeq((n) => n + 1);
           }
           setSplitTabPath((cur) => (cur === tab.path ? chosenPath : cur));
-          if (didFormat) {
-            setContentSyncSeq((n) => n + 1);
-          }
           showToast(`Saved ${newName}`);
           setTreeRefreshSeq((n) => n + 1);
           setGitRefreshSeq((n) => n + 1);
@@ -2538,8 +2732,8 @@ export default function App() {
         }
         return;
       }
-      if (tab.content === tab.savedContent) return;
-      const contentSnapshot = tab.content;
+      const contentSnapshot = getTabLiveContent(tab);
+      if (contentSnapshot === tab.savedContent) return;
       const cfg = extraSettingsRef.current;
       let formatted = contentSnapshot;
       if (formatted.length > 0) {
@@ -2559,23 +2753,39 @@ export default function App() {
         lastInternalSaveRef.current = { path: tab.path, at: Date.now() };
         const newMtime = await writeFileText(tab.path, formatted);
         lastInternalSaveRef.current = { path: tab.path, at: Date.now() };
+        const latestBuf = tabBuffersRef.current.get(tab.path) ?? contentSnapshot;
+        const nextBuf = didFormat && latestBuf === contentSnapshot ? formatted : latestBuf;
+        tabBuffersRef.current.set(tab.path, nextBuf);
+        const editorsVisible =
+          !diffViewRef.current &&
+          !showingFindResultsRef.current &&
+          !(activeTabPathRef.current && previewModeByPathRef.current[activeTabPathRef.current]);
+        const isActivePrimary = editorsVisible && activeTabPathRef.current === tab.path;
+        const isActiveSplit = editorsVisible && splitTabPathRef.current === tab.path;
+        const isDisplayed = isActivePrimary || isActiveSplit;
         setTabs((prev) =>
           prev.map((t) =>
             t.path === tab.path
               ? {
                   ...t,
-                  content: didFormat && t.content === contentSnapshot ? formatted : t.content,
+                  content: nextBuf,
                   savedContent:
-                    t.content === contentSnapshot || t.content === formatted
+                    latestBuf === contentSnapshot || latestBuf === formatted
                       ? formatted
                       : t.savedContent,
+                  isDirty: nextBuf !== formatted,
+                  version:
+                    didFormat && !isDisplayed && latestBuf === contentSnapshot
+                      ? ++tabVersionSeqRef.current
+                      : t.version,
                   mtime: newMtime,
                 }
               : t
           )
         );
-        if (didFormat) {
-          setContentSyncSeq((n) => n + 1);
+        if (didFormat && latestBuf === contentSnapshot) {
+          if (isActivePrimary) setContentSyncSeq((n) => n + 1);
+          if (isActiveSplit) setSplitContentSyncSeq((n) => n + 1);
         }
         if (!silent) showToast(`Saved ${tab.name}`);
         setGitRefreshSeq((n) => n + 1);
@@ -2594,7 +2804,7 @@ export default function App() {
         if (!silent) showToast(String(err));
       }
     },
-    [showToast, reloadUserSettingsFile]
+    [showToast, reloadUserSettingsFile, getTabLiveContent]
   );
 
   const saveActiveFile = useCallback(async () => {
@@ -2617,48 +2827,84 @@ export default function App() {
     return () => window.removeEventListener("blur", onWindowBlur);
   }, [autoSaveActiveFile]);
 
-  const handleTabContentChange = useCallback((targetPath: string, nextContent: string) => {
-    const nextDocVersion = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
-    docVersionsRef.current.set(targetPath, nextDocVersion);
+  const handleTabContentChange = useCallback(
+    (targetPath: string, nextContent: string, sourcePane?: "primary" | "split") => {
+      // Ignore late flushes from tabs that were just closed so closed buffers/LSP timers never leak
+      const curTab = tabsRef.current.find((t) => t.path === targetPath);
+      if (!curTab) return;
 
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.path === targetPath
-          ? { ...t, content: nextContent, docVersion: nextDocVersion }
-          : t
-      )
-    );
+      const nextDocVersion = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
+      docVersionsRef.current.set(targetPath, nextDocVersion);
+      tabBuffersRef.current.set(targetPath, nextContent);
 
-    const lspLang = detectLspLanguage(targetPath);
-    if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
-      const prevTimer = lspChangeTimersRef.current.get(targetPath);
-      if (prevTimer !== undefined) {
-        window.clearTimeout(prevTimer);
+      // Keep same-file split pane synchronized live
+      if (sourcePane === "primary" && splitTabPathRef.current === targetPath) {
+        setSplitContentSyncSeq((n) => n + 1);
+      } else if (sourcePane === "split" && activeTabPathRef.current === targetPath) {
+        setContentSyncSeq((n) => n + 1);
       }
-      const pathSnapshot = targetPath;
-      const verSnapshot = nextDocVersion;
-      const serverKey = lspLang.serverKey;
-      const timerId = window.setTimeout(() => {
-        lspChangeTimersRef.current.delete(pathSnapshot);
-        void lspDidChange(serverKey, pathSnapshot, nextContent, verSnapshot);
-      }, 220);
-      lspChangeTimersRef.current.set(pathSnapshot, timerId);
-    }
-  }, []);
+
+      // Only trigger a React state update when dirty state flips or when Preview is active for this file
+      const nextDirty = nextContent !== curTab.savedContent;
+      const prevDirty = Boolean(curTab.isDirty);
+      const isPreviewOpen = Boolean(previewModeByPathRef.current[targetPath]);
+      if (nextDirty !== prevDirty || isPreviewOpen) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.path === targetPath
+              ? {
+                  ...t,
+                  ...(isPreviewOpen ? { content: nextContent } : {}),
+                  isDirty: nextDirty,
+                  docVersion: nextDocVersion,
+                }
+              : t
+          )
+        );
+      }
+
+      if (activeTabPathRef.current === targetPath) {
+        scheduleActiveGutterRefresh(targetPath, nextContent);
+      }
+
+      const lspLang = detectLspLanguage(targetPath);
+      if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
+        const prevTimer = lspChangeTimersRef.current.get(targetPath);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
+        const pathSnapshot = targetPath;
+        const verSnapshot = nextDocVersion;
+        const serverKey = lspLang.serverKey;
+        const languageId = lspLang.languageId;
+        const timerId = window.setTimeout(() => {
+          lspChangeTimersRef.current.delete(pathSnapshot);
+          if (!lspOpenedRef.current.has(pathSnapshot)) {
+            lspOpenedRef.current.add(pathSnapshot);
+            void lspDidOpen(serverKey, pathSnapshot, languageId, nextContent, verSnapshot);
+          } else {
+            void lspDidChange(serverKey, pathSnapshot, nextContent, verSnapshot);
+          }
+        }, 220);
+        lspChangeTimersRef.current.set(pathSnapshot, timerId);
+      }
+    },
+    [scheduleActiveGutterRefresh]
+  );
 
   const handleEditorChange = useCallback(
-    (nextContent: string) => {
-      const curPath = activeTabPathRef.current;
+    (nextContent: string, targetFilePath?: string) => {
+      const curPath = targetFilePath ?? activeTabPathRef.current;
       if (!curPath) return;
-      handleTabContentChange(curPath, nextContent);
+      handleTabContentChange(curPath, nextContent, "primary");
     },
     [handleTabContentChange]
   );
 
   const handleSplitEditorChange = useCallback(
-    (nextVal: string) => {
-      const p = splitTabPathRef.current;
-      if (p) handleTabContentChange(p, nextVal);
+    (nextVal: string, targetFilePath?: string) => {
+      const p = targetFilePath ?? splitTabPathRef.current;
+      if (p) handleTabContentChange(p, nextVal, "split");
     },
     [handleTabContentChange]
   );
@@ -2877,7 +3123,7 @@ export default function App() {
       const startX = e.clientX;
       const startY = e.clientY;
       const pointerOffsetX = startX - startRect.left;
-      const isDirty = tab.content !== tab.savedContent;
+      const isDirty = Boolean(tab.isDirty);
 
       let isDragging = false;
       let latestClientX = startX;
@@ -3058,7 +3304,10 @@ export default function App() {
           void refreshAccountQuotaRef.current();
         }
         if (workspaceDirRef.current) {
-          setTreeRefreshSeq((n) => n + 1);
+          // Avoid redundant FileTree reloads on window focus when the OS watcher already tracks changes live
+          if (forceReload || !opts?.fromFocus || !watcherActiveRef.current) {
+            setTreeRefreshSeq((n) => n + 1);
+          }
           setGitRefreshSeq((n) => n + 1);
           const filesCooldown = watcherActiveRef.current ? 60_000 : 15_000;
           if (!opts?.fromFocus || now - lastFilesRefreshAtRef.current >= filesCooldown) {
@@ -3067,6 +3316,7 @@ export default function App() {
         }
       }
 
+      flushAllPendingEditorChanges();
       const rawSnapshotTabs = tabsRef.current;
       const snapshotTabs =
         opts?.onlyPaths && opts.onlyPaths.length > 0
@@ -3082,7 +3332,8 @@ export default function App() {
       await Promise.all(
         snapshotTabs.map(async (tab) => {
           if (tab.isUntitled) return;
-          const isDirty = tab.content !== tab.savedContent;
+          const liveContent = getTabLiveContent(tab);
+          const isDirty = Boolean(tab.isDirty) || liveContent !== tab.savedContent;
           if (isDirty && !forceReload) return;
           try {
             const mtime = await getFileMtime(tab.path);
@@ -3093,7 +3344,7 @@ export default function App() {
                   imageMimeType: inferImageMimeType(tab.path, freshMeta.mimeType),
                   imageSizeBytes: freshMeta.sizeBytes,
                   mtime: freshMeta.mtime,
-                  version: tab.version + 1,
+                  version: ++tabVersionSeqRef.current,
                 });
                 return;
               }
@@ -3104,13 +3355,13 @@ export default function App() {
                   mediaMimeType: freshMeta.mimeType,
                   mediaSizeBytes: freshMeta.sizeBytes,
                   mtime: freshMeta.mtime,
-                  version: tab.version + 1,
+                  version: ++tabVersionSeqRef.current,
                 });
                 return;
               }
               const fresh = await readFileText(tab.path);
               const normalizedFresh = fresh.content.replace(/\r\n/g, "\n");
-              if (normalizedFresh === tab.content && normalizedFresh === tab.savedContent) {
+              if (normalizedFresh === liveContent && normalizedFresh === tab.savedContent) {
                 if (mtime !== tab.mtime) {
                   updates.set(tab.path, { mtime: fresh.mtime });
                 }
@@ -3127,8 +3378,9 @@ export default function App() {
               updates.set(tab.path, {
                 content: normalizedFresh,
                 savedContent: normalizedFresh,
+                isDirty: false,
                 mtime: fresh.mtime,
-                version: tab.version + 1,
+                version: ++tabVersionSeqRef.current,
               });
             }
           } catch {
@@ -3139,7 +3391,10 @@ export default function App() {
 
       if (updates.size === 0) return;
 
+      flushAllPendingEditorChanges();
       const currentTabs = tabsRef.current;
+      const isCurDirty = (t: OpenTab) =>
+        Boolean(t.isDirty) || getTabLiveContent(t) !== t.savedContent;
       const lspToSend: Array<{
         serverKey: string;
         path: string;
@@ -3150,7 +3405,7 @@ export default function App() {
       for (const note of lspNotifications) {
         const cur = currentTabs.find((t) => t.path === note.path);
         if (!cur) continue;
-        if (!forceReload && cur.content !== cur.savedContent) continue;
+        if (!forceReload && isCurDirty(cur)) continue;
         const nextDocVer = (docVersionsRef.current.get(note.path) ?? cur.docVersion) + 1;
         docVersionsRef.current.set(note.path, nextDocVer);
         const existingPatch = updates.get(note.path);
@@ -3161,12 +3416,15 @@ export default function App() {
       }
 
       for (const [path, patch] of updates.entries()) {
-        if (patch.content !== undefined && patch.docVersion === undefined) {
+        if (patch.content !== undefined) {
           const cur = currentTabs.find((t) => t.path === path);
-          if (cur && (forceReload || cur.content === cur.savedContent)) {
-            const nextDocVer = (docVersionsRef.current.get(path) ?? cur.docVersion) + 1;
-            docVersionsRef.current.set(path, nextDocVer);
-            patch.docVersion = nextDocVer;
+          if (cur && (forceReload || !isCurDirty(cur))) {
+            tabBuffersRef.current.set(path, patch.content);
+            if (patch.docVersion === undefined) {
+              const nextDocVer = (docVersionsRef.current.get(path) ?? cur.docVersion) + 1;
+              docVersionsRef.current.set(path, nextDocVer);
+              patch.docVersion = nextDocVer;
+            }
           }
         }
       }
@@ -3175,7 +3433,7 @@ export default function App() {
         prev.map((t) => {
           const patch = updates.get(t.path);
           if (!patch) return t;
-          if (!forceReload && t.content !== t.savedContent) return t;
+          if (!forceReload && isCurDirty(t)) return t;
           return { ...t, ...patch };
         })
       );
@@ -3184,7 +3442,7 @@ export default function App() {
         void lspDidChange(note.serverKey, note.path, note.content, note.docVersion);
       }
     },
-    []
+    [getTabLiveContent]
   );
 
   const handleGitMutated = useCallback(
@@ -3353,23 +3611,26 @@ export default function App() {
   );
 
   const navigateWithHistory = useCallback(
-    (targetPath: string, targetLine?: number) => {
+    (targetPath: string, targetLine?: number, targetEndLine?: number, targetCol?: number) => {
       const curPath = activeTabPathRef.current;
       if (curPath) {
         navBackRef.current.push({ path: curPath, line: cursorInfoRef.current.line });
         if (navBackRef.current.length > 50) navBackRef.current.shift();
         navForwardRef.current = [];
       }
-      void openFile(targetPath, targetLine);
+      void openFile(targetPath, targetLine, undefined, false, targetEndLine, targetCol);
     },
     [openFile]
   );
 
   const navigateWithHistoryRef = useRef(navigateWithHistory);
   navigateWithHistoryRef.current = navigateWithHistory;
-  const stableOpenFileFromAgent = useCallback((p: string, line?: number) => {
-    navigateWithHistoryRef.current(p, line);
-  }, []);
+  const stableOpenFileFromAgent = useCallback(
+    (p: string, line?: number, endLine?: number, col?: number) => {
+      navigateWithHistoryRef.current(p, line, endLine, col);
+    },
+    []
+  );
   const handleCloseQuickOpen = useCallback(() => {
     setQuickOpenVisible(false);
     setEditorFocusSeq((s) => s + 1);
@@ -4099,11 +4360,13 @@ export default function App() {
             ? `Open Markdown Preview (${activeTab.name})`
             : `Open Table Preview (${activeTab.name})`,
         keywords: "markdown csv table preview",
-        action: () =>
+        action: () => {
+          flushAllPendingEditorChanges();
           setPreviewModeByPath((prev) => ({
             ...prev,
             [activeTab.path]: !prev[activeTab.path],
-          })),
+          }));
+        },
       });
     }
 
@@ -4247,7 +4510,7 @@ export default function App() {
         />
 
         <div className="topbar-right">
-          {activeTab && activeTab.content !== activeTab.savedContent && (
+          {activeTab && activeTab.isDirty && (
             <button className="topbar-btn accent" onClick={saveActiveFile} title={`Save (${MOD_LABEL}+S)`}>
               <Save size={13} />
               <span>Save</span>
@@ -4681,7 +4944,7 @@ export default function App() {
                 </div>
               )}
               {tabs.map((tab) => {
-                const isDirty = tab.content !== tab.savedContent;
+                const isDirty = Boolean(tab.isDirty);
                 const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
                 const tabGitStatus = gitFileMap[tab.path];
                 const isDragging = tabDragGhost?.path === tab.path;
@@ -4757,12 +5020,13 @@ export default function App() {
                   <button
                     type="button"
                     className={`tabbar-action-btn ${activePreviewOn ? "active" : ""}`}
-                    onClick={() =>
+                    onClick={() => {
+                      flushAllPendingEditorChanges();
                       setPreviewModeByPath((prev) => ({
                         ...prev,
                         [activeTab.path]: !prev[activeTab.path],
-                      }))
-                    }
+                      }));
+                    }}
                     title={
                       activePreviewOn
                         ? "Quay lại chế độ mã nguồn"
@@ -4881,21 +5145,27 @@ export default function App() {
                 <div className="doc-preview-pane">
                   <div className="doc-preview-inner">
                     <ChatMarkdown
-                      text={activeTab.content}
-                      workspaceDir={workspaceDir}
+                      text={getTabLiveContent(activeTab)}
+                      workspaceDir={
+                        projects.find((p) => isSubpathOf(activeTab.path, p)) || workspaceDir
+                      }
+                      openProjects={projects}
                       onOpenFile={stableOpenFileFromAgent}
                     />
                   </div>
                 </div>
               ) : activePreviewOn && activeIsCsv ? (
-                <CsvViewer content={activeTab.content} fileName={activeTab.name} />
+                <CsvViewer content={getTabLiveContent(activeTab)} fileName={activeTab.name} />
               ) : (
                 <div className={`editor-split-wrap ${splitTab ? "split" : ""}`}>
                   <div className="editor-split-pane">
                     <EditorPane
-                      workspaceDir={workspaceDir}
+                      paneId="primary"
+                      workspaceDir={
+                        projects.find((p) => isSubpathOf(activeTab.path, p)) || workspaceDir
+                      }
                       filePath={activeTab.path}
-                      content={activeTab.content}
+                      content={getTabLiveContent(activeTab)}
                       version={activeTab.version}
                       contentSyncSeq={contentSyncSeq}
                       themeName={themeName}
@@ -4912,7 +5182,9 @@ export default function App() {
                       jumpTarget={jumpTarget}
                       focusSeq={editorFocusSeq}
                       searchHighlight={activeSearchHighlight}
-                      gitHunks={gitHunks}
+                      gitHunks={
+                        gitHunksState.path === activeTab.path ? gitHunksState.hunks : EMPTY_HUNKS
+                      }
                       diagnostics={activeDiagnostics}
                       lspReady={activeLspState?.status === "ready"}
                       onChange={handleEditorChange}
@@ -4922,6 +5194,8 @@ export default function App() {
                       onInlineAgentPrompt={handleInlineAgentPrompt}
                       onNavigateToLocation={stableOpenFileFromAgent}
                       onShowDefinitions={handleShowDefinitions}
+                      onFlushLsp={flushLspForFile}
+                      onConsumeJumpTarget={handleConsumeJumpTarget}
                       onNotify={showToast}
                       onClearSearchHighlight={handleClearSearchHighlight}
                       onSendToChat={handleEditorSendToChat}
@@ -4958,10 +5232,14 @@ export default function App() {
                       </div>
                       <div className="split-pane-body">
                         <EditorPane
-                          workspaceDir={workspaceDir}
+                          paneId="split"
+                          workspaceDir={
+                            projects.find((p) => isSubpathOf(splitTab.path, p)) || workspaceDir
+                          }
                           filePath={splitTab.path}
-                          content={splitTab.content}
+                          content={getTabLiveContent(splitTab)}
                           version={splitTab.version}
+                          contentSyncSeq={splitContentSyncSeq}
                           themeName={themeName}
                           themeRevision={packagesRevision}
                           fontSize={fontSize}
@@ -4975,7 +5253,9 @@ export default function App() {
                           autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
                           jumpTarget={null}
                           searchHighlight={activeSearchHighlight}
-                          gitHunks={EMPTY_HUNKS}
+                          gitHunks={
+                            gitHunksState.path === splitTab.path ? gitHunksState.hunks : EMPTY_HUNKS
+                          }
                           diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
                           lspReady={false}
                           onChange={handleSplitEditorChange}
@@ -4985,6 +5265,7 @@ export default function App() {
                           onInlineAgentPrompt={handleInlineAgentPrompt}
                           onNavigateToLocation={stableOpenFileFromAgent}
                           onShowDefinitions={handleShowDefinitions}
+                          onFlushLsp={flushLspForFile}
                           onNotify={showToast}
                           onSendToChat={handleEditorSendToChat}
                           onFindInProject={handleEditorFindInProject}
@@ -5056,6 +5337,7 @@ export default function App() {
           <ErrorBoundary name="Agent">
             <AgentPanel
               workspaceDir={agentWorkspaceDir}
+              activeProjectDir={workspaceDir}
               openProjects={projects}
               provider={agentProvider}
               isVisible={showRight}
@@ -5655,7 +5937,7 @@ export default function App() {
         const hasOthers = tabs.length > 1;
         const hasLeft = targetIdx > 0;
         const hasRight = targetIdx < tabs.length - 1;
-        const hasSaved = tabs.some((t) => t.content === t.savedContent);
+        const hasSaved = tabs.some((t) => !t.isDirty);
         const ownerRoot =
           projects.find((p) => isSubpathOf(targetTab.path, p)) || workspaceDir || "";
         const relPath = ownerRoot ? relativePathFrom(targetTab.path, ownerRoot) : targetTab.path;

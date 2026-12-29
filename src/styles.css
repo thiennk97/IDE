@@ -2684,6 +2684,31 @@ body,
   border: 1px solid var(--border-light);
   font-size: 11px;
   color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.msg-attachment-pill.clickable {
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.msg-attachment-pill.clickable:hover {
+  border-color: var(--accent-strong);
+  background: rgba(255, 138, 76, 0.14);
+  color: var(--text);
+}
+
+.attached-chip.clickable {
+  cursor: pointer;
+}
+
+.attached-chip.clickable:hover {
+  border-color: var(--accent-strong);
+}
+
+.chat-bubble.user .user-ref-pill {
+  vertical-align: middle;
+  margin: 0 2px;
 }
 
 .composer-card {
@@ -2793,7 +2818,27 @@ body,
 .model-picker-wrap {
   position: relative;
   min-width: 0;
-  max-width: 230px;
+  max-width: 210px;
+}
+
+.project-picker-wrap {
+  position: relative;
+  min-width: 0;
+  max-width: 150px;
+}
+
+.project-popover {
+  width: 240px;
+}
+
+.project-popover-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+.project-browse-opt {
+  color: var(--text-muted);
 }
 
 .model-picker-btn {

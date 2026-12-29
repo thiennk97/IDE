@@ -456,7 +456,7 @@ export const lspHover = (language: string, path: string, line: number, character
   invoke<string | null>("lsp_hover", { language, path, line, character });
 
 export const lspDefinition = (language: string, path: string, line: number, character: number) =>
-  invoke<LspLocation | null>("lsp_definition", { language, path, line, character });
+  invoke<LspLocation[]>("lsp_definition", { language, path, line, character });
 
 export const lspCompletion = (language: string, path: string, line: number, character: number) =>
   invoke<LspCompletionItem[]>("lsp_completion", { language, path, line, character });

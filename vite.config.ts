@@ -39,20 +39,40 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes("aFileIconData.json")) {
+          const normId = id.replace(/\\/g, "/");
+          if (normId.includes("aFileIconData.json")) {
             return "data-file-icons";
           }
-          if (id.includes("node_modules")) {
-            if (id.includes("@codemirror") || id.includes("@lezer") || id.includes("codemirror")) {
+          if (normId.includes("node_modules")) {
+            // Keep language grammars, legacy modes & Lezer language parsers split into on-demand async chunks
+            if (
+              normId.includes("@codemirror/lang-") ||
+              normId.includes("@codemirror/legacy-modes") ||
+              (normId.includes("@lezer/") &&
+                !normId.includes("@lezer/common") &&
+                !normId.includes("@lezer/highlight") &&
+                !normId.includes("@lezer/lr"))
+            ) {
+              return undefined;
+            }
+            if (
+              normId.includes("@codemirror") ||
+              normId.includes("@lezer") ||
+              normId.includes("codemirror")
+            ) {
               return "vendor-codemirror";
             }
-            if (id.includes("@xterm")) {
+            if (normId.includes("@xterm")) {
               return "vendor-xterm";
             }
-            if (id.includes("lucide-react")) {
+            if (normId.includes("lucide-react")) {
               return "vendor-icons";
             }
-            if (id.includes("react-dom") || id.includes("react/") || id.includes("scheduler")) {
+            if (
+              normId.includes("react-dom") ||
+              normId.includes("react/") ||
+              normId.includes("scheduler")
+            ) {
               return "vendor-react";
             }
           }

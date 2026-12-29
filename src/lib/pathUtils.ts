@@ -134,3 +134,49 @@ export function commonAncestorDir(paths: string[]): string {
   if (common.length === 1 && /^[a-zA-Z]:$/.test(common[0])) return cleaned[0];
   return common.join(sep);
 }
+
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  "dockerfile",
+  "makefile",
+  "gemfile",
+  "rakefile",
+  "procfile",
+  "capfile",
+  "podfile",
+  "vagrantfile",
+  "brewfile",
+  "cmakelists.txt",
+]);
+
+export function isLikelyFileRef(rawPath: string, hasLineRange: boolean): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed !== rawPath || /[\r\n,]/.test(trimmed)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || /^(mailto|data):/i.test(trimmed)) return false;
+  if (hasLineRange) return true;
+  if (trimmed.startsWith("/") || trimmed.startsWith("~/") || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return true;
+  }
+  if (trimmed.includes("/") || trimmed.includes("\\")) return true;
+  if (KNOWN_EXTENSIONLESS_FILES.has(trimmed.toLowerCase())) return true;
+  return /^[^\s]+\.[a-z0-9]{1,10}$/i.test(trimmed);
+}
+
+export function resolveFileRefPath(
+  rawPath: string,
+  workspaceDir: string,
+  openProjects?: string[]
+): string {
+  if (isAbsolutePath(rawPath) || rawPath.startsWith("~/")) {
+    return rawPath;
+  }
+  if (openProjects && openProjects.length > 0) {
+    const segMatch = rawPath.match(/^([^\\/]+)[\\/](.+)$/);
+    if (segMatch) {
+      const matchedProj = openProjects.find((proj) => pathBasename(proj) === segMatch[1]);
+      if (matchedProj) {
+        return joinPath(matchedProj, segMatch[2]);
+      }
+    }
+  }
+  return workspaceDir ? joinPath(workspaceDir, rawPath) : rawPath;
+}

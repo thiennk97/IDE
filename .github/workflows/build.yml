@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Sửa triệt để lỗi đứng cứng vi/vim/git commit --amend trong Terminal (fix bug Vite minify @xterm/xterm v6 requestMode + fallback EDITOR=vim), đặt giao diện Modern làm mặc định & bỏ viền trái dày trên cây thư mục, sửa toàn bộ chữ trắng trên nền sáng của theme Daylight, tự nhớ & khôi phục các tab đang mở kèm tự xổ cây thư mục khi mở lại app, click chuột trái vào tab header luôn cuộn đúng tới file ở Sidebar trái, gom gọn tab Settings Chung thành 5 cụm đóng/mở kèm cỡ chữ Terminal (10–22px), đặt cỡ chữ thư mục mặc định 11px và tối ưu mở Settings mượt hết lag."
+          BODY="MatchBoxIDE ${TAG} — Tối ưu hiệu năng toàn diện (gõ code 0 re-render App, chuyển tab 0ms với RAM EditorState cache & tái sử dụng EditorView, lazy-load ngữ pháp CodeMirror theo nhu cầu, highlight tìm kiếm theo viewport, chống nháy cây thư mục, tính Git gutter thuần bộ nhớ với Myers diff + cache baseline và tối ưu Rust release LTO), nâng cấp Go-to-Definition chuẩn xác (đồng bộ live buffer sang LSP trước khi nhảy, hỗ trợ đa định nghĩa, ưu tiên mã nguồn hơn .d.ts/node_modules/test), nâng cấp Agent Chat (lưu nháp độc lập từng thread, chọn Project Focus riêng cho từng thread, click mở file & bôi đen khoảng dòng trực tiếp từ chip/file pill @[path:L10-L20])."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

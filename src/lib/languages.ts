@@ -1,31 +1,8 @@
 import { type Extension } from "@codemirror/state";
-import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, StreamLanguage, syntaxHighlighting, type StreamParser } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
 import type { ParsedCustomTheme } from "./customThemes";
 import { EditorView } from "@codemirror/view";
-import { javascript } from "@codemirror/lang-javascript";
-import { html } from "@codemirror/lang-html";
-import { css } from "@codemirror/lang-css";
-import { sass } from "@codemirror/lang-sass";
-import { vue } from "@codemirror/lang-vue";
-import { json } from "@codemirror/lang-json";
-import { markdown } from "@codemirror/lang-markdown";
-import { python } from "@codemirror/lang-python";
-import { rust } from "@codemirror/lang-rust";
-import { sql } from "@codemirror/lang-sql";
-import { yaml } from "@codemirror/lang-yaml";
-import { ruby } from "@codemirror/legacy-modes/mode/ruby";
-import { shell } from "@codemirror/legacy-modes/mode/shell";
-import { go } from "@codemirror/legacy-modes/mode/go";
-import { swift } from "@codemirror/legacy-modes/mode/swift";
-import { c, cpp, csharp, java, kotlin, objectiveC } from "@codemirror/legacy-modes/mode/clike";
-import { dockerFile } from "@codemirror/legacy-modes/mode/dockerfile";
-import { toml } from "@codemirror/legacy-modes/mode/toml";
-import { diff } from "@codemirror/legacy-modes/mode/diff";
-import { xml } from "@codemirror/legacy-modes/mode/xml";
-import { nginx } from "@codemirror/legacy-modes/mode/nginx";
-import { lua } from "@codemirror/legacy-modes/mode/lua";
-import { perl } from "@codemirror/legacy-modes/mode/perl";
 
 export type BuiltinThemeName =
   | "daylight"
@@ -114,7 +91,9 @@ export function detectLspLanguage(filePath: string): LspLanguageInfo | null {
     return { serverKey: "ruby", languageId: "ruby" };
   }
   if (lower.endsWith(".tsx")) return { serverKey: "typescript", languageId: "typescriptreact" };
-  if (lower.endsWith(".ts")) return { serverKey: "typescript", languageId: "typescript" };
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) {
+    return { serverKey: "typescript", languageId: "typescript" };
+  }
   if (lower.endsWith(".jsx")) return { serverKey: "typescript", languageId: "javascriptreact" };
   if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
     return { serverKey: "typescript", languageId: "javascript" };
@@ -122,191 +101,187 @@ export function detectLspLanguage(filePath: string): LspLanguageInfo | null {
   return null;
 }
 
-// Forgiving HTML + Embedded Ruby (ERB) tokenizer — handles <%= ... %> inside HTML attributes cleanly with zero false error highlights
-const erbStreamParser = StreamLanguage.define<{
-  inErb: boolean;
-  inErbComment: boolean;
-  inHtmlComment: boolean;
-  inTag: boolean;
-  expectTagName: boolean;
-  inAttrQuote: string | null;
-  rubyState: unknown;
-}>({
-  name: "erb",
-  startState(indentUnit) {
-    return {
-      inErb: false,
-      inErbComment: false,
-      inHtmlComment: false,
-      inTag: false,
-      expectTagName: false,
-      inAttrQuote: null,
-      rubyState: ruby.startState ? ruby.startState(indentUnit) : {},
-    };
-  },
-  copyState(state) {
-    const rb = state.rubyState as { tokenize?: unknown[] } | null | undefined;
-    const copiedRuby = ruby.copyState
-      ? ruby.copyState(state.rubyState as never)
-      : rb && typeof rb === "object"
-        ? {
-            ...rb,
-            tokenize: Array.isArray(rb.tokenize) ? rb.tokenize.slice() : [],
+function createErbStreamParser(rubyMode: StreamParser<unknown>) {
+  // Forgiving HTML + Embedded Ruby (ERB) tokenizer — handles <%= ... %> inside HTML attributes cleanly with zero false error highlights
+  return StreamLanguage.define<{
+    inErb: boolean;
+    inErbComment: boolean;
+    inHtmlComment: boolean;
+    inTag: boolean;
+    expectTagName: boolean;
+    inAttrQuote: string | null;
+    rubyState: unknown;
+  }>({
+    name: "erb",
+    startState(indentUnit) {
+      return {
+        inErb: false,
+        inErbComment: false,
+        inHtmlComment: false,
+        inTag: false,
+        expectTagName: false,
+        inAttrQuote: null,
+        rubyState: rubyMode.startState ? rubyMode.startState(indentUnit) : {},
+      };
+    },
+    copyState(state) {
+      const rb = state.rubyState as { tokenize?: unknown[] } | null | undefined;
+      const copiedRuby = rubyMode.copyState
+        ? rubyMode.copyState(state.rubyState as never)
+        : rb && typeof rb === "object"
+          ? {
+              ...rb,
+              tokenize: Array.isArray(rb.tokenize) ? rb.tokenize.slice() : [],
+            }
+          : {};
+      return {
+        ...state,
+        rubyState: copiedRuby,
+      };
+    },
+    token(stream, state) {
+      // ERB comment <%# ... %>
+      if (state.inErbComment) {
+        while (!stream.eol()) {
+          if (stream.match(/^-?%>/)) {
+            state.inErbComment = false;
+            return "comment";
           }
-        : {};
-    return {
-      ...state,
-      rubyState: copiedRuby,
-    };
-  },
-  token(stream, state) {
-    // ERB comment <%# ... %>
-    if (state.inErbComment) {
-      while (!stream.eol()) {
+          stream.next();
+        }
+        return "comment";
+      }
+
+      // HTML comment <!-- ... -->
+      if (state.inHtmlComment) {
+        while (!stream.eol()) {
+          if (stream.match(/^-->/)) {
+            state.inHtmlComment = false;
+            return "comment";
+          }
+          stream.next();
+        }
+        return "comment";
+      }
+
+      // Inside Ruby <% ... %>
+      if (state.inErb) {
         if (stream.match(/^-?%>/)) {
-          state.inErbComment = false;
-          return "comment";
+          state.inErb = false;
+          return "meta";
         }
-        stream.next();
-      }
-      return "comment";
-    }
-
-    // HTML comment <!-- ... -->
-    if (state.inHtmlComment) {
-      while (!stream.eol()) {
-        if (stream.match(/^-->/)) {
-          state.inHtmlComment = false;
-          return "comment";
+        const start = stream.pos;
+        const tok = rubyMode.token(stream, state.rubyState as never);
+        const consumed = stream.string.slice(start, stream.pos);
+        const closeIdx = consumed.search(/-?%>/);
+        if (closeIdx > 0) {
+          stream.backUp(consumed.length - closeIdx);
+        } else if (closeIdx === 0) {
+          stream.backUp(consumed.length);
+          stream.match(/^-?%>/);
+          state.inErb = false;
+          return "meta";
         }
-        stream.next();
+        if (tok === "tag") return "typeName";
+        if (tok === "error") return null;
+        return tok;
       }
-      return "comment";
-    }
 
-    // Inside Ruby <% ... %>
-    if (state.inErb) {
-      if (stream.match(/^-?%>/)) {
-        state.inErb = false;
+      // Enter ERB comment or code anywhere (even inside HTML attribute strings!)
+      if (stream.match(/^<%#/)) {
+        state.inErbComment = true;
+        return "comment";
+      }
+      if (stream.match(/^<%[=-]?/)) {
+        state.inErb = true;
+        state.rubyState = rubyMode.startState ? rubyMode.startState(2) : {};
         return "meta";
       }
-      const start = stream.pos;
-      const tok = ruby.token(stream, state.rubyState as never);
-      const consumed = stream.string.slice(start, stream.pos);
-      const closeIdx = consumed.search(/-?%>/);
-      if (closeIdx > 0) {
-        stream.backUp(consumed.length - closeIdx);
-      } else if (closeIdx === 0) {
-        stream.backUp(consumed.length);
-        stream.match(/^-?%>/);
-        state.inErb = false;
+
+      // Inside HTML attribute string "..." or '...'
+      if (state.inAttrQuote) {
+        const q = state.inAttrQuote;
+        while (!stream.eol()) {
+          if (stream.peek() === "<" && stream.match(/^<%/, false)) {
+            return "string";
+          }
+          const ch = stream.next();
+          if (ch === q) {
+            state.inAttrQuote = null;
+            return "string";
+          }
+        }
+        return "string";
+      }
+
+      // Inside HTML tag <div class="...">
+      if (state.inTag) {
+        if (stream.eatSpace()) return null;
+        if (state.expectTagName) {
+          state.expectTagName = false;
+          if (stream.match(/^[a-zA-Z][\w:-]*/)) {
+            return "tagName";
+          }
+        }
+        if (stream.match(/^\/?>/)) {
+          state.inTag = false;
+          return "bracket";
+        }
+        const ch = stream.peek();
+        if (ch === '"' || ch === "'") {
+          stream.next();
+          state.inAttrQuote = ch;
+          return "string";
+        }
+        if (stream.eat("=")) {
+          return "operator";
+        }
+        if (stream.match(/^[a-zA-Z_@:][\w.:-]*/)) {
+          return "attributeName";
+        }
+        stream.next();
+        return null;
+      }
+
+      // HTML outside tag
+      if (stream.match(/^<!--/)) {
+        state.inHtmlComment = true;
+        return "comment";
+      }
+      if (stream.match(/^<!DOCTYPE\b[^>]*>/i)) {
         return "meta";
       }
+      if (stream.match(/^<\/?/)) {
+        state.inTag = true;
+        state.expectTagName = true;
+        return "bracket";
+      }
+
+      // Plain HTML text until next <
+      stream.eatWhile(/[^<]/);
+      return null;
+    },
+  });
+}
+
+function createEnhancedRubyLanguage(rubyMode: StreamParser<unknown>) {
+  // Enhanced Ruby wrapper: map Capitalized constants from "tag" -> "typeName" and suppress harsh error bg
+  return StreamLanguage.define({
+    ...rubyMode,
+    token(stream, state) {
+      const tok = rubyMode.token(stream, state);
       if (tok === "tag") return "typeName";
       if (tok === "error") return null;
       return tok;
-    }
-
-    // Enter ERB comment or code anywhere (even inside HTML attribute strings!)
-    if (stream.match(/^<%#/)) {
-      state.inErbComment = true;
-      return "comment";
-    }
-    if (stream.match(/^<%[=-]?/)) {
-      state.inErb = true;
-      state.rubyState = ruby.startState ? ruby.startState(2) : {};
-      return "meta";
-    }
-
-    // Inside HTML attribute string "..." or '...'
-    if (state.inAttrQuote) {
-      const q = state.inAttrQuote;
-      while (!stream.eol()) {
-        if (stream.peek() === "<" && stream.match(/^<%/, false)) {
-          return "string";
-        }
-        const ch = stream.next();
-        if (ch === q) {
-          state.inAttrQuote = null;
-          return "string";
-        }
-      }
-      return "string";
-    }
-
-    // Inside HTML tag <div class="...">
-    if (state.inTag) {
-      if (stream.eatSpace()) return null;
-      if (state.expectTagName) {
-        state.expectTagName = false;
-        if (stream.match(/^[a-zA-Z][\w:-]*/)) {
-          return "tagName";
-        }
-      }
-      if (stream.match(/^\/?>/)) {
-        state.inTag = false;
-        return "bracket";
-      }
-      const ch = stream.peek();
-      if (ch === '"' || ch === "'") {
-        stream.next();
-        state.inAttrQuote = ch;
-        return "string";
-      }
-      if (stream.eat("=")) {
-        return "operator";
-      }
-      if (stream.match(/^[a-zA-Z_@:][\w.:-]*/)) {
-        return "attributeName";
-      }
-      stream.next();
-      return null;
-    }
-
-    // HTML outside tag
-    if (stream.match(/^<!--/)) {
-      state.inHtmlComment = true;
-      return "comment";
-    }
-    if (stream.match(/^<!DOCTYPE\b[^>]*>/i)) {
-      return "meta";
-    }
-    if (stream.match(/^<\/?/)) {
-      state.inTag = true;
-      state.expectTagName = true;
-      return "bracket";
-    }
-
-    // Plain HTML text until next <
-    stream.eatWhile(/[^<]/);
-    return null;
-  },
-});
-
-// Enhanced Ruby wrapper: map Capitalized constants from "tag" -> "typeName" and suppress harsh error bg
-const enhancedRubyLanguage = StreamLanguage.define({
-  ...ruby,
-  token(stream, state) {
-    const tok = ruby.token(stream, state);
-    if (tok === "tag") return "typeName";
-    if (tok === "error") return null;
-    return tok;
-  },
-});
+    },
+  });
+}
 
 const EMPTY_EXTENSIONS: Extension[] = [];
 const languageExtensionCache = new Map<string, Extension[]>();
+const languageInFlightLoads = new Map<string, Promise<Extension[]>>();
 
-function getCachedLanguage(key: string, factory: () => Extension[]): Extension[] {
-  let cached = languageExtensionCache.get(key);
-  if (!cached) {
-    cached = factory();
-    languageExtensionCache.set(key, cached);
-  }
-  return cached;
-}
-
-export function detectLanguageExtension(filePath: string): Extension[] {
+export function detectLanguageKey(filePath: string): string | null {
   const lower = filePath.toLowerCase();
   const name = lower.split(/[\\/]/).pop() || "";
 
@@ -320,75 +295,39 @@ export function detectLanguageExtension(filePath: string): Extension[] {
     name === "rakefile" ||
     name === "capfile"
   ) {
-    return getCachedLanguage("ruby", () => [enhancedRubyLanguage]);
+    return "ruby";
   }
-  if (lower.endsWith(".erb")) return getCachedLanguage("erb", () => [erbStreamParser]);
-  if (lower.endsWith(".vue")) return getCachedLanguage("vue", () => [vue()]);
-  if (lower.endsWith(".ts")) return getCachedLanguage("ts", () => [javascript({ typescript: true })]);
-  if (lower.endsWith(".tsx")) {
-    return getCachedLanguage("tsx", () => [javascript({ typescript: true, jsx: true })]);
-  }
-  if (lower.endsWith(".jsx")) return getCachedLanguage("jsx", () => [javascript({ jsx: true })]);
-  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
-    return getCachedLanguage("js", () => [javascript()]);
-  }
-  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
-    return getCachedLanguage("html", () => [html()]);
-  }
-  if (lower.endsWith(".scss")) return getCachedLanguage("scss", () => [sass()]);
-  if (lower.endsWith(".sass")) return getCachedLanguage("sass", () => [sass({ indented: true })]);
-  if (lower.endsWith(".css")) return getCachedLanguage("css", () => [css()]);
-  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) {
-    return getCachedLanguage("json", () => [json()]);
-  }
-  if (lower.endsWith(".md") || lower.endsWith(".mdx")) {
-    return getCachedLanguage("markdown", () => [markdown()]);
-  }
-  if (lower.endsWith(".py")) return getCachedLanguage("python", () => [python()]);
-  if (lower.endsWith(".rs")) return getCachedLanguage("rust", () => [rust()]);
-  if (lower.endsWith(".sql")) return getCachedLanguage("sql", () => [sql()]);
-  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) {
-    return getCachedLanguage("yaml", () => [yaml()]);
-  }
-  if (lower.endsWith(".go")) return getCachedLanguage("go", () => [StreamLanguage.define(go)]);
-  if (lower.endsWith(".swift")) {
-    return getCachedLanguage("swift", () => [StreamLanguage.define(swift)]);
-  }
-  if (lower.endsWith(".java")) return getCachedLanguage("java", () => [StreamLanguage.define(java)]);
-  if (lower.endsWith(".kt") || lower.endsWith(".kts")) {
-    return getCachedLanguage("kotlin", () => [StreamLanguage.define(kotlin)]);
-  }
-  if (lower.endsWith(".c") || lower.endsWith(".h")) {
-    return getCachedLanguage("c", () => [StreamLanguage.define(c)]);
-  }
-  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".hpp")) {
-    return getCachedLanguage("cpp", () => [StreamLanguage.define(cpp)]);
-  }
-  if (lower.endsWith(".m") || lower.endsWith(".mm")) {
-    return getCachedLanguage("objc", () => [StreamLanguage.define(objectiveC)]);
-  }
-  if (lower.endsWith(".cs")) {
-    return getCachedLanguage("csharp", () => [StreamLanguage.define(csharp)]);
-  }
-  if (name === "dockerfile" || lower.endsWith(".dockerfile")) {
-    return getCachedLanguage("dockerfile", () => [StreamLanguage.define(dockerFile)]);
-  }
-  if (lower.endsWith(".toml")) {
-    return getCachedLanguage("toml", () => [StreamLanguage.define(toml)]);
-  }
-  if (lower.endsWith(".diff") || lower.endsWith(".patch")) {
-    return getCachedLanguage("diff", () => [StreamLanguage.define(diff)]);
-  }
-  if (lower.endsWith(".xml") || lower.endsWith(".svg") || lower.endsWith(".plist")) {
-    return getCachedLanguage("xml", () => [StreamLanguage.define(xml)]);
-  }
-  if (lower.endsWith(".conf") || name.includes("nginx")) {
-    return getCachedLanguage("nginx", () => [StreamLanguage.define(nginx)]);
-  }
-  if (lower.endsWith(".lua")) return getCachedLanguage("lua", () => [StreamLanguage.define(lua)]);
-  if (lower.endsWith(".pl") || lower.endsWith(".pm")) {
-    return getCachedLanguage("perl", () => [StreamLanguage.define(perl)]);
-  }
+  if (lower.endsWith(".erb")) return "erb";
+  if (lower.endsWith(".vue")) return "vue";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "ts";
+  if (lower.endsWith(".tsx")) return "tsx";
+  if (lower.endsWith(".jsx")) return "jsx";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "js";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html";
+  if (lower.endsWith(".scss")) return "scss";
+  if (lower.endsWith(".sass")) return "sass";
+  if (lower.endsWith(".css")) return "css";
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return "json";
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return "markdown";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "yaml";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".swift")) return "swift";
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".kt") || lower.endsWith(".kts")) return "kotlin";
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return "c";
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".hpp")) return "cpp";
+  if (lower.endsWith(".m") || lower.endsWith(".mm")) return "objc";
+  if (lower.endsWith(".cs")) return "csharp";
+  if (name === "dockerfile" || lower.endsWith(".dockerfile")) return "dockerfile";
+  if (lower.endsWith(".toml")) return "toml";
+  if (lower.endsWith(".diff") || lower.endsWith(".patch")) return "diff";
+  if (lower.endsWith(".xml") || lower.endsWith(".svg") || lower.endsWith(".plist")) return "xml";
+  if (lower.endsWith(".conf") || name.includes("nginx")) return "nginx";
+  if (lower.endsWith(".lua")) return "lua";
+  if (lower.endsWith(".pl") || lower.endsWith(".pm")) return "perl";
   if (
     lower.endsWith(".sh") ||
     lower.endsWith(".zsh") ||
@@ -398,9 +337,181 @@ export function detectLanguageExtension(filePath: string): Extension[] {
     name === ".env" ||
     name.startsWith(".env.")
   ) {
-    return getCachedLanguage("shell", () => [StreamLanguage.define(shell)]);
+    return "shell";
   }
-  return EMPTY_EXTENSIONS;
+  return null;
+}
+
+async function importLanguageByKey(key: string): Promise<Extension[]> {
+  switch (key) {
+    case "ruby": {
+      const { ruby } = await import("@codemirror/legacy-modes/mode/ruby");
+      return [createEnhancedRubyLanguage(ruby as StreamParser<unknown>)];
+    }
+    case "erb": {
+      const { ruby } = await import("@codemirror/legacy-modes/mode/ruby");
+      return [createErbStreamParser(ruby as StreamParser<unknown>)];
+    }
+    case "vue": {
+      const { vue } = await import("@codemirror/lang-vue");
+      return [vue()];
+    }
+    case "ts": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return [javascript({ typescript: true })];
+    }
+    case "tsx": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return [javascript({ typescript: true, jsx: true })];
+    }
+    case "jsx": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return [javascript({ jsx: true })];
+    }
+    case "js": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return [javascript()];
+    }
+    case "html": {
+      const { html } = await import("@codemirror/lang-html");
+      return [html()];
+    }
+    case "scss": {
+      const { sass } = await import("@codemirror/lang-sass");
+      return [sass()];
+    }
+    case "sass": {
+      const { sass } = await import("@codemirror/lang-sass");
+      return [sass({ indented: true })];
+    }
+    case "css": {
+      const { css } = await import("@codemirror/lang-css");
+      return [css()];
+    }
+    case "json": {
+      const { json } = await import("@codemirror/lang-json");
+      return [json()];
+    }
+    case "markdown": {
+      const { markdown } = await import("@codemirror/lang-markdown");
+      return [markdown()];
+    }
+    case "python": {
+      const { python } = await import("@codemirror/lang-python");
+      return [python()];
+    }
+    case "rust": {
+      const { rust } = await import("@codemirror/lang-rust");
+      return [rust()];
+    }
+    case "sql": {
+      const { sql } = await import("@codemirror/lang-sql");
+      return [sql()];
+    }
+    case "yaml": {
+      const { yaml } = await import("@codemirror/lang-yaml");
+      return [yaml()];
+    }
+    case "go": {
+      const { go } = await import("@codemirror/legacy-modes/mode/go");
+      return [StreamLanguage.define(go)];
+    }
+    case "swift": {
+      const { swift } = await import("@codemirror/legacy-modes/mode/swift");
+      return [StreamLanguage.define(swift)];
+    }
+    case "java": {
+      const { java } = await import("@codemirror/legacy-modes/mode/clike");
+      return [StreamLanguage.define(java)];
+    }
+    case "kotlin": {
+      const { kotlin } = await import("@codemirror/legacy-modes/mode/clike");
+      return [StreamLanguage.define(kotlin)];
+    }
+    case "c": {
+      const { c } = await import("@codemirror/legacy-modes/mode/clike");
+      return [StreamLanguage.define(c)];
+    }
+    case "cpp": {
+      const { cpp } = await import("@codemirror/legacy-modes/mode/clike");
+      return [StreamLanguage.define(cpp)];
+    }
+    case "objc": {
+      const { objectiveC } = await import("@codemirror/legacy-modes/mode/clike");
+      return [StreamLanguage.define(objectiveC)];
+    }
+    case "csharp": {
+      const { csharp } = await import("@codemirror/legacy-modes/mode/clike");
+      return [StreamLanguage.define(csharp)];
+    }
+    case "dockerfile": {
+      const { dockerFile } = await import("@codemirror/legacy-modes/mode/dockerfile");
+      return [StreamLanguage.define(dockerFile)];
+    }
+    case "toml": {
+      const { toml } = await import("@codemirror/legacy-modes/mode/toml");
+      return [StreamLanguage.define(toml)];
+    }
+    case "diff": {
+      const { diff } = await import("@codemirror/legacy-modes/mode/diff");
+      return [StreamLanguage.define(diff)];
+    }
+    case "xml": {
+      const { xml } = await import("@codemirror/legacy-modes/mode/xml");
+      return [StreamLanguage.define(xml)];
+    }
+    case "nginx": {
+      const { nginx } = await import("@codemirror/legacy-modes/mode/nginx");
+      return [StreamLanguage.define(nginx)];
+    }
+    case "lua": {
+      const { lua } = await import("@codemirror/legacy-modes/mode/lua");
+      return [StreamLanguage.define(lua)];
+    }
+    case "perl": {
+      const { perl } = await import("@codemirror/legacy-modes/mode/perl");
+      return [StreamLanguage.define(perl)];
+    }
+    case "shell": {
+      const { shell } = await import("@codemirror/legacy-modes/mode/shell");
+      return [StreamLanguage.define(shell)];
+    }
+    default:
+      return EMPTY_EXTENSIONS;
+  }
+}
+
+export function detectLanguageExtension(filePath: string): Extension[] {
+  const key = detectLanguageKey(filePath);
+  if (!key) return EMPTY_EXTENSIONS;
+  return languageExtensionCache.get(key) ?? EMPTY_EXTENSIONS;
+}
+
+export function hasLoadedLanguageExtension(filePath: string): boolean {
+  const key = detectLanguageKey(filePath);
+  return !key || languageExtensionCache.has(key);
+}
+
+export function loadLanguageExtension(filePath: string): Promise<Extension[]> {
+  const key = detectLanguageKey(filePath);
+  if (!key) return Promise.resolve(EMPTY_EXTENSIONS);
+  const cached = languageExtensionCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  let pending = languageInFlightLoads.get(key);
+  if (!pending) {
+    pending = importLanguageByKey(key)
+      .then((exts) => {
+        languageExtensionCache.set(key, exts);
+        languageInFlightLoads.delete(key);
+        return exts;
+      })
+      .catch(() => {
+        languageInFlightLoads.delete(key);
+        return EMPTY_EXTENSIONS;
+      });
+    languageInFlightLoads.set(key, pending);
+  }
+  return pending;
 }
 
 export function detectLanguageLabel(filePath: string): string {
@@ -419,7 +530,7 @@ export function detectLanguageLabel(filePath: string): string {
   if (lower.endsWith(".erb")) return "Ruby (ERB)";
   if (lower.endsWith(".vue")) return "Vue";
   if (lower.endsWith(".tsx")) return "TypeScript JSX";
-  if (lower.endsWith(".ts")) return "TypeScript";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "TypeScript";
   if (lower.endsWith(".jsx")) return "JavaScript JSX";
   if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "JavaScript";
   if (lower.endsWith(".scss")) return "SCSS";

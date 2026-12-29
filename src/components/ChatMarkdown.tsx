@@ -1,17 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, ExternalLink } from "lucide-react";
 import { FileIcon } from "./FileIcon";
-import { isAbsolutePath, joinPath, pathBasename } from "../lib/pathUtils";
+import {
+  isLikelyFileRef,
+  pathBasename,
+  resolveFileRefPath,
+} from "../lib/pathUtils";
 
 interface ChatMarkdownProps {
   text: string;
   workspaceDir: string;
-  onOpenFile: (absPath: string, line?: number) => void;
+  openProjects?: string[];
+  onOpenFile: (absPath: string, line?: number, endLine?: number) => void;
 }
 
 interface ParsedFileHref {
   absPath: string;
   line?: number;
+  endLine?: number;
   lineLabel?: string;
 }
 
@@ -46,16 +52,18 @@ function parseFileHref(href: string): ParsedFileHref | null {
   if (!href.startsWith("file://")) return null;
   let rest = href.slice("file://".length);
   let line: number | undefined;
+  let endLine: number | undefined;
   let lineLabel: string | undefined;
 
   const hashIdx = rest.indexOf("#");
   if (hashIdx >= 0) {
     const hash = rest.slice(hashIdx + 1);
     rest = rest.slice(0, hashIdx);
-    const m = hash.match(/^L(\d+)(?:-L(\d+))?$/i);
+    const m = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
     if (m) {
       line = parseInt(m[1], 10);
-      lineLabel = m[2] ? `L${m[1]}-L${m[2]}` : `L${m[1]}`;
+      endLine = m[2] ? parseInt(m[2], 10) : undefined;
+      lineLabel = endLine && endLine > line ? `L${line}-L${endLine}` : `L${line}`;
     }
   }
 
@@ -70,7 +78,7 @@ function parseFileHref(href: string): ParsedFileHref | null {
     rest = rest.slice(1);
   }
 
-  return { absPath: rest, line, lineLabel };
+  return { absPath: rest, line, endLine, lineLabel };
 }
 
 function highlightCodeLine(line: string, langLower: string): React.ReactNode {
@@ -187,8 +195,9 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = React.memo(({ lang, 
 function renderInline(
   text: string,
   workspaceDir: string,
-  onOpenFile: (absPath: string, line?: number) => void,
-  depth = 0
+  onOpenFile: (absPath: string, line?: number, endLine?: number) => void,
+  depth = 0,
+  openProjects?: string[]
 ): React.ReactNode[] {
   const inlineRegex =
     INLINE_MD_REGEX_BY_DEPTH[depth] ?? new RegExp(INLINE_MD_SOURCE, "g");
@@ -218,8 +227,7 @@ function renderInline(
               key={key++}
               type="button"
               className="md-file-pill"
-              onClick={() => onOpenFile(parsedFile.absPath, parsedFile.line)}
-              title={parsedFile.absPath}
+              onClick={() => onOpenFile(parsedFile.absPath, parsedFile.line, parsedFile.endLine)}
             >
               <FileIcon name={base} size={12} />
               <span className="md-file-pill-name">{label}</span>
@@ -245,28 +253,34 @@ function renderInline(
       }
     } else if (tok.startsWith("@[")) {
       const inner = tok.slice(2, -1);
-      const colonMatch = inner.match(/^(.+?):L(\d+)(?:-L(\d+))?$/);
+      const colonMatch = inner.match(/^(.+?):L(\d+)(?:-L?(\d+))?$/i);
       const rawPath = colonMatch ? colonMatch[1] : inner;
-      const line = colonMatch ? parseInt(colonMatch[2], 10) : undefined;
-      const absPath = isAbsolutePath(rawPath)
-        ? rawPath
-        : workspaceDir
-          ? joinPath(workspaceDir, rawPath)
-          : rawPath;
-      const base = pathBasename(absPath) || rawPath;
-      nodes.push(
-        <button
-          key={key++}
-          type="button"
-          className="md-file-pill"
-          onClick={() => onOpenFile(absPath, line)}
-          title={absPath}
-        >
-          <FileIcon name={base} size={12} />
-          <span className="md-file-pill-name">{base}</span>
-          {line && <span className="md-file-pill-line">L{line}</span>}
-        </button>
-      );
+      if (!isLikelyFileRef(rawPath, Boolean(colonMatch))) {
+        nodes.push(<React.Fragment key={key++}>{tok}</React.Fragment>);
+      } else {
+        const line = colonMatch ? parseInt(colonMatch[2], 10) : undefined;
+        const endLine = colonMatch && colonMatch[3] ? parseInt(colonMatch[3], 10) : undefined;
+        const lineLabel =
+          line !== undefined
+            ? endLine !== undefined && endLine > line
+              ? `L${line}-L${endLine}`
+              : `L${line}`
+            : undefined;
+        const absPath = resolveFileRefPath(rawPath, workspaceDir, openProjects);
+        const base = pathBasename(absPath) || rawPath;
+        nodes.push(
+          <button
+            key={key++}
+            type="button"
+            className="md-file-pill"
+            onClick={() => onOpenFile(absPath, line, endLine)}
+          >
+            <FileIcon name={base} size={12} />
+            <span className="md-file-pill-name">{base}</span>
+            {lineLabel && <span className="md-file-pill-line">{lineLabel}</span>}
+          </button>
+        );
+      }
     } else if (tok.startsWith("`")) {
       const codeText = tok.slice(1, -1);
       nodes.push(
@@ -278,7 +292,7 @@ function renderInline(
       nodes.push(
         <strong key={key++} className="md-strong">
           {depth < 2
-            ? renderInline(tok.slice(2, -2), workspaceDir, onOpenFile, depth + 1)
+            ? renderInline(tok.slice(2, -2), workspaceDir, onOpenFile, depth + 1, openProjects)
             : tok.slice(2, -2)}
         </strong>
       );
@@ -338,8 +352,9 @@ function isClosingFence(line: string, fence: FenceInfo): boolean {
 const MarkdownBlock: React.FC<{
   raw: string;
   workspaceDir: string;
-  onOpenFile: (absPath: string, line?: number) => void;
-}> = React.memo(({ raw, workspaceDir, onOpenFile }) => {
+  openProjects?: string[];
+  onOpenFile: (absPath: string, line?: number, endLine?: number) => void;
+}> = React.memo(({ raw, workspaceDir, openProjects, onOpenFile }) => {
   const lines = raw.split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -378,7 +393,7 @@ const MarkdownBlock: React.FC<{
       const level = Math.min(headingMatch[1].length, 4);
       const headingBody = headingMatch[2];
       const content = headingBody
-        ? renderInline(headingBody, workspaceDir, onOpenFile)
+        ? renderInline(headingBody, workspaceDir, onOpenFile, 0, openProjects)
         : "\u00A0";
       blocks.push(
         <div key={blockKey++} className={`md-heading md-h${level}`}>
@@ -412,7 +427,7 @@ const MarkdownBlock: React.FC<{
             <thead>
               <tr>
                 {headers.map((h, hi) => (
-                  <th key={hi}>{renderInline(h, workspaceDir, onOpenFile)}</th>
+                  <th key={hi}>{renderInline(h, workspaceDir, onOpenFile, 0, openProjects)}</th>
                 ))}
               </tr>
             </thead>
@@ -420,7 +435,9 @@ const MarkdownBlock: React.FC<{
               {rows.map((r, ri) => (
                 <tr key={ri}>
                   {headers.map((_, ci) => (
-                    <td key={ci}>{renderInline(r[ci] || "", workspaceDir, onOpenFile)}</td>
+                    <td key={ci}>
+                      {renderInline(r[ci] || "", workspaceDir, onOpenFile, 0, openProjects)}
+                    </td>
                   ))}
                 </tr>
               ))}
@@ -440,7 +457,7 @@ const MarkdownBlock: React.FC<{
       blocks.push(
         <blockquote key={blockKey++} className="md-blockquote">
           {quoteLines.map((ql, qi) => (
-            <div key={qi}>{renderInline(ql, workspaceDir, onOpenFile)}</div>
+            <div key={qi}>{renderInline(ql, workspaceDir, onOpenFile, 0, openProjects)}</div>
           ))}
         </blockquote>
       );
@@ -456,7 +473,7 @@ const MarkdownBlock: React.FC<{
       blocks.push(
         <ul key={blockKey++} className="md-list md-ul">
           {items.map((it, idx) => (
-            <li key={idx}>{renderInline(it, workspaceDir, onOpenFile)}</li>
+            <li key={idx}>{renderInline(it, workspaceDir, onOpenFile, 0, openProjects)}</li>
           ))}
         </ul>
       );
@@ -472,7 +489,7 @@ const MarkdownBlock: React.FC<{
       blocks.push(
         <ol key={blockKey++} className="md-list md-ol">
           {items.map((it, idx) => (
-            <li key={idx}>{renderInline(it, workspaceDir, onOpenFile)}</li>
+            <li key={idx}>{renderInline(it, workspaceDir, onOpenFile, 0, openProjects)}</li>
           ))}
         </ol>
       );
@@ -502,7 +519,7 @@ const MarkdownBlock: React.FC<{
         {paraLines.map((pl, pi) => (
           <React.Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl, workspaceDir, onOpenFile)}
+            {renderInline(pl, workspaceDir, onOpenFile, 0, openProjects)}
           </React.Fragment>
         ))}
       </p>
@@ -560,7 +577,7 @@ function splitMarkdownChunks(text: string): string[] {
 }
 
 export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(
-  ({ text, workspaceDir, onOpenFile }) => {
+  ({ text, workspaceDir, openProjects, onOpenFile }) => {
     const chunks = useMemo(() => splitMarkdownChunks(text), [text]);
     return (
       <div className="md-root">
@@ -569,6 +586,7 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(
             key={idx}
             raw={chunk}
             workspaceDir={workspaceDir}
+            openProjects={openProjects}
             onOpenFile={onOpenFile}
           />
         ))}

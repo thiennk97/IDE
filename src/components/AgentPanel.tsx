@@ -15,6 +15,7 @@ import {
   Copy,
   CornerDownLeft,
   Eraser,
+  FolderOpen,
   History,
   Image as ImageIcon,
   MessageSquare,
@@ -48,6 +49,7 @@ import {
   onAcpDisconnected,
   onAcpUpdate,
   pickFilesToAttach,
+  pickWorkspaceFolder,
   type AcpModel,
   type AcpSessionSummary,
   type AcpUpdatePayload,
@@ -58,7 +60,13 @@ import {
 } from "../lib/tauri";
 import { FileIcon } from "./FileIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
-import { MOD_SYMBOL, pathBasename } from "../lib/pathUtils";
+import {
+  isLikelyFileRef,
+  MOD_SYMBOL,
+  pathBasename,
+  pathDirname,
+  resolveFileRefPath,
+} from "../lib/pathUtils";
 
 interface ToolCallItem {
   id: string;
@@ -239,11 +247,85 @@ interface PastedImageItem {
   dataBase64: string;
 }
 
+interface ChatAttachmentTarget {
+  label: string;
+  absPath?: string;
+  line?: number;
+  endLine?: number;
+}
+
+function parseLineRangeBounds(lineRange: string): { line?: number; endLine?: number } {
+  const m = lineRange.trim().match(/^L?(\d+)(?:-L?(\d+))?$/i);
+  if (!m) return {};
+  const line = parseInt(m[1], 10);
+  const endLine = m[2] ? parseInt(m[2], 10) : undefined;
+  return {
+    line: Number.isFinite(line) ? line : undefined,
+    endLine: endLine !== undefined && Number.isFinite(endLine) && endLine > line ? endLine : undefined,
+  };
+}
+
+function renderUserMessageText(
+  text: string,
+  workspaceDir: string,
+  onOpenFile: (absPath: string, line?: number, endLine?: number) => void,
+  openProjects?: string[]
+): React.ReactNode {
+  if (!text.includes("@[")) return text;
+  const re = /@\[([^\]]+)\]/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = re.exec(text)) !== null) {
+    const inner = match[1];
+    const colonMatch = inner.match(/^(.+?):L(\d+)(?:-L?(\d+))?$/i);
+    const rawPath = colonMatch ? colonMatch[1] : inner;
+    if (!isLikelyFileRef(rawPath, Boolean(colonMatch))) {
+      continue;
+    }
+    if (match.index > lastIdx) {
+      nodes.push(<React.Fragment key={key++}>{text.slice(lastIdx, match.index)}</React.Fragment>);
+    }
+    const line = colonMatch ? parseInt(colonMatch[2], 10) : undefined;
+    const endLine = colonMatch && colonMatch[3] ? parseInt(colonMatch[3], 10) : undefined;
+    const lineLabel =
+      line !== undefined
+        ? endLine !== undefined && endLine > line
+          ? `L${line}-L${endLine}`
+          : `L${line}`
+        : undefined;
+    const absPath = resolveFileRefPath(rawPath, workspaceDir, openProjects);
+    const base = pathBasename(absPath) || rawPath;
+
+    nodes.push(
+      <button
+        key={key++}
+        type="button"
+        className="md-file-pill user-ref-pill"
+        onClick={() => onOpenFile(absPath, line, endLine)}
+      >
+        <FileIcon name={base} size={12} />
+        <span className="md-file-pill-name">{base}</span>
+        {lineLabel && <span className="md-file-pill-line">{lineLabel}</span>}
+      </button>
+    );
+    lastIdx = match.index + match[0].length;
+  }
+
+  if (lastIdx < text.length) {
+    nodes.push(<React.Fragment key={key++}>{text.slice(lastIdx)}</React.Fragment>);
+  }
+  return nodes;
+}
+
 interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
   attachments?: string[];
+  attachmentTargets?: ChatAttachmentTarget[];
   thoughts?: string;
   tools?: ToolCallItem[];
   plan?: PlanStepItem[];
@@ -258,12 +340,30 @@ interface QueuedPromptItem {
   files: string[];
   images: PastedImageItem[];
   attachmentLabels: string[];
+  attachmentTargets: ChatAttachmentTarget[];
   createdAt: number;
 }
+
+interface ThreadComposerDraft {
+  input: string;
+  lineRefs: LineContextRef[];
+  attachedPaths: string[];
+  pastedImages: PastedImageItem[];
+}
+
+const EMPTY_COMPOSER_DRAFT: ThreadComposerDraft = {
+  input: "",
+  lineRefs: [],
+  attachedPaths: [],
+  pastedImages: [],
+};
 
 interface ThreadState {
   sessionId: string;
   workspaceDir: string;
+  focusedProjectDir?: string;
+  lastSentFocusDir?: string;
+  focusDirty?: boolean;
   title: string;
   messages: ChatMessage[];
   isStreaming: boolean;
@@ -293,6 +393,7 @@ export interface LineContextRef {
 
 interface AgentPanelProps {
   workspaceDir: string;
+  activeProjectDir?: string;
   openProjects?: string[];
   provider: AgentProvider;
   isVisible?: boolean;
@@ -304,7 +405,7 @@ interface AgentPanelProps {
   queuedAttachPath?: { path: string; seq: number } | null;
   reconnectTrigger: number;
   onOpenAccount: () => void;
-  onOpenFile: (absPath: string, line?: number) => void;
+  onOpenFile: (absPath: string, line?: number, endLine?: number) => void;
   onAgentTurnComplete: () => void;
   onConnectionChange: (connected: boolean, label: string) => void;
   onModelQuotaChange: (summary: ModelQuotaSummary | null) => void;
@@ -475,7 +576,8 @@ function setSavedThreadId(workspaceDir: string, provider: AgentProvider, session
 interface ChatMessageRowProps {
   msg: ChatMessage;
   workspaceDir: string;
-  onOpenFile: (absPath: string, line?: number) => void;
+  openProjects?: string[];
+  onOpenFile: (absPath: string, line?: number, endLine?: number) => void;
   isThoughtOpen: boolean;
   isCurrentStreamingBubble: boolean;
   onToggleThought: (msgId: string) => void;
@@ -559,7 +661,7 @@ const StreamingActivityBar: React.FC<{
   return (
     <div className={`streaming-indicator ${persistent ? "persistent" : "initial"}`}>
       <LogoLoading size={15} />
-      <span className="streaming-shimmer-text" title={statusLabel}>
+      <span className="streaming-shimmer-text">
         {statusLabel}
       </span>
       <span className="streaming-wave" aria-hidden="true">
@@ -614,7 +716,7 @@ const StepsChecklistCard: React.FC<{
                   <Circle size={14} />
                 )}
               </span>
-              <span className="chat-step-text" title={step.content}>
+              <span className="chat-step-text">
                 {step.content}
               </span>
             </div>
@@ -629,6 +731,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
   ({
     msg,
     workspaceDir,
+    openProjects,
     onOpenFile,
     isThoughtOpen,
     isCurrentStreamingBubble,
@@ -670,22 +773,41 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
       return <div className="chat-system">{msg.text}</div>;
     }
     if (msg.role === "user") {
+      const attachmentItems: ChatAttachmentTarget[] =
+        msg.attachmentTargets && msg.attachmentTargets.length > 0
+          ? msg.attachmentTargets
+          : (msg.attachments || []).map((label) => ({ label }));
+
       return (
         <div className="chat-msg user">
-          {msg.attachments && msg.attachments.length > 0 && (
+          {attachmentItems.length > 0 && (
             <div className="msg-attachments">
-              {msg.attachments.map((att, idx) => (
-                <span key={idx} className="msg-attachment-pill">
-                  <FileIcon name={att} size={12} />
-                  <span>{att}</span>
-                </span>
-              ))}
+              {attachmentItems.map((att, idx) =>
+                att.absPath ? (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="msg-attachment-pill clickable"
+                    onClick={() => onOpenFile(att.absPath!, att.line, att.endLine)}
+                  >
+                    <FileIcon name={pathBasename(att.absPath) || att.label} size={12} />
+                    <span>{att.label}</span>
+                  </button>
+                ) : (
+                  <span key={idx} className="msg-attachment-pill">
+                    <FileIcon name={att.label} size={12} />
+                    <span>{att.label}</span>
+                  </span>
+                )
+              )}
             </div>
           )}
-          <div className="chat-bubble user">{msg.text}</div>
+          <div className="chat-bubble user">
+            {renderUserMessageText(msg.text, workspaceDir, onOpenFile, openProjects)}
+          </div>
           <div className="msg-hover-actions user">
             {msg.rolledBackAt && (
-              <span className="msg-rolled-back-badge" title="Đã khôi phục code về trước yêu cầu này">
+              <span className="msg-rolled-back-badge">
                 Đã rollback
               </span>
             )}
@@ -694,7 +816,6 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
                 type="button"
                 className="msg-action-btn rollback"
                 onClick={() => onRequestRollback(msg)}
-                title="Rollback code đã thay đổi kể từ yêu cầu này"
               >
                 <Undo2 size={11} />
                 <span>Rollback</span>
@@ -704,7 +825,6 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               type="button"
               className="msg-action-btn"
               onClick={() => void handleCopy()}
-              title="Copy tin nhắn"
             >
               {copied ? <Check size={11} /> : <Copy size={11} />}
               <span>{copied ? "Copied" : "Copy"}</span>
@@ -714,7 +834,6 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
                 type="button"
                 className="msg-action-btn"
                 onClick={() => onRetryPrompt(msg.text)}
-                title="Gửi lại câu hỏi này"
               >
                 <RotateCcw size={11} />
                 <span>Gửi lại</span>
@@ -763,7 +882,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               className="chat-tools-summary-btn"
               onClick={() => setToolsExpanded((v) => !v)}
             >
-              <span className="chat-tools-summary-label" title={latestTool?.title}>
+              <span className="chat-tools-summary-label">
                 {activeToolCount > 0
                   ? `${latestTool?.title || "Đang chạy tác vụ"} (${visibleTools.length})`
                   : `${latestTool?.title || "Tác vụ"} · ${visibleTools.length} bước`}
@@ -797,6 +916,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               <ChatMarkdown
                 text={msg.text}
                 workspaceDir={workspaceDir}
+                openProjects={openProjects}
                 onOpenFile={onOpenFile}
               />
             )}
@@ -817,7 +937,6 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               type="button"
               className="msg-action-btn"
               onClick={() => void handleCopy()}
-              title="Copy toàn bộ câu trả lời (Markdown)"
             >
               {copied ? <Check size={11} /> : <Copy size={11} />}
               <span>{copied ? "Copied" : "Copy"}</span>
@@ -834,11 +953,13 @@ function createEmptyThread(
   modelId: string,
   title = "New thread",
   systemText?: string,
-  workspaceDir = ""
+  workspaceDir = "",
+  focusedProjectDir?: string
 ): ThreadState {
   return {
     sessionId,
     workspaceDir,
+    focusedProjectDir,
     title,
     messages: systemText
       ? [{ id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: "system", text: systemText }]
@@ -856,6 +977,7 @@ function createEmptyThread(
 
 export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   workspaceDir,
+  activeProjectDir = "",
   openProjects = [],
   provider,
   isVisible = true,
@@ -880,6 +1002,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const [tierName, setTierName] = useState<string>("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [expandedModelGroup, setExpandedModelGroup] = useState<string | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [customProjectDirs, setCustomProjectDirs] = useState<string[]>([]);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
 
   // Multi-thread concurrent state
   const [threadsById, setThreadsById] = useState<Record<string, ThreadState>>({});
@@ -893,11 +1018,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const historyScopeRef = useRef<"workspace" | "all">("workspace");
   historyScopeRef.current = historyScope;
 
-  // Per-composer draft state
-  const [input, setInput] = useState("");
-  const [lineRefs, setLineRefs] = useState<LineContextRef[]>([]);
-  const [attachedPaths, setAttachedPaths] = useState<string[]>([]);
-  const [pastedImages, setPastedImages] = useState<PastedImageItem[]>([]);
+  // Per-thread independent composer draft state (input, Cmd+L line refs, files, pasted images)
+  const [draftsBySession, setDraftsBySession] = useState<Record<string, ThreadComposerDraft>>({});
   const [isDragOver, setIsDragOver] = useState(false);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
@@ -955,6 +1077,112 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
   // Refs for async concurrent ACP event routing without stale closures
   const activeSessionIdRef = useRef<string>("");
+  const activeProjectDirRef = useRef<string>(activeProjectDir);
+  activeProjectDirRef.current = activeProjectDir;
+
+  const activeDraftKey = currentSessionId || "__default__";
+  const activeDraft = draftsBySession[activeDraftKey] ?? EMPTY_COMPOSER_DRAFT;
+  const input = activeDraft.input;
+  const lineRefs = activeDraft.lineRefs;
+  const attachedPaths = activeDraft.attachedPaths;
+  const pastedImages = activeDraft.pastedImages;
+
+  const updateSessionDraft = useCallback(
+    (
+      sessionKey: string,
+      updater: (prev: ThreadComposerDraft) => ThreadComposerDraft
+    ) => {
+      const key = sessionKey || "__default__";
+      setDraftsBySession((prev) => {
+        const cur = prev[key] ?? EMPTY_COMPOSER_DRAFT;
+        const next = updater(cur);
+        if (next === cur) return prev;
+        const isEmpty =
+          !next.input &&
+          next.lineRefs.length === 0 &&
+          next.attachedPaths.length === 0 &&
+          next.pastedImages.length === 0;
+        if (isEmpty) {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        }
+        return { ...prev, [key]: next };
+      });
+    },
+    []
+  );
+
+  const setInput = useCallback(
+    (valueOrFn: React.SetStateAction<string>) => {
+      const key = activeSessionIdRef.current || "__default__";
+      updateSessionDraft(key, (cur) => {
+        const nextVal = typeof valueOrFn === "function" ? valueOrFn(cur.input) : valueOrFn;
+        return nextVal === cur.input ? cur : { ...cur, input: nextVal };
+      });
+    },
+    [updateSessionDraft]
+  );
+
+  const setLineRefs = useCallback(
+    (valueOrFn: React.SetStateAction<LineContextRef[]>) => {
+      const key = activeSessionIdRef.current || "__default__";
+      updateSessionDraft(key, (cur) => {
+        const nextVal = typeof valueOrFn === "function" ? valueOrFn(cur.lineRefs) : valueOrFn;
+        return nextVal === cur.lineRefs ? cur : { ...cur, lineRefs: nextVal };
+      });
+    },
+    [updateSessionDraft]
+  );
+
+  const setAttachedPaths = useCallback(
+    (valueOrFn: React.SetStateAction<string[]>) => {
+      const key = activeSessionIdRef.current || "__default__";
+      updateSessionDraft(key, (cur) => {
+        const nextVal =
+          typeof valueOrFn === "function" ? valueOrFn(cur.attachedPaths) : valueOrFn;
+        return nextVal === cur.attachedPaths ? cur : { ...cur, attachedPaths: nextVal };
+      });
+    },
+    [updateSessionDraft]
+  );
+
+  const setPastedImages = useCallback(
+    (valueOrFn: React.SetStateAction<PastedImageItem[]>) => {
+      const key = activeSessionIdRef.current || "__default__";
+      updateSessionDraft(key, (cur) => {
+        const nextVal =
+          typeof valueOrFn === "function" ? valueOrFn(cur.pastedImages) : valueOrFn;
+        return nextVal === cur.pastedImages ? cur : { ...cur, pastedImages: nextVal };
+      });
+    },
+    [updateSessionDraft]
+  );
+
+  const clearSessionDraft = useCallback((sessionKey: string) => {
+    if (!sessionKey) return;
+    setDraftsBySession((prev) => {
+      if (!(sessionKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionKey];
+      return next;
+    });
+  }, []);
+
+  const migrateSessionDraft = useCallback((fromKey: string, toKey: string) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    setDraftsBySession((prev) => {
+      if (!(fromKey in prev)) return prev;
+      const next = { ...prev };
+      const carried = next[fromKey];
+      delete next[fromKey];
+      if (!(toKey in next)) {
+        next[toKey] = carried;
+      }
+      return next;
+    });
+  }, []);
   const defaultModelIdRef = useRef<string>("");
   const workspaceDirRef = useRef<string>(workspaceDir);
   const openProjectsRef = useRef<string[]>(openProjects);
@@ -1199,6 +1427,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       }
       return changed ? next : prev;
     });
+    setDraftsBySession((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of evictIds) {
+        if (sid in next) {
+          delete next[sid];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     pruneExpandedThoughts(msgIdsToPrune);
   }, [totalThreadCount, openThreadIds, currentSessionId, runningThreadsCount, pruneExpandedThoughts]);
 
@@ -1250,6 +1489,101 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [modelMenuOpen]);
+
+  // Close project focus popover when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(e.target as Node)) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProjectMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [projectMenuOpen]);
+
+  const projectOptions = useMemo(() => {
+    const rawDirs = [
+      ...openProjects,
+      activeProjectDir,
+      activeThread?.focusedProjectDir || "",
+      ...customProjectDirs,
+    ].filter((d) => Boolean(d && d.trim()));
+
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const dir of rawDirs) {
+      const key = dir.replace(/[\\/]+$/, "");
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      unique.push(dir);
+    }
+
+    const baseCounts = new Map<string, number>();
+    for (const dir of unique) {
+      const b = pathBasename(dir) || dir;
+      baseCounts.set(b, (baseCounts.get(b) || 0) + 1);
+    }
+
+    return unique.map((dir) => {
+      const b = pathBasename(dir) || dir;
+      const parent = pathBasename(pathDirname(dir));
+      const label = (baseCounts.get(b) || 0) > 1 && parent ? `${parent}/${b}` : b;
+      return { dir, label };
+    });
+  }, [openProjects, activeProjectDir, activeThread?.focusedProjectDir, customProjectDirs]);
+
+  const effectiveFocusedProject = useMemo(() => {
+    if (activeThread && activeThread.focusedProjectDir !== undefined) {
+      return activeThread.focusedProjectDir;
+    }
+    if (openProjects.length === 1) return openProjects[0];
+    if (activeProjectDir) return activeProjectDir;
+    return openProjects[0] || "";
+  }, [activeThread, openProjects, activeProjectDir]);
+
+  const effectiveFocusedProjectLabel = useMemo(() => {
+    if (!effectiveFocusedProject) {
+      return projectOptions.length > 1 ? "All projects" : pathBasename(workspaceDir) || "Project";
+    }
+    const found = projectOptions.find((o) => o.dir === effectiveFocusedProject);
+    return found ? found.label : pathBasename(effectiveFocusedProject) || effectiveFocusedProject;
+  }, [effectiveFocusedProject, projectOptions, workspaceDir]);
+
+  const handleSelectThreadProject = (dir: string) => {
+    setProjectMenuOpen(false);
+    if (!currentSessionId) return;
+    updateThread(currentSessionId, (t) => ({
+      ...t,
+      focusedProjectDir: dir,
+      focusDirty: true,
+    }));
+  };
+
+  const handleBrowseThreadProject = async () => {
+    setProjectMenuOpen(false);
+    try {
+      const picked = await pickWorkspaceFolder(effectiveFocusedProject || workspaceDir || undefined);
+      if (!picked) return;
+      setCustomProjectDirs((prev) => (prev.includes(picked) ? prev : [...prev, picked]));
+      if (currentSessionId) {
+        updateThread(currentSessionId, (t) => ({
+          ...t,
+          focusedProjectDir: picked,
+          focusDirty: true,
+        }));
+      }
+    } catch {
+      // ignore cancelled dialog
+    }
+  };
 
   // Close thread history popover when clicking outside
   useEffect(() => {
@@ -1367,12 +1701,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     fallbackModelId: string
   ) => {
     const ctxKey = activeContextKeyRef.current;
+    const isMultiProjectCommonRoot =
+      openProjectsRef.current.length > 1 &&
+      dir === workspaceDirRef.current &&
+      !openProjectsRef.current.includes(dir);
+    const restoredFocus = dir ? (isMultiProjectCommonRoot ? "" : dir) : undefined;
     const placeholder = createEmptyThread(
       sess.sessionId,
       fallbackModelId,
       sess.title || "Thread",
       undefined,
-      dir
+      dir,
+      restoredFocus
     );
     placeholder.isLoadingHistory = true;
 
@@ -1475,6 +1815,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       defaultModelIdRef.current = "";
       setTierName("");
       setCurrentSessionId("");
+      activeSessionIdRef.current = "";
       setOpenThreadIds([]);
       setSessions([]);
       if (lastEmittedQuotaKeyRef.current !== "null") {
@@ -1531,6 +1872,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       }
     }
 
+    // Clear visible threads/draft from the previous provider while connecting so state never bleeds across providers
+    setOpenThreadIds([]);
+    setCurrentSessionId("");
+    activeSessionIdRef.current = "";
     setStatus("connecting");
     onConnectionChange(
       false,
@@ -1576,6 +1921,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         [info.sessionId]: prev[info.sessionId] && !forceRestart ? prev[info.sessionId] : initThread,
       }));
       setOpenThreadIds([info.sessionId]);
+      migrateSessionDraft("__default__", info.sessionId);
       setCurrentSessionId(info.sessionId);
       activeSessionIdRef.current = info.sessionId;
       const connLabel = info.authenticated
@@ -1602,6 +1948,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       if (savedSid && savedSid !== info.sessionId) {
         const match = list.find((s) => s.sessionId === savedSid);
         if (match && providerRef.current === targetProvider) {
+          migrateSessionDraft(info.sessionId, match.sessionId);
           void restoreSessionFromHistory(dir, match, initModelId);
         }
       }
@@ -2062,10 +2409,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       ? existingThread.messages.filter((m) => m.role === "user").length
       : 0;
     const isFirstUserTurn = priorUserCount === 0;
-    const projectsHint =
-      isFirstUserTurn && openProjectsRef.current.length > 1
-        ? `[Open workspace folders: ${openProjectsRef.current.join(", ")}]\n`
-        : "";
+    const focusDir =
+      existingThread && existingThread.focusedProjectDir !== undefined
+        ? existingThread.focusedProjectDir
+        : openProjectsRef.current.length === 1
+          ? openProjectsRef.current[0]
+          : activeProjectDirRef.current || "";
+    const focusChangedMidThread =
+      !isFirstUserTurn &&
+      (Boolean(existingThread?.focusDirty) ||
+        (existingThread?.lastSentFocusDir !== undefined &&
+          existingThread.lastSentFocusDir !== focusDir));
+
+    let projectsHint = "";
+    if (isFirstUserTurn) {
+      if (focusDir) {
+        projectsHint =
+          openProjectsRef.current.length > 1
+            ? `[Focus project: ${focusDir} | Open workspace folders: ${openProjectsRef.current.join(", ")}]\n`
+            : `[Focus project: ${focusDir}]\n`;
+      } else if (openProjectsRef.current.length > 1) {
+        projectsHint = `[Open workspace folders: ${openProjectsRef.current.join(", ")}]\n`;
+      }
+    } else if (focusChangedMidThread) {
+      projectsHint = focusDir
+        ? `[Focus project: ${focusDir}]\n`
+        : `[Focus project: All open workspace folders (${openProjectsRef.current.join(", ")})]\n`;
+    }
+
     const finalPrompt =
       projectsHint +
       (refPrefixes.length > 0 ? `${refPrefixes.join(" ")}\n${baseText}` : baseText);
@@ -2078,6 +2449,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       role: "user",
       text: userDisplayText,
       attachments: item.attachmentLabels.length > 0 ? item.attachmentLabels : undefined,
+      attachmentTargets: item.attachmentTargets.length > 0 ? item.attachmentTargets : undefined,
     };
     const assistantId = `a-${Date.now() + 1}-${Math.random().toString(36).slice(2, 5)}`;
     const assistantMsg: ChatMessage = {
@@ -2095,6 +2467,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
     updateThread(sessionId, (t) => ({
       ...t,
+      focusedProjectDir: t.focusedProjectDir !== undefined ? t.focusedProjectDir : focusDir,
+      lastSentFocusDir: focusDir,
+      focusDirty: false,
       title:
         t.title === "New thread" && item.rawPrompt.trim()
           ? deriveShortTitle(item.rawPrompt)
@@ -2109,10 +2484,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       scrollToBottomNow();
     }
 
-    // Capture shadow Git tree checkpoint across all open projects BEFORE calling acpPrompt
+    // Capture shadow Git tree checkpoint across all open projects + focused project BEFORE calling acpPrompt
     const checkpointRoots = Array.from(
       new Set(
         [
+          focusDir,
           existingThread?.workspaceDir,
           workspaceDirRef.current,
           ...openProjectsRef.current,
@@ -2216,11 +2592,36 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       return;
     }
 
-    const attachmentLabels = [
-      ...refsToSend.map((r) => `${pathBasename(r.path) || r.path}:${r.lineRange}`),
-      ...filesToSend.map((p) => pathBasename(p) || p),
-      ...imagesToSend.map((img) => img.name),
+    const pendingInit = pendingClearPromiseRef.current[sessionId];
+    if (pendingInit) {
+      void pendingInit.then((realSid) => {
+        if (realSid) {
+          enqueueOrSendPrompt(realSid, rawPrompt, refsToSend, filesToSend, imagesToSend);
+        }
+      });
+      return;
+    }
+
+    const attachmentTargets: ChatAttachmentTarget[] = [
+      ...refsToSend.map((r) => {
+        const bounds = parseLineRangeBounds(r.lineRange);
+        return {
+          label: `${pathBasename(r.path) || r.path}:${r.lineRange}`,
+          absPath: r.path,
+          line: bounds.line,
+          endLine: bounds.endLine,
+        };
+      }),
+      ...filesToSend.map((p) => ({
+        label: pathBasename(p) || p,
+        absPath: p,
+      })),
+      ...imagesToSend.map((img) => ({
+        label: img.name,
+      })),
     ];
+
+    const attachmentLabels = attachmentTargets.map((t) => t.label);
 
     const item: QueuedPromptItem = {
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -2229,6 +2630,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       files: filesToSend,
       images: imagesToSend,
       attachmentLabels,
+      attachmentTargets,
       createdAt: Date.now(),
     };
 
@@ -2344,21 +2746,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     const refsSnapshot = [...lineRefs];
     const filesSnapshot = [...attachedPaths];
     const imgsSnapshot = [...pastedImages];
-    setInput("");
-    setLineRefs([]);
-    setAttachedPaths([]);
-    setPastedImages([]);
-
-    const pendingClear = pendingClearPromiseRef.current[currentSessionId];
-    if (pendingClear) {
-      void pendingClear.then((realSid) => {
-        if (realSid) {
-          enqueueOrSendPrompt(realSid, text, refsSnapshot, filesSnapshot, imgsSnapshot);
-        }
-      });
-      return;
-    }
-
+    clearSessionDraft(currentSessionId);
     enqueueOrSendPrompt(currentSessionId, text, refsSnapshot, filesSnapshot, imgsSnapshot);
   };
 
@@ -2454,11 +2842,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   };
 
   const handleAttachButton = async () => {
+    const targetDraftKey = activeSessionIdRef.current || "__default__";
     try {
-      const picked = await pickFilesToAttach(workspaceDir || undefined);
+      const picked = await pickFilesToAttach(effectiveFocusedProject || workspaceDir || undefined);
       if (picked.length > 0) {
-        addAttachedPaths(picked);
-        textareaRef.current?.focus();
+        updateSessionDraft(targetDraftKey, (cur) => {
+          const merged = [...cur.attachedPaths];
+          for (const p of picked) {
+            if (p && !merged.includes(p)) merged.push(p);
+          }
+          return merged.length === cur.attachedPaths.length
+            ? cur
+            : { ...cur, attachedPaths: merged };
+        });
+        if ((activeSessionIdRef.current || "__default__") === targetDraftKey) {
+          textareaRef.current?.focus();
+        }
       }
     } catch (err) {
       setGlobalError(String(err));
@@ -2466,6 +2865,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const targetDraftKey = activeSessionIdRef.current || "__default__";
     let queuedInPaste = 0;
     const readImageFile = (file: File, fallbackMime: string) => {
       if (file.size > MAX_PASTED_IMAGE_BYTES) {
@@ -2489,17 +2889,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         const commaIdx = dataUrl.indexOf(",");
         if (commaIdx < 0) return;
         const base64 = dataUrl.slice(commaIdx + 1);
-        setPastedImages((prev) => {
-          if (prev.length >= MAX_PASTED_IMAGES) return prev;
-          return [
-            ...prev,
-            {
-              id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              name: file.name || `screenshot-${prev.length + 1}.png`,
-              mimeType,
-              dataBase64: base64,
-            },
-          ];
+        updateSessionDraft(targetDraftKey, (cur) => {
+          if (cur.pastedImages.length >= MAX_PASTED_IMAGES) return cur;
+          return {
+            ...cur,
+            pastedImages: [
+              ...cur.pastedImages,
+              {
+                id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                name: file.name || `screenshot-${cur.pastedImages.length + 1}.png`,
+                mimeType,
+                dataBase64: base64,
+              },
+            ],
+          };
         });
       };
       reader.readAsDataURL(file);
@@ -2540,12 +2943,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
     // 1) Instant optimistic tab creation (0ms perceived latency)
     const tempId = `new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const defaultFocus = effectiveFocusedProject || activeProjectDirRef.current || openProjectsRef.current[0] || "";
     const optimisticThread = createEmptyThread(
       tempId,
       preferredModel || defaultModelIdRef.current,
       "New thread",
-      `Started new ${providerLabel} thread • ${pathBasename(targetDir)}.`,
-      targetDir
+      `Started new ${providerLabel} thread • ${pathBasename(defaultFocus || targetDir)}.`,
+      targetDir,
+      defaultFocus
     );
     setThreadsById((prev) => ({ ...prev, [tempId]: optimisticThread }));
     ensureOpenTab(tempId);
@@ -2594,6 +2999,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           }
           return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
         });
+        migrateSessionDraft(tempId, info.sessionId);
         if (activeSessionIdRef.current === tempId) {
           setCurrentSessionId(info.sessionId);
           activeSessionIdRef.current = info.sessionId;
@@ -2634,12 +3040,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
     // 1) Instant optimistic UI clear (0ms perceived latency)
     const tempId = `clearing-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const preservedFocus =
+      oldThread?.focusedProjectDir !== undefined
+        ? oldThread.focusedProjectDir
+        : activeProjectDirRef.current || openProjectsRef.current[0] || "";
     const optimisticThread = createEmptyThread(
       tempId,
       preferredModel || defaultModelIdRef.current,
       "New thread",
-      `Cleared chat • Started fresh ${providerLabel} session (${pathBasename(targetDir)}).`,
-      targetDir
+      `Cleared chat • Started fresh ${providerLabel} session (${pathBasename(preservedFocus || targetDir)}).`,
+      targetDir,
+      preservedFocus
     );
 
     if (oldSessionId) {
@@ -2669,10 +3080,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     setCurrentSessionId(tempId);
     activeSessionIdRef.current = tempId;
     setSavedThreadId(targetDir, provider, null);
-    setInput("");
-    setLineRefs([]);
-    setAttachedPaths([]);
-    setPastedImages([]);
+    if (oldSessionId) clearSessionDraft(oldSessionId);
+    clearSessionDraft(tempId);
     setEditingQueueId(null);
     scheduleFocusTextarea();
 
@@ -2734,6 +3143,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           }
           return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
         });
+        migrateSessionDraft(tempId, info.sessionId);
         if (activeSessionIdRef.current === tempId) {
           setCurrentSessionId(info.sessionId);
           activeSessionIdRef.current = info.sessionId;
@@ -2809,6 +3219,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       delete next[sessionId];
       return next;
     });
+    clearSessionDraft(sessionId);
     pruneExpandedThoughts(msgIdsToPrune);
 
     if (currentSessionId === sessionId && nextOpen.length > 0) {
@@ -3033,11 +3444,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               aria-selected={provider === "antigravity"}
               className={`provider-switch-btn ${provider === "antigravity" ? "active" : ""} ${runningCountByProvider.antigravity > 0 ? "has-running" : ""}`}
               onClick={() => provider !== "antigravity" && onProviderChange("antigravity")}
-              title={
-                runningCountByProvider.antigravity > 0
-                  ? `Dùng Google Antigravity (agy acp) • ${runningCountByProvider.antigravity} thread đang chạy`
-                  : "Dùng Google Antigravity (agy acp)"
-              }
             >
               {runningCountByProvider.antigravity > 0 ? (
                 <LogoLoading size={12} className="provider-running-star" />
@@ -3058,11 +3464,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               aria-selected={provider === "codex"}
               className={`provider-switch-btn ${provider === "codex" ? "active" : ""} ${runningCountByProvider.codex > 0 ? "has-running" : ""}`}
               onClick={() => provider !== "codex" && onProviderChange("codex")}
-              title={
-                runningCountByProvider.codex > 0
-                  ? `Dùng OpenAI Codex (codex app-server) • ${runningCountByProvider.codex} thread đang chạy`
-                  : "Dùng OpenAI Codex (codex app-server)"
-              }
             >
               {runningCountByProvider.codex > 0 ? (
                 <LogoLoading size={12} className="provider-running-star" />
@@ -3082,11 +3483,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               aria-selected={provider === "claude"}
               className={`provider-switch-btn ${provider === "claude" ? "active" : ""} ${runningCountByProvider.claude > 0 ? "has-running" : ""}`}
               onClick={() => provider !== "claude" && onProviderChange("claude")}
-              title={
-                runningCountByProvider.claude > 0
-                  ? `Dùng Anthropic Claude Code (claude CLI) • ${runningCountByProvider.claude} thread đang chạy`
-                  : "Dùng Anthropic Claude Code (claude CLI)"
-              }
             >
               {runningCountByProvider.claude > 0 ? (
                 <LogoLoading size={12} className="provider-running-star" />
@@ -3103,7 +3499,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           </div>
           <span
             className={`acp-dot ${status === "ready" && !isAuthenticated ? "connecting" : status}`}
-            title={status === "ready" && !isAuthenticated ? "Chưa đăng nhập" : status}
           />
         </div>
         <div className="agent-header-actions">
@@ -3111,7 +3506,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             <button
               className={`icon-btn ${historyOpen ? "active" : ""}`}
               onClick={handleToggleHistory}
-              title="Lịch sử các thread (mới nhất trước)"
+              aria-label="Lịch sử các thread"
               disabled={status !== "ready"}
             >
               <History size={14} />
@@ -3133,7 +3528,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                           historyScopeRef.current = "workspace";
                           void fetchSessions(activeThread?.workspaceDir || workspaceDir, undefined, "workspace");
                         }}
-                        title="Chỉ hiện threads thuộc workspace / các dự án đang mở"
                       >
                         Workspace
                       </button>
@@ -3145,7 +3539,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                           historyScopeRef.current = "all";
                           void fetchSessions(activeThread?.workspaceDir || workspaceDir, undefined, "all");
                         }}
-                        title="Hiện tất cả threads trên máy"
                       >
                         All
                       </button>
@@ -3154,7 +3547,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                       type="button"
                       className="icon-btn"
                       onClick={() => void fetchSessions(activeThread?.workspaceDir || workspaceDir)}
-                      title="Refresh threads"
+                      aria-label="Refresh threads"
                       disabled={historyLoading}
                     >
                       <RefreshCw size={11} className={historyLoading ? "spin" : ""} />
@@ -3163,7 +3556,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                       type="button"
                       className="history-new-btn"
                       onClick={handleNewSession}
-                      title="Mở thread song song mới"
                     >
                       <Plus size={11} />
                       <span>New</span>
@@ -3214,7 +3606,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                           type="button"
                           className={`history-item ${isCurrent ? "active" : ""}`}
                           onClick={() => void handleSelectSession(sess)}
-                          title={`${sess.title}\n${sess.updatedAt}`}
                         >
                           {isRunning ? (
                             <LogoLoading size={14} className="history-item-running-icon" />
@@ -3227,7 +3618,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                               <Clock size={10} />
                               <span>{formatThreadTime(sess.updatedAt)}</span>
                               {sess.cwd && (historyScope === "all" || sess.cwd !== workspaceDir) && (
-                                <span className="history-cwd-tag" title={sess.cwd}>
+                                <span className="history-cwd-tag">
                                   {pathBasename(sess.cwd)}
                                 </span>
                               )}
@@ -3249,7 +3640,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           <button
             className="icon-btn"
             onClick={() => void handleClearCurrentSession()}
-            title={`Clear tab hiện tại & tạo session mới (${MOD_SYMBOL}K)`}
+            aria-label="Clear tab hiện tại & tạo session mới"
             disabled={status !== "ready"}
           >
             <Eraser size={14} />
@@ -3257,7 +3648,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           <button
             className="icon-btn"
             onClick={handleNewSession}
-            title="New Parallel Thread (chạy song song)"
+            aria-label="New Parallel Thread"
             disabled={status !== "ready"}
           >
             <Plus size={14} />
@@ -3277,16 +3668,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                 key={tid}
                 className={`agent-thread-tab ${isActive ? "active" : ""} ${t.isStreaming ? "running" : ""}`}
                 onClick={() => handleSwitchThreadTab(tid)}
-                title={`${t.title}${t.workspaceDir ? ` (${pathBasename(t.workspaceDir)})` : ""}`}
               >
                 {t.isStreaming ? (
                   <LogoLoading size={13} className="thread-tab-spinner" />
                 ) : t.hasUnreadDone ? (
-                  <span className="thread-tab-done-dot" title="Hoàn thành" />
+                  <span className="thread-tab-done-dot" />
                 ) : null}
                 <span className="agent-thread-tab-title">{t.title}</span>
                 {t.queue.length > 0 && (
-                  <span className="thread-tab-queue-badge" title={`${t.queue.length} tin nhắn đang chờ`}>
+                  <span className="thread-tab-queue-badge">
                     +{t.queue.length}
                   </span>
                 )}
@@ -3295,7 +3685,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                     type="button"
                     className="agent-thread-tab-close"
                     onClick={(e) => handleCloseThreadTab(e, tid)}
-                    title="Đóng tab thread"
+                    aria-label="Đóng tab thread"
                   >
                     <X size={10} />
                   </button>
@@ -3328,7 +3718,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             type="button"
             className={`agent-subagent-pill ${subagentListOpen ? "open" : ""}`}
             onClick={() => setSubagentListOpen((v) => !v)}
-            title="Xem danh sách subagents và threads đang chạy"
           >
             <span className="agent-subagent-dot" aria-hidden="true" />
             <span className="agent-subagent-summary">
@@ -3354,7 +3743,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                       handleSwitchThreadTab(sa.sessionId);
                     }
                   }}
-                  title={`${sa.title} — ${sa.threadTitle}`}
                 >
                   <span className="agent-subagent-dot small" aria-hidden="true" />
                   <span className="agent-subagent-item-title">{sa.title}</span>
@@ -3375,7 +3763,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                           handleSwitchThreadTab(rt.sessionId);
                         }
                       }}
-                      title={rt.title}
                     >
                       <LogoLoading size={11} />
                       <span className="agent-subagent-item-title">{rt.title}</span>
@@ -3405,7 +3792,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             <ChatMessageRow
               key={msg.id}
               msg={msg}
-              workspaceDir={activeThread?.workspaceDir || workspaceDir}
+              workspaceDir={effectiveFocusedProject || activeThread?.workspaceDir || workspaceDir}
+              openProjects={openProjects}
               onOpenFile={onOpenFile}
               isThoughtOpen={!!expandedThoughts[msg.id]}
               isCurrentStreamingBubble={
@@ -3433,7 +3821,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             type="button"
             className={`chat-scroll-bottom-btn ${isStreaming ? "streaming" : ""}`}
             onClick={() => scrollToBottomNow(true)}
-            title="Cuộn xuống tin nhắn mới nhất"
+            aria-label="Cuộn xuống tin nhắn mới nhất"
           >
             <ArrowDown size={14} />
           </button>
@@ -3482,7 +3870,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                       <div
                         className="queued-item-text"
                         onDoubleClick={() => handleStartEditQueued(qItem)}
-                        title="Double-click hoặc bấm Sửa để chỉnh tin nhắn"
                       >
                         {qItem.rawPrompt.trim() || "(Attached files)"}
                       </div>
@@ -3499,7 +3886,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         type="button"
                         className="queued-action-btn save"
                         onClick={() => handleSaveEditQueued(currentSessionId, qItem.id)}
-                        title="Lưu thay đổi (Enter)"
                       >
                         <Check size={11} />
                         <span>Lưu</span>
@@ -3508,7 +3894,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         type="button"
                         className="queued-action-btn remove"
                         onClick={() => handleCancelEditQueued(currentSessionId)}
-                        title="Huỷ sửa (Esc)"
+                        aria-label="Huỷ sửa"
                       >
                         <X size={11} />
                       </button>
@@ -3519,7 +3905,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         type="button"
                         className="queued-action-btn edit"
                         onClick={() => handleStartEditQueued(qItem)}
-                        title="Chỉnh sửa tin nhắn đang chờ"
+                        aria-label="Chỉnh sửa tin nhắn đang chờ"
                       >
                         <Pencil size={11} />
                       </button>
@@ -3527,7 +3913,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         type="button"
                         className="queued-action-btn steer"
                         onClick={() => void handleSendQueuedNow(currentSessionId, qItem.id)}
-                        title="Dừng lượt hiện tại và gửi tin nhắn này ngay"
                       >
                         <CornerDownLeft size={11} />
                         <span>Gửi ngay</span>
@@ -3536,7 +3921,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         type="button"
                         className="queued-action-btn remove"
                         onClick={() => handleRemoveQueuedItem(currentSessionId, qItem.id)}
-                        title="Xoá khỏi hàng chờ"
+                        aria-label="Xoá khỏi hàng chờ"
                       >
                         <X size={11} />
                       </button>
@@ -3557,11 +3942,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             <div className="composer-chips">
               {lineRefs.map((ref) => {
                 const name = pathBasename(ref.path) || ref.path;
+                const bounds = parseLineRangeBounds(ref.lineRange);
                 return (
                   <span
                     key={ref.id}
                     className="context-chip active"
-                    title={`${ref.path}:${ref.lineRange}`}
+                    onClick={() => onOpenFile(ref.path, bounds.line, bounds.endLine)}
                   >
                     <AtSign size={10} />
                     <span>
@@ -3570,7 +3956,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                     <button
                       type="button"
                       className="attached-chip-remove"
-                      onClick={() => setLineRefs((prev) => prev.filter((r) => r.id !== ref.id))}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setLineRefs((prev) => prev.filter((r) => r.id !== ref.id));
+                      }}
                     >
                       <X size={10} />
                     </button>
@@ -3581,13 +3970,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               {attachedPaths.map((p) => {
                 const name = pathBasename(p) || p;
                 return (
-                  <span key={p} className="attached-chip" title={p}>
+                  <span
+                    key={p}
+                    className="attached-chip clickable"
+                    onClick={() => onOpenFile(p)}
+                  >
                     <FileIcon name={name} size={12} />
                     <span className="attached-chip-name">{name}</span>
                     <button
                       type="button"
                       className="attached-chip-remove"
-                      onClick={() => setAttachedPaths((prev) => prev.filter((x) => x !== p))}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setAttachedPaths((prev) => prev.filter((x) => x !== p));
+                      }}
                     >
                       <X size={10} />
                     </button>
@@ -3596,7 +3992,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               })}
 
               {pastedImages.map((img) => (
-                <span key={img.id} className="attached-chip image" title={img.name}>
+                <span key={img.id} className="attached-chip image">
                   <ImageIcon size={11} />
                   <span className="attached-chip-name">{img.name}</span>
                   <button
@@ -3654,18 +4050,92 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                 className="composer-tool-btn"
                 onClick={handleAttachButton}
                 disabled={status !== "ready"}
-                title="Đính kèm file / PDF / ảnh..."
+                aria-label="Đính kèm file / PDF / ảnh"
               >
                 <Paperclip size={13} />
               </button>
+
+              <div className="project-picker-wrap" ref={projectMenuRef}>
+                <button
+                  type="button"
+                  className={`model-picker-btn project-picker-btn ${projectMenuOpen ? "open" : ""}`}
+                  onClick={() => {
+                    setModelMenuOpen(false);
+                    setProjectMenuOpen((v) => !v);
+                  }}
+                  disabled={status !== "ready"}
+                >
+                  <FolderOpen size={11} className="accent-icon" />
+                  <span className="model-picker-label">{effectiveFocusedProjectLabel}</span>
+                  <ChevronUp size={12} className="model-picker-chevron" />
+                </button>
+
+                {projectMenuOpen && (
+                  <div className="model-popover project-popover">
+                    <div className="model-popover-header">
+                      <span>Project Focus</span>
+                      <span className="model-popover-hint">Thread này</span>
+                    </div>
+                    <div className="model-popover-list">
+                      {projectOptions.length > 1 && (
+                        <button
+                          type="button"
+                          className={`model-option ${effectiveFocusedProject === "" ? "selected" : ""}`}
+                          onClick={() => handleSelectThreadProject("")}
+                        >
+                          <span className="model-option-left">
+                            <span
+                              className={`model-active-dot ${effectiveFocusedProject === "" ? "on" : ""}`}
+                            />
+                            <span className="model-option-name">All projects</span>
+                          </span>
+                          {effectiveFocusedProject === "" && (
+                            <Check size={12} className="model-option-check" />
+                          )}
+                        </button>
+                      )}
+                      {projectOptions.map((opt) => {
+                        const isSelected = effectiveFocusedProject === opt.dir;
+                        return (
+                          <button
+                            key={opt.dir}
+                            type="button"
+                            className={`model-option ${isSelected ? "selected" : ""}`}
+                            onClick={() => handleSelectThreadProject(opt.dir)}
+                          >
+                            <span className="model-option-left">
+                              <span className={`model-active-dot ${isSelected ? "on" : ""}`} />
+                              <span className="model-option-name">{opt.label}</span>
+                            </span>
+                            {isSelected && <Check size={12} className="model-option-check" />}
+                          </button>
+                        );
+                      })}
+                      <div className="project-popover-sep" />
+                      <button
+                        type="button"
+                        className="model-option project-browse-opt"
+                        onClick={() => void handleBrowseThreadProject()}
+                      >
+                        <span className="model-option-left">
+                          <FolderOpen size={12} className="accent-icon" />
+                          <span className="model-option-name">Chọn thư mục khác...</span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <div className="model-picker-wrap" ref={modelMenuRef}>
                 <button
                   type="button"
                   className={`model-picker-btn ${modelMenuOpen ? "open" : ""}`}
-                  onClick={() => setModelMenuOpen((v) => !v)}
+                  onClick={() => {
+                    setProjectMenuOpen(false);
+                    setModelMenuOpen((v) => !v);
+                  }}
                   disabled={status !== "ready" || isStreaming || models.length === 0}
-                  title={`Switch ${providerLabel} Model`}
                 >
                   {provider === "codex" ? (
                     <Terminal size={11} className="accent-icon" />
@@ -3754,7 +4224,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                                         type="button"
                                         className={`model-seg-btn ${isSelected ? "selected" : ""}`}
                                         onClick={() => handleModelChange(m.modelId)}
-                                        title={m.name}
                                       >
                                         {shortLabel}
                                       </button>
@@ -3778,7 +4247,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                   type="button"
                   className="send-btn stop"
                   onClick={handleStop}
-                  title="Stop current thread"
+                  aria-label="Stop current thread"
                 >
                   <Square size={11} />
                 </button>
@@ -3787,11 +4256,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                 type="submit"
                 className={`send-btn ${isStreaming ? "queue-send" : ""}`}
                 disabled={status !== "ready" || !hasComposerContent}
-                title={
-                  isStreaming
-                    ? "Xếp vào hàng chờ (Enter)"
-                    : "Send (Enter)"
-                }
+                aria-label={isStreaming ? "Xếp vào hàng chờ" : "Send"}
               >
                 <ArrowUp size={14} />
               </button>
@@ -3828,7 +4293,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               </button>
             </div>
             <div className="rollback-modal-body">
-              <div className="rollback-prompt-preview" title={rollbackDialog.promptText}>
+              <div className="rollback-prompt-preview">
                 “{rollbackDialog.promptText.slice(0, 140)}
                 {rollbackDialog.promptText.length > 140 ? "…" : ""}”
               </div>
@@ -3852,7 +4317,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         type="button"
                         className="rollback-file-row"
                         onClick={() => onOpenFile(ch.absPath)}
-                        title={ch.absPath}
                       >
                         <span className={`rollback-status-badge st-${ch.status.toLowerCase()}`}>
                           {ch.status === "A"

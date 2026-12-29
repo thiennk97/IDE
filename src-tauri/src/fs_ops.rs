@@ -1191,9 +1191,10 @@ pub async fn find_symbol_definitions(
     }
 
     let esc = escape_regex_literal(sym);
-    // Matches definitions across Ruby/Rails, JS/TS/Vue, Python, Rust
+    // Matches definitions across Ruby/Rails, JS/TS/Vue/React, Python, Rust
+    // Avoids `==` / `===` / `=>` false positives by requiring `=([^=>]|$)`.
     let pattern = format!(
-        r"(^\s*(def\s+(self\.)?{esc}([\s(\n]|$)|class\s+([\w:]*::)?{esc}\b|module\s+([\w:]*::)?{esc}\b|scope\s+:{esc}\b|(has_many|has_one|belongs_to|delegate)\s+.*:{esc}\b|{esc}\s*=|((export\s+)?(async\s+)?(function|class|interface|type|const|let|var)\s+{esc}\b)|(pub\s+)?(async\s+)?(fn|struct|enum|trait|type)\s+{esc}\b)|\b{esc}\s*:\s*(async\s+)?function\b)",
+        r"(^\s*(def\s+(self\.)?{esc}([\s(\n]|$)|class\s+([\w:]*::)?{esc}\b|module\s+([\w:]*::)?{esc}\b|scope\s+:{esc}\b|(has_many|has_one|belongs_to|delegate)\s+.*:{esc}\b|{esc}\s*=([^=>]|$)|((export\s+(default\s+)?)?(declare\s+)?(async\s+)?(function\*?|class|interface|type|enum|const|let|var|namespace)\s+{esc}\b)|(export\s+)?(const|let|var)\s+(\[[^\]]*\b{esc}\b[^\]]*\]|\{{[^}}]*\b{esc}\b[^}}]*\}})\s*=|((public|private|protected|static|readonly|override|abstract|async|get|set)\s+)+(\*\s*)?{esc}\s*(<[^>{{}};]*>)?\s*\(|(\*\s*)?{esc}\s*(<[^>{{}};]*>)?\s*\(([^()]|\([^()]*\))*\)\s*(:\s*[^{{;]+)?\{{|(pub\s+)?(async\s+)?(fn|struct|enum|trait|type)\s+{esc}\b)|\b{esc}\s*:\s*(async\s+)?(function\*?\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)|\b(exports|module\.exports|this|[\w$]+\.prototype)\.{esc}\s*=([^=>]|$))",
         esc = esc
     );
 
@@ -1298,6 +1299,16 @@ pub async fn find_symbol_definitions(
     if let Some(pid) = child_pid {
         crate::deps::unregister_managed_pid(pid);
     }
+
+    // Prefer source implementations over `.d.ts` declarations and test/spec files
+    defs.sort_by_key(|d| {
+        let lower = d.rel_path.to_ascii_lowercase();
+        let is_dts = lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts");
+        let is_test = lower.contains(".test.")
+            || lower.contains(".spec.")
+            || lower.contains("__tests__");
+        (is_dts, is_test)
+    });
 
     Ok(defs)
 }

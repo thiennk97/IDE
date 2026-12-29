@@ -50,6 +50,16 @@ function isAncestorDir(dirPath: string, targetFilePath: string | null): boolean 
   return isSubpathOf(targetFilePath, dirPath);
 }
 
+function sameFileEntries(a: FileEntry[] | null, b: FileEntry[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].path !== b[i].path || a[i].name !== b[i].name || a[i].isDir !== b[i].isDir) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const TreeNode: React.FC<TreeNodeProps> = React.memo(
   ({
     entry,
@@ -88,14 +98,22 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
       async (force = false) => {
         if (!force && (childrenRef.current !== null || loadingRef.current)) return;
         const reqId = ++loadReqIdRef.current;
-        setLoading(true);
+        // Only show "Loading..." on initial expand; never flicker during background refreshes
+        const isInitialLoad = childrenRef.current === null;
+        if (isInitialLoad) {
+          setLoading(true);
+        }
         try {
           const items = await listDir(entry.path);
           if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
-          setChildren(items);
+          if (!sameFileEntries(childrenRef.current, items)) {
+            setChildren(items);
+          }
         } catch {
           if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
-          setChildren([]);
+          if (childrenRef.current === null || childrenRef.current.length > 0) {
+            setChildren([]);
+          }
         } finally {
           if (mountedRef.current && reqId === loadReqIdRef.current) {
             setLoading(false);
@@ -250,6 +268,9 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(
     refreshTrigger,
   }) => {
     const [entries, setEntries] = useState<FileEntry[]>([]);
+    const entriesRef = useRef<FileEntry[]>(entries);
+    entriesRef.current = entries;
+    const loadedRootRef = useRef<string>("");
     const [error, setError] = useState<string | null>(null);
     const [showAllRoot, setShowAllRoot] = useState(false);
 
@@ -260,13 +281,27 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(
     useEffect(() => {
       if (!rootPath) return;
       let cancelled = false;
+      const rootChanged = loadedRootRef.current !== rootPath;
+      if (rootChanged) {
+        loadedRootRef.current = rootPath;
+        entriesRef.current = [];
+        setEntries([]);
+      }
       setError(null);
       listDir(rootPath)
         .then((items) => {
-          if (!cancelled) setEntries(items);
+          if (!cancelled && !sameFileEntries(entriesRef.current, items)) {
+            setEntries(items);
+          }
         })
         .catch((e) => {
-          if (!cancelled) setError(String(e));
+          if (!cancelled) {
+            if (rootChanged) {
+              entriesRef.current = [];
+              setEntries([]);
+            }
+            setError(String(e));
+          }
         });
       return () => {
         cancelled = true;

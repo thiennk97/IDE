@@ -11,6 +11,7 @@ mod watcher;
 use acp::AcpState;
 use deps::DepsState;
 use fs_ops::SearchState;
+use git_ops::GitGutterCacheState;
 use lsp::LspState;
 use tauri::{Emitter, Manager};
 use terminal::TerminalState;
@@ -133,6 +134,7 @@ pub fn run() {
         })
         .manage(AcpState::default())
         .manage(DepsState::default())
+        .manage(GitGutterCacheState::default())
         .manage(LspState::default())
         .manage(SearchState::default())
         .manage(TerminalState::default())
