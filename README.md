@@ -3,12 +3,10 @@
 Lightweight Sublime-inspired desktop IDE (Tauri 2 + CodeMirror 6) với **Git Source Control**, **LSP (`ruby-lsp` / `typescript-language-server`)**, và tích hợp **Antigravity ACP (`agy acp`) / Codex / Claude** hỗ trợ chạy đa luồng (multi-thread) song song — hoạt động trên cả **macOS** và **Windows**.
 
 ## Multiple Threads (Đa luồng Agent)
-- **Tối đa 5 tab thread cùng lúc (`x/5`)**: Đủ 5 tab sẽ khóa nút `+`; mở hội thoại từ **History** sẽ tự thay vào tab đang rảnh.
-- **2 chế độ trên mỗi tab**:
-  - **`Code`** *(mặc định)*: Agent sửa file, chạy lệnh và tự chụp Git checkpoint để **Rollback chọn lọc từng file**.
-  - **`Ask`** *(Read-only)*: Chỉ đọc/điều tra bug, không sửa file và không tạo checkpoint.
-- **Chạy nhiều thread trên cùng 1 project**: Nên để **1 `Code` + nhiều `Ask`**, hoặc nhiều `Code` trên **các file tách biệt** (nếu sửa trùng 1 file, luồng ghi sau sẽ đè luồng ghi trước).
-- **An toàn file & Rollback**: Khi Agent sửa file đang mở (không có nháp chưa lưu), Editor **tự cập nhật realtime**; nếu anh đang gõ dở cùng file đó thì `autoSaveOnBlur` sẽ không ghi đè nhầm (chuột phải tab → **Reload from Disk**). Nút xác nhận Rollback tự khóa khi repo đang có thread khác chạy dở.
+- Mở tối đa **5 tab thread cùng lúc** (`x/5`); khi chạm `5/5`, nút `+` sẽ khóa và mở hội thoại từ **History** sẽ tự thay vào tab đang rảnh.
+- Mỗi tab giữ riêng **Project Focus**, **Model**, **bản nháp** và chọn được 1 trong 2 chế độ ở góc dưới ô chat:
+  - **`Code`**: Agent sửa file, chạy lệnh và hỗ trợ **Rollback** (có thể chọn từng file cần khôi phục).
+  - **`Ask`**: Chế độ chỉ đọc (không sửa file), phù hợp để hỏi đáp hoặc điều tra bug song song.
 
 ## Chạy Development & Test Local
 ```bash
