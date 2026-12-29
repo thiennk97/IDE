@@ -1843,6 +1843,10 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           <input
             ref={inlineInputRef}
             className="inline-agent-input"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             value={inlineInput}
             onChange={(e) => setInlineInput(e.target.value)}
             onKeyDown={(e) => {

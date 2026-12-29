@@ -3179,6 +3179,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                       className="history-search-input"
                       value={historySearch}
                       onChange={(e) => setHistorySearch(e.target.value)}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
                       placeholder="Tìm thread..."
                       autoFocus
                     />
@@ -3457,6 +3461,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                         className="queued-edit-input"
                         rows={2}
                         autoFocus
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
                         value={editingQueueText}
                         onChange={(e) => setEditingQueueText(e.target.value)}
                         onKeyDown={(e) => {
@@ -3607,6 +3615,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             ref={textareaRef}
             className="composer-textarea"
             rows={3}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onPaste={handlePaste}

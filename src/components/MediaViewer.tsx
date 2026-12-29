@@ -394,6 +394,10 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
             <input
               type="text"
               className="media-font-input"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               value={fontSample}
               onChange={(e) => setFontSample(e.target.value)}
               placeholder="Gõ chữ bất kỳ để xem thử font..."

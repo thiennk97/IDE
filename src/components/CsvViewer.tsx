@@ -214,6 +214,10 @@ export const CsvViewer: React.FC<CsvViewerProps> = ({ content, fileName }) => {
           <Search size={12} className="muted-icon" />
           <input
             className="csv-search-input"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Lọc dữ liệu trong bảng..."

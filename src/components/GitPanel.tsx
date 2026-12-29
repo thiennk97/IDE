@@ -275,6 +275,10 @@ export const GitPanel: React.FC<GitPanelProps> = React.memo(({
         <textarea
           className="git-commit-input"
           rows={2}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           value={commitMsg}
           onChange={(e) => setCommitMsg(e.target.value)}
           placeholder={`Commit message (${MOD_LABEL}+Enter to commit)`}

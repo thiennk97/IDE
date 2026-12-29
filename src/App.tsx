@@ -5536,6 +5536,10 @@ export default function App() {
             <input
               type="text"
               className="file-prompt-input"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               value={filePromptValue}
               onChange={(e) => setFilePromptValue(e.target.value)}
               onKeyDown={(e) => {

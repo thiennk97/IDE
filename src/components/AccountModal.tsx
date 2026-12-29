@@ -571,6 +571,10 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               <input
                 type="text"
                 className="account-code-input"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 value={authCode}
                 onChange={(e) => setAuthCode(e.target.value)}
                 placeholder="Dán Authorization Code từ Google vào đây (nếu được hỏi)..."
