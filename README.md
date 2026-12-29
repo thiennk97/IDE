@@ -1,6 +1,6 @@
 # MatchBoxIDE
 
-Lightweight Sublime-inspired desktop IDE (Tauri 2 + CodeMirror 6) với **Git Source Control**, **LSP (`ruby-lsp` / `typescript-language-server`)**, và tích hợp **Antigravity ACP (`agy acp`) / Codex / Claude** hỗ trợ chạy đa luồng (multi-thread) song song — hoạt động trên cả **macOS** và **Windows**.
+IDE desktop siêu nhẹ lấy cảm hứng từ Sublime Text (Tauri 2 + CodeMirror 6) tích hợp **Git Source Control**, **LSP (`ruby-lsp` / `typescript-language-server`)** và chạy đa luồng **Antigravity ACP (`agy acp`) / Codex / Claude** — hỗ trợ cả **macOS** và **Windows**.
 
 ## Multiple Threads (Đa luồng Agent)
 - Mở tối đa **5 tab thread cùng lúc** (`x/5`); khi chạm `5/5`, nút `+` sẽ khóa và mở hội thoại từ **History** sẽ tự thay vào tab đang rảnh.
@@ -11,32 +11,32 @@ Lightweight Sublime-inspired desktop IDE (Tauri 2 + CodeMirror 6) với **Git So
 ## Chạy Development & Test Local
 ```bash
 npm install
-npm run tauri:dev   # Chạy app local
-npm run test:be     # Chạy toàn bộ test Backend (Rust)
+npm run tauri:dev   # Chạy app ở chế độ dev local
+npm run test:be     # Chạy toàn bộ bộ test Backend (Rust)
 ```
 
-## Build & Package
+## Build & Đóng gói
 
 ### macOS (`.app` & `.dmg`)
 ```bash
 npm run release:mac
 ```
-Output: `MatchBoxIDE_0.1.0_aarch64.dmg` (and `src-tauri/target/release/bundle/dmg/`).
+File đầu ra: `src-tauri/target/release/bundle/dmg/MatchBoxIDE_*_aarch64.dmg`.
 
-#### Troubleshooting macOS install / permission errors
-Because the `.dmg` is not Apple-notarized yet, macOS may block installation or opening:
+#### Xử lý lỗi cài đặt / quyền mở app trên macOS
+Do bản `.dmg` chưa được Apple notarized, macOS có thể chặn khi cài hoặc mở lần đầu:
 
-- **"MatchBoxIDE is damaged and can't be opened"** or **"cannot be verified" (Gatekeeper):**
+- **Lỗi `"MatchBoxIDE is damaged and can't be opened"` hoặc `"cannot be verified"` (Gatekeeper):**
   ```bash
-  # Remove macOS quarantine attribute
+  # Gỡ cờ quarantine của macOS
   xattr -cr /Applications/MatchBoxIDE.app
-  # Or with sudo if /Applications requires admin permission
+  # Hoặc thêm sudo nếu /Applications yêu cầu quyền admin
   sudo xattr -cr /Applications/MatchBoxIDE.app
   ```
-  You can also allow it via **System Settings → Privacy & Security → Open Anyway** (or right-click `MatchBoxIDE.app` → **Open**).
+  Hoặc mở qua **System Settings → Privacy & Security → Open Anyway** (hay chuột phải `MatchBoxIDE.app` → **Open**).
 
-- **No admin permission to install into `/Applications`:**
-  Copy the app to your user `~/Applications` folder instead:
+- **Không có quyền admin để cài vào `/Applications`:**
+  Chép app vào thư mục `~/Applications` của user:
   ```bash
   mkdir -p ~/Applications
   cp -R /Volumes/MatchBoxIDE/MatchBoxIDE.app ~/Applications/
@@ -48,21 +48,21 @@ Because the `.dmg` is not Apple-notarized yet, macOS may block installation or o
 ```bash
 npm run release:win
 ```
-Output: `src-tauri/target/release/bundle/nsis/MatchBoxIDE_0.1.0_x64-setup.exe` (copied to `MatchBoxIDE_0.1.0_x64-setup.exe`).
+File đầu ra: `src-tauri/target/release/bundle/nsis/MatchBoxIDE_*_x64-setup.exe`.
 
-### Automated Cross-Platform Build (macOS + Windows)
-GitHub Actions workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) builds both macOS (`.dmg`) and Windows (`-setup.exe` / `.msi`) on `v*` tags or manual workflow dispatch.
+### Build tự động đa nền tảng (macOS + Windows)
+Workflow GitHub Actions [`.github/workflows/build.yml`](.github/workflows/build.yml) tự động build cả macOS (`.dmg`) và Windows (`-setup.exe` / `.msi`) khi push tag `v*` hoặc chạy thủ công (workflow dispatch).
 
-## Keyboard Shortcuts
-- `Cmd+P` / `Ctrl+P`: Goto Anything (fuzzy file open, supports `file:line`)
-- `Cmd+Shift+F` / `Ctrl+Shift+F`: Ripgrep search across workspace
-- `Cmd+Shift+G` / `Ctrl+Shift+G`: Open Git Source Control & Diff panel
-- `Cmd+S` / `Ctrl+S`: Save active file
-- `Cmd+W` / `Ctrl+W`: Close active tab
-- `Cmd+D` / `Ctrl+D`: Multi-cursor select next occurrence
-- `Cmd+/` / `Ctrl+/`: Toggle comment
-- `F12` or `Cmd+Click` / `Ctrl+Click`: Go to Definition (LSP)
-- `Cmd+I` / `Ctrl+I`: Inline Antigravity prompt on active line / selection
-- `Cmd+B` / `Ctrl+B`: Toggle left sidebar (Files / Search / Git)
-- `Cmd+L` / `Ctrl+L`: Attach active file/line to Agent sidebar
-- `Ctrl+-` / `Ctrl+Shift+-` (macOS) or `Alt+Left` / `Alt+Right` (Windows): Navigate Back / Forward
+## Phím tắt
+- `Cmd+P` / `Ctrl+P`: Mở file nhanh (hỗ trợ `file:line`)
+- `Cmd+Shift+F` / `Ctrl+Shift+F`: Tìm kiếm toàn workspace (Ripgrep)
+- `Cmd+Shift+G` / `Ctrl+Shift+G`: Mở bảng Git Source Control & Diff
+- `Cmd+S` / `Ctrl+S`: Lưu file hiện tại
+- `Cmd+W` / `Ctrl+W`: Đóng tab hiện tại
+- `Cmd+D` / `Ctrl+D`: Multi-cursor chọn lần xuất hiện tiếp theo
+- `Cmd+/` / `Ctrl+/`: Bật/tắt comment
+- `F12` hoặc `Cmd+Click` / `Ctrl+Click`: Nhảy tới định nghĩa (Go to Definition - LSP)
+- `Cmd+I` / `Ctrl+I`: Gọi prompt Antigravity inline tại dòng / đoạn đang bôi đen
+- `Cmd+B` / `Ctrl+B`: Ẩn/hiện thanh sidebar trái (Files / Search / Git)
+- `Cmd+L` / `Ctrl+L`: Đính kèm file/dòng đang chọn vào Agent sidebar
+- `Ctrl+-` / `Ctrl+Shift+-` (macOS) hoặc `Alt+Left` / `Alt+Right` (Windows): Quay lại / đi tiếp vị trí con trỏ
