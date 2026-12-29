@@ -3574,10 +3574,19 @@ export default function App() {
         lspToSend.push({ ...note, docVersion: nextDocVer });
       }
 
+      const eligiblePaths = new Set<string>();
       for (const [path, patch] of updates.entries()) {
+        const cur = currentTabs.find((t) => t.path === path);
+        if (!cur) continue;
+        if (!forceReload && isCurDirty(cur)) continue;
+        eligiblePaths.add(path);
+      }
+
+      for (const [path, patch] of updates.entries()) {
+        if (!eligiblePaths.has(path)) continue;
         if (patch.content !== undefined) {
           const cur = currentTabs.find((t) => t.path === path);
-          if (cur && (forceReload || !isCurDirty(cur))) {
+          if (cur) {
             tabBuffersRef.current.set(path, patch.content);
             if (patch.docVersion === undefined) {
               const nextDocVer = (docVersionsRef.current.get(path) ?? cur.docVersion) + 1;
@@ -3588,16 +3597,20 @@ export default function App() {
         }
       }
 
+      if (eligiblePaths.size === 0) return;
+
       setTabs((prev) =>
         prev.map((t) => {
+          if (!eligiblePaths.has(t.path)) return t;
           const patch = updates.get(t.path);
           if (!patch) return t;
-          if (!forceReload && isCurDirty(t)) return t;
           return { ...t, ...patch };
         })
       );
+      setGitRefreshSeq((n) => n + 1);
 
       for (const note of lspToSend) {
+        if (!eligiblePaths.has(note.path)) continue;
         void lspDidChange(note.serverKey, note.path, note.content, note.docVersion);
       }
     },
@@ -3710,7 +3723,8 @@ export default function App() {
       };
 
       for (const absPath of ev.upsertFiles) {
-        if (!tryInsertNewFile(absPath)) {
+        const inserted = tryInsertNewFile(absPath);
+        if (!inserted || tabsRef.current.some((t) => isSamePath(t.path, absPath))) {
           atomicSavedExistingPaths.push(absPath);
         }
       }
