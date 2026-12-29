@@ -221,11 +221,18 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
           return false;
         }
 
-        // Clear terminal: Cmd+K (macOS) / Ctrl+K or Ctrl+Shift+K (Win/Linux)
-        if (mod && !ev.altKey && key === "k" && (IS_MAC ? !ev.shiftKey : true)) {
+        // Clear terminal: Cmd+K / Cmd+L (macOS) / Ctrl+K or Ctrl+Shift+K or Ctrl+Shift+L (Win/Linux)
+        if (
+          (mod && !ev.altKey && key === "k" && (IS_MAC ? !ev.shiftKey : true)) ||
+          (IS_MAC && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && key === "l") ||
+          (!IS_MAC && ev.ctrlKey && ev.shiftKey && !ev.altKey && key === "l")
+        ) {
           ev.preventDefault();
           ev.stopPropagation();
           xterm.clear();
+          if (key === "l") {
+            void termWrite(id, "\x0c");
+          }
           return false;
         }
 

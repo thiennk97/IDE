@@ -656,6 +656,55 @@ body,
   margin-bottom: 4px;
 }
 
+.project-group.dragging > .project-header {
+  opacity: 0.45;
+}
+
+.project-group.drag-over-above > .project-header {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.project-group.drag-over-below > .project-header {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.project-reorder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.project-header:hover .project-reorder-actions {
+  opacity: 1;
+}
+
+.project-move-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.project-move-btn:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+.project-move-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
 .project-header {
   display: flex;
   align-items: center;

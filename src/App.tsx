@@ -7,7 +7,10 @@ import { relaunch as relaunchApp } from "@tauri-apps/plugin-process";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpCircle,
+  ArrowUpToLine,
   Check,
   ChevronDown,
   ChevronRight,
@@ -452,7 +455,18 @@ export default function App() {
     return safeGetStorage(ACTIVE_PROJECT_KEY) || "";
   });
 
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    for (const p of projects) {
+      initial[p] = true;
+    }
+    return initial;
+  });
+  const [draggedProjectDir, setDraggedProjectDir] = useState<string | null>(null);
+  const [dragOverProject, setDragOverProject] = useState<{
+    dir: string;
+    position: "above" | "below";
+  } | null>(null);
   const [themeName, setThemeName] = useState<EditorThemeName>(() => {
     const saved = safeGetStorage(THEME_STORAGE_KEY);
     return isEditorThemeName(saved) ? saved : "mariana";
@@ -1270,6 +1284,69 @@ export default function App() {
     }
   };
 
+  const reorderProjects = useCallback(
+    (updater: (prev: string[]) => string[]) => {
+      setProjects((prev) => {
+        const next = updater(prev);
+        if (next !== prev) {
+          safeSetStorage(PROJECTS_STORAGE_KEY, JSON.stringify(next));
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const moveProjectByOffset = useCallback(
+    (projDir: string, delta: -1 | 1, e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      reorderProjects((prev) => {
+        const idx = prev.indexOf(projDir);
+        if (idx === -1) return prev;
+        const targetIdx = idx + delta;
+        if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [item] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, item);
+        return next;
+      });
+    },
+    [reorderProjects]
+  );
+
+  const moveProjectToTop = useCallback(
+    (projDir: string) => {
+      reorderProjects((prev) => {
+        const idx = prev.indexOf(projDir);
+        if (idx <= 0) return prev;
+        const next = [...prev];
+        const [item] = next.splice(idx, 1);
+        next.unshift(item);
+        return next;
+      });
+    },
+    [reorderProjects]
+  );
+
+  const dropProjectAt = useCallback(
+    (fromDir: string, toDir: string, position: "above" | "below") => {
+      if (!fromDir || !toDir || fromDir === toDir) return;
+      reorderProjects((prev) => {
+        const fromIdx = prev.indexOf(fromDir);
+        const toIdx = prev.indexOf(toDir);
+        if (fromIdx === -1 || toIdx === -1) return prev;
+        const next = [...prev];
+        const [item] = next.splice(fromIdx, 1);
+        let insertIdx = next.indexOf(toDir);
+        if (insertIdx === -1) return prev;
+        if (position === "below") insertIdx += 1;
+        next.splice(insertIdx, 0, item);
+        return next;
+      });
+    },
+    [reorderProjects]
+  );
+
   const openFile = useCallback(
     async (absPath: string, line?: number, ownerProject?: string, forceText = false) => {
       if (activeTabPathRef.current && activeTabPathRef.current !== absPath) {
@@ -2002,7 +2079,11 @@ export default function App() {
   }, [activeTab?.path, activeTab?.isImageTab, activeTab?.isMediaTab, lspServers, ensureLspForFile]);
 
   // Auto-expand the containing project group in the left sidebar when switching active file
+  // (skip initial mount so all project folders start collapsed when reopening the IDE)
+  const prevActiveTabForExpandRef = useRef<string | null>(activeTabPath);
   useEffect(() => {
+    if (prevActiveTabForExpandRef.current === activeTabPath) return;
+    prevActiveTabForExpandRef.current = activeTabPath;
     if (!activeTabPath) return;
     const ownerProj = projects.find((p) => isSubpathOf(activeTabPath, p));
     if (ownerProj) {
@@ -3141,6 +3222,9 @@ export default function App() {
         e.preventDefault();
         setShowLeft((v) => !v);
       } else if (key === "l" && !e.shiftKey && !e.altKey) {
+        if (e.target instanceof Element && e.target.closest(".terminal-panel")) {
+          return;
+        }
         e.preventDefault();
         setShowRight(true);
         const curPath = activeTabPathRef.current;
@@ -3942,17 +4026,73 @@ export default function App() {
                       </button>
                     </div>
                   ) : (
-                    projects.map((projDir) => {
+                    projects.map((projDir, projIdx) => {
                       const projName = pathBasename(projDir) || projDir;
                       const isActiveProject = projDir === workspaceDir;
                       const isCollapsed = !!collapsedProjects[projDir];
+                      const isDragging = draggedProjectDir === projDir;
+                      const dragPos =
+                        dragOverProject && dragOverProject.dir === projDir
+                          ? dragOverProject.position
+                          : null;
                       return (
                         <div
                           key={projDir}
-                          className="project-group"
+                          className={`project-group${isActiveProject ? " active-project" : ""}${
+                            isDragging ? " dragging" : ""
+                          }${dragPos === "above" ? " drag-over-above" : ""}${
+                            dragPos === "below" ? " drag-over-below" : ""
+                          }`}
                         >
                           <div
                             className="project-header"
+                            draggable={projects.length > 1}
+                            onDragStart={(e) => {
+                              setDraggedProjectDir(projDir);
+                              e.dataTransfer.effectAllowed = "move";
+                              try {
+                                e.dataTransfer.setData("text/plain", projDir);
+                              } catch {
+                                // ignore WebView restrictions
+                              }
+                            }}
+                            onDragOver={(e) => {
+                              if (!draggedProjectDir || draggedProjectDir === projDir) return;
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = "move";
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const position: "above" | "below" =
+                                e.clientY < rect.top + rect.height / 2 ? "above" : "below";
+                              setDragOverProject((prev) =>
+                                prev && prev.dir === projDir && prev.position === position
+                                  ? prev
+                                  : { dir: projDir, position }
+                              );
+                            }}
+                            onDragLeave={(e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                setDragOverProject((prev) =>
+                                  prev && prev.dir === projDir ? null : prev
+                                );
+                              }
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const fromDir =
+                                draggedProjectDir || e.dataTransfer.getData("text/plain");
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const position: "above" | "below" =
+                                e.clientY < rect.top + rect.height / 2 ? "above" : "below";
+                              if (fromDir && fromDir !== projDir) {
+                                dropProjectAt(fromDir, projDir, position);
+                              }
+                              setDraggedProjectDir(null);
+                              setDragOverProject(null);
+                            }}
+                            onDragEnd={() => {
+                              setDraggedProjectDir(null);
+                              setDragOverProject(null);
+                            }}
                             onClick={() => {
                               setCollapsedProjects((prev) => ({
                                 ...prev,
@@ -3975,6 +4115,28 @@ export default function App() {
                             <span className="project-name">{projName}</span>
                             {isActiveProject && gitStatus.changedCount > 0 && (
                               <span className="project-git-count">{gitStatus.changedCount}</span>
+                            )}
+                            {projects.length > 1 && (
+                              <span className="project-reorder-actions">
+                                <button
+                                  type="button"
+                                  className="project-move-btn"
+                                  disabled={projIdx === 0}
+                                  onClick={(e) => moveProjectByOffset(projDir, -1, e)}
+                                  title="Di chuyển dự án lên trên"
+                                >
+                                  <ArrowUp size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="project-move-btn"
+                                  disabled={projIdx === projects.length - 1}
+                                  onClick={(e) => moveProjectByOffset(projDir, 1, e)}
+                                  title="Di chuyển dự án xuống dưới"
+                                >
+                                  <ArrowDown size={12} />
+                                </button>
+                              </span>
                             )}
                             <button
                               className="project-remove-btn"
@@ -4888,6 +5050,49 @@ export default function App() {
             )}
 
             <div className="context-menu-sep" />
+
+            {isProjectRoot && projects.length > 1 && (() => {
+              const pIdx = projects.indexOf(rootPath);
+              if (pIdx === -1) return null;
+              return (
+                <>
+                  <button
+                    className="context-menu-item"
+                    disabled={pIdx === 0}
+                    onClick={() => {
+                      setContextMenu(null);
+                      moveProjectToTop(rootPath);
+                    }}
+                  >
+                    <ArrowUpToLine size={13} />
+                    <span>Move Project to Top</span>
+                  </button>
+                  <button
+                    className="context-menu-item"
+                    disabled={pIdx === 0}
+                    onClick={() => {
+                      setContextMenu(null);
+                      moveProjectByOffset(rootPath, -1);
+                    }}
+                  >
+                    <ArrowUp size={13} />
+                    <span>Move Project Up</span>
+                  </button>
+                  <button
+                    className="context-menu-item"
+                    disabled={pIdx === projects.length - 1}
+                    onClick={() => {
+                      setContextMenu(null);
+                      moveProjectByOffset(rootPath, 1);
+                    }}
+                  >
+                    <ArrowDown size={13} />
+                    <span>Move Project Down</span>
+                  </button>
+                  <div className="context-menu-sep" />
+                </>
+              );
+            })()}
 
             {!isProjectRoot && (
               <>
