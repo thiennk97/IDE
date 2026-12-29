@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Tắt triệt để tiên đoán từ / autocorrect / spellcheck của hệ thống trên toàn bộ ô Search All (Grep), Find/Replace (Cmd+F), Quick Open (Cmd+P), Command Palette và editor code."
+          BODY="MatchBoxIDE ${TAG} — Tắt triệt để tiên đoán từ / autocorrect / spellcheck của hệ thống trên Search All (Grep), Find/Replace (Cmd+F), Quick Open (Cmd+P), Command Palette và editor code; sửa lỗi đổi theme (từ statusbar / Command Palette), Word Wrap và zoom font bị reset về mặc định sau khi mở lại app."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

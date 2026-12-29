@@ -3183,13 +3183,17 @@ export default function App() {
         void saveActiveFile();
       } else if (key === "=" || key === "+") {
         e.preventDefault();
-        setFontSize((s) => Math.min(22, s + 1));
+        patchIdeSettingsRef.current({
+          editorFontSize: Math.min(22, ideSettingsRef.current.editorFontSize + 1),
+        });
       } else if (key === "-") {
         e.preventDefault();
-        setFontSize((s) => Math.max(10, s - 1));
+        patchIdeSettingsRef.current({
+          editorFontSize: Math.max(10, ideSettingsRef.current.editorFontSize - 1),
+        });
       } else if (key === "0") {
         e.preventDefault();
-        setFontSize(14);
+        patchIdeSettingsRef.current({ editorFontSize: 14 });
       }
     };
 
@@ -3288,6 +3292,8 @@ export default function App() {
     }),
     [themeName, iconPackId, fontSize, extraSettings]
   );
+  const ideSettingsRef = useRef<IdeSettings>(ideSettings);
+  ideSettingsRef.current = ideSettings;
 
   const handleIdeSettingsChange = useCallback((next: IdeSettings) => {
     setThemeName(next.themeName);
@@ -3334,6 +3340,15 @@ export default function App() {
     handleIdeSettingsChange(DEFAULT_IDE_SETTINGS);
     showToast("Đã khôi phục cài đặt mặc định");
   }, [handleIdeSettingsChange, showToast]);
+
+  const patchIdeSettings = useCallback(
+    (partial: Partial<IdeSettings>) => {
+      handleIdeSettingsChange({ ...ideSettingsRef.current, ...partial });
+    },
+    [handleIdeSettingsChange]
+  );
+  const patchIdeSettingsRef = useRef(patchIdeSettings);
+  patchIdeSettingsRef.current = patchIdeSettings;
 
   const splitTab = useMemo(
     () => (splitTabPath ? tabs.find((t) => t.path === splitTabPath) || null : null),
@@ -3462,7 +3477,7 @@ export default function App() {
         label: extraSettings.wordWrap ? "Disable Word Wrap" : "Enable Word Wrap",
         keywords: "wrap lines",
         action: () =>
-          setExtraSettings((prev) => ({ ...prev, wordWrap: !prev.wordWrap })),
+          patchIdeSettingsRef.current({ wordWrap: !ideSettingsRef.current.wordWrap }),
       },
       {
         id: "toggle-left",
@@ -3591,14 +3606,20 @@ export default function App() {
         category: "View",
         label: "Zoom In Editor Font",
         shortcut: `${MOD_SYMBOL}+`,
-        action: () => setFontSize((s) => Math.min(22, s + 1)),
+        action: () =>
+          patchIdeSettingsRef.current({
+            editorFontSize: Math.min(22, ideSettingsRef.current.editorFontSize + 1),
+          }),
       },
       {
         id: "zoom-out",
         category: "View",
         label: "Zoom Out Editor Font",
         shortcut: `${MOD_SYMBOL}-`,
-        action: () => setFontSize((s) => Math.max(10, s - 1)),
+        action: () =>
+          patchIdeSettingsRef.current({
+            editorFontSize: Math.max(10, ideSettingsRef.current.editorFontSize - 1),
+          }),
       },
     ];
 
@@ -3626,7 +3647,7 @@ export default function App() {
         category: "Theme",
         label: `Color Theme: ${t.label}`,
         keywords: "color dark light appearance",
-        action: () => setThemeName(t.id),
+        action: () => patchIdeSettingsRef.current({ themeName: t.id }),
       });
     }
     return base;
@@ -4691,7 +4712,7 @@ export default function App() {
                         type="button"
                         className={`theme-option ${isSelected ? "selected" : ""}`}
                         onClick={() => {
-                          setThemeName(opt.id);
+                          patchIdeSettings({ themeName: opt.id });
                           setThemeMenuOpen(false);
                         }}
                       >
