@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { computeDragSwapTarget, reorderItemByIndex } from "../lib/tabOrderUtils";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowDown,
@@ -1326,6 +1327,21 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const lastAutoApproveRef = useRef<boolean>(autoApprove);
   const openThreadIdsRef = useRef<string[]>(openThreadIds);
   openThreadIdsRef.current = openThreadIds;
+  const threadTabsScrollRef = useRef<HTMLDivElement>(null);
+  const threadTabElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const threadCountPillRef = useRef<HTMLSpanElement>(null);
+  const threadTabGhostElRef = useRef<HTMLDivElement>(null);
+  const threadTabGhostLeftRef = useRef(0);
+  const suppressThreadTabClickRef = useRef(false);
+  const activeThreadDragCleanupRef = useRef<(() => void) | null>(null);
+  const [threadTabDragGhost, setThreadTabDragGhost] = useState<{
+    id: string;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    isActive: boolean;
+  } | null>(null);
 
   // Refs for async concurrent ACP event routing without stale closures
   const activeSessionIdRef = useRef<string>("");
@@ -3787,6 +3803,195 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isVisible]);
 
+  useEffect(() => {
+    return () => {
+      activeThreadDragCleanupRef.current?.();
+    };
+  }, []);
+
+  const startThreadTabDrag = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, tid: string, isActive: boolean) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement).closest(".agent-thread-tab-close")) return;
+      const visibleCount = openThreadIdsRef.current.filter((id) =>
+        Boolean(threadsByIdRef.current[id])
+      ).length;
+      if (visibleCount < 2) return;
+
+      activeThreadDragCleanupRef.current?.();
+
+      const tabEl = e.currentTarget;
+      const startRect = tabEl.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const pointerOffsetX = startX - startRect.left;
+
+      let isDragging = false;
+      let latestClientX = startX;
+      let lastSwapAt = 0;
+      let autoScrollRaf: number | null = null;
+      let finished = false;
+
+      const computeClampedLeft = (clientX: number) => {
+        const scrollEl = threadTabsScrollRef.current;
+        const rawLeft = clientX - pointerOffsetX;
+        if (!scrollEl) return rawLeft;
+        const barRect = scrollEl.getBoundingClientRect();
+        const minLeft = barRect.left + 2;
+        const pillRect = threadCountPillRef.current?.getBoundingClientRect();
+        const rightBound =
+          pillRect && pillRect.left > barRect.left + startRect.width
+            ? pillRect.left - startRect.width - 4
+            : barRect.right - startRect.width + 6;
+        const maxLeft = Math.max(minLeft, rightBound);
+        return Math.max(minLeft, Math.min(rawLeft, maxLeft));
+      };
+
+      const animateNeighborFlip = (neighborId: string, beforeLeft: number) => {
+        window.requestAnimationFrame(() => {
+          const el = threadTabElsRef.current.get(neighborId);
+          if (!el) return;
+          const afterLeft = el.getBoundingClientRect().left;
+          const dx = beforeLeft - afterLeft;
+          if (Math.abs(dx) <= 0.5) return;
+          el.style.transition = "none";
+          el.style.transform = `translateX(${dx}px)`;
+          void el.offsetWidth;
+          el.style.transition = "transform 160ms cubic-bezier(0.2, 0.9, 0.2, 1)";
+          el.style.transform = "";
+          window.setTimeout(() => {
+            el.style.transition = "";
+          }, 175);
+        });
+      };
+
+      const maybeLiveSwap = (clientX: number) => {
+        const now = performance.now();
+        if (now - lastSwapAt < 45) return;
+
+        const currentIds = openThreadIdsRef.current;
+        const fromIdx = currentIds.indexOf(tid);
+        if (fromIdx === -1) return;
+
+        const ghostCenterX = computeClampedLeft(clientX) + startRect.width / 2;
+        const leftEl = fromIdx > 0 ? threadTabElsRef.current.get(currentIds[fromIdx - 1]) : undefined;
+        const rightEl =
+          fromIdx < currentIds.length - 1
+            ? threadTabElsRef.current.get(currentIds[fromIdx + 1])
+            : undefined;
+        const leftRect = leftEl ? leftEl.getBoundingClientRect() : null;
+        const rightRect = rightEl ? rightEl.getBoundingClientRect() : null;
+
+        const targetIdx = computeDragSwapTarget(
+          fromIdx,
+          ghostCenterX,
+          leftRect,
+          rightRect,
+          currentIds.length
+        );
+        if (targetIdx === null) return;
+
+        const neighborId = currentIds[targetIdx];
+        const beforeLeft =
+          targetIdx < fromIdx ? (leftRect ? leftRect.left : null) : rightRect ? rightRect.left : null;
+        const next = reorderItemByIndex(currentIds, fromIdx, targetIdx);
+        openThreadIdsRef.current = next;
+        setOpenThreadIds(next);
+        lastSwapAt = now;
+
+        if (beforeLeft !== null) {
+          animateNeighborFlip(neighborId, beforeLeft);
+        }
+      };
+
+      const stepAutoScroll = () => {
+        if (!isDragging || finished) return;
+        const scrollEl = threadTabsScrollRef.current;
+        if (scrollEl) {
+          const barRect = scrollEl.getBoundingClientRect();
+          if (latestClientX < barRect.left + 28) {
+            scrollEl.scrollLeft -= 8;
+            maybeLiveSwap(latestClientX);
+          } else if (latestClientX > barRect.right - 28) {
+            scrollEl.scrollLeft += 8;
+            maybeLiveSwap(latestClientX);
+          }
+          if (threadTabGhostElRef.current) {
+            const nextLeft = computeClampedLeft(latestClientX);
+            threadTabGhostLeftRef.current = nextLeft;
+            threadTabGhostElRef.current.style.left = `${nextLeft}px`;
+          }
+        }
+        autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+      };
+
+      const finishDrag = () => {
+        if (finished) return;
+        finished = true;
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", finishDrag);
+        window.removeEventListener("blur", finishDrag);
+        window.removeEventListener("keydown", onKeyDown, true);
+        if (autoScrollRaf !== null) {
+          window.cancelAnimationFrame(autoScrollRaf);
+          autoScrollRaf = null;
+        }
+        document.body.classList.remove("tab-dragging");
+        activeThreadDragCleanupRef.current = null;
+
+        if (isDragging) {
+          suppressThreadTabClickRef.current = true;
+          window.setTimeout(() => {
+            suppressThreadTabClickRef.current = false;
+          }, 80);
+        }
+
+        setThreadTabDragGhost(null);
+      };
+
+      const onMouseMove = (ev: MouseEvent) => {
+        latestClientX = ev.clientX;
+        if (!isDragging) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+          isDragging = true;
+          document.body.classList.add("tab-dragging");
+          const nextLeft = computeClampedLeft(ev.clientX);
+          threadTabGhostLeftRef.current = nextLeft;
+          setThreadTabDragGhost({
+            id: tid,
+            left: nextLeft,
+            top: startRect.top,
+            width: startRect.width,
+            height: startRect.height,
+            isActive,
+          });
+          autoScrollRaf = window.requestAnimationFrame(stepAutoScroll);
+        } else if (threadTabGhostElRef.current) {
+          const nextLeft = computeClampedLeft(ev.clientX);
+          threadTabGhostLeftRef.current = nextLeft;
+          threadTabGhostElRef.current.style.left = `${nextLeft}px`;
+        }
+
+        maybeLiveSwap(ev.clientX);
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (isDragging && ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finishDrag();
+        }
+      };
+
+      activeThreadDragCleanupRef.current = finishDrag;
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", finishDrag);
+      window.addEventListener("blur", finishDrag);
+      window.addEventListener("keydown", onKeyDown, true);
+    },
+    []
+  );
+
   const handleSwitchThreadTab = (sessionId: string) => {
     if (!threadsById[sessionId]) return;
     setCurrentSessionId(sessionId);
@@ -4320,49 +4525,96 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
       {/* Concurrent Multi-Thread Tabs Bar (Antigravity-style parallel agents) */}
       {showThreadTabs && (
-        <div className="agent-thread-tabs">
-          {openThreadIds.map((tid) => {
-            const t = threadsById[tid];
-            if (!t) return null;
-            const isActive = tid === currentSessionId;
+        <>
+          <div
+            className="agent-thread-tabs"
+            ref={threadTabsScrollRef}
+            onWheel={(e) => {
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && threadTabsScrollRef.current) {
+                threadTabsScrollRef.current.scrollLeft += e.deltaY;
+              }
+            }}
+          >
+            {openThreadIds.map((tid) => {
+              const t = threadsById[tid];
+              if (!t) return null;
+              const isActive = tid === currentSessionId;
+              const isDragging = threadTabDragGhost?.id === tid;
+              return (
+                <div
+                  key={tid}
+                  ref={(el) => {
+                    if (el) threadTabElsRef.current.set(tid, el);
+                    else threadTabElsRef.current.delete(tid);
+                  }}
+                  className={`agent-thread-tab ${isActive ? "active" : ""} ${t.isStreaming ? "running" : ""} ${isDragging ? "dragging-slot" : ""}`}
+                  onMouseDown={(e) => startThreadTabDrag(e, tid, isActive)}
+                  onClick={() => {
+                    if (suppressThreadTabClickRef.current) return;
+                    handleSwitchThreadTab(tid);
+                  }}
+                  title={`${t.title}${t.focusedProjectDir ? ` (${pathBasename(t.focusedProjectDir)})` : ""}`}
+                >
+                  {t.isStreaming ? (
+                    <LogoLoading size={13} className="thread-tab-spinner" />
+                  ) : t.hasUnreadDone ? (
+                    <span className="thread-tab-done-dot" />
+                  ) : null}
+                  <span className="agent-thread-tab-title">{t.title}</span>
+                  {t.queue.length > 0 && (
+                    <span className="thread-tab-queue-badge">
+                      +{t.queue.length}
+                    </span>
+                  )}
+                  {!t.isStreaming && openThreadIds.length > 1 && (
+                    <button
+                      type="button"
+                      className="agent-thread-tab-close"
+                      onClick={(e) => handleCloseThreadTab(e, tid)}
+                      aria-label="Đóng tab thread"
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            <span
+              ref={threadCountPillRef}
+              className={`thread-count-pill ${atThreadLimit ? "full" : ""}`}
+              title={`Số thread đang mở (${openThreadIds.length}/${MAX_OPEN_THREADS})`}
+            >
+              {openThreadIds.length}/{MAX_OPEN_THREADS}
+            </span>
+          </div>
+          {threadTabDragGhost && (() => {
+            const gt = threadsById[threadTabDragGhost.id];
+            if (!gt) return null;
             return (
               <div
-                key={tid}
-                className={`agent-thread-tab ${isActive ? "active" : ""} ${t.isStreaming ? "running" : ""}`}
-                onClick={() => handleSwitchThreadTab(tid)}
-                title={`${t.title}${t.focusedProjectDir ? ` (${pathBasename(t.focusedProjectDir)})` : ""}`}
+                ref={threadTabGhostElRef}
+                className={`agent-thread-tab agent-thread-tab-drag-ghost ${threadTabDragGhost.isActive ? "active" : ""} ${gt.isStreaming ? "running" : ""}`}
+                style={{
+                  left: `${threadTabGhostLeftRef.current}px`,
+                  top: `${threadTabDragGhost.top}px`,
+                  width: `${threadTabDragGhost.width}px`,
+                  height: `${threadTabDragGhost.height}px`,
+                }}
+                aria-hidden="true"
               >
-                {t.isStreaming ? (
+                {gt.isStreaming ? (
                   <LogoLoading size={13} className="thread-tab-spinner" />
-                ) : t.hasUnreadDone ? (
+                ) : gt.hasUnreadDone ? (
                   <span className="thread-tab-done-dot" />
                 ) : null}
-                <span className="agent-thread-tab-title">{t.title}</span>
-                {t.queue.length > 0 && (
-                  <span className="thread-tab-queue-badge">
-                    +{t.queue.length}
-                  </span>
-                )}
-                {!t.isStreaming && openThreadIds.length > 1 && (
-                  <button
-                    type="button"
-                    className="agent-thread-tab-close"
-                    onClick={(e) => handleCloseThreadTab(e, tid)}
-                    aria-label="Đóng tab thread"
-                  >
-                    <X size={10} />
-                  </button>
+                <span className="agent-thread-tab-title">{gt.title}</span>
+                {gt.queue.length > 0 && (
+                  <span className="thread-tab-queue-badge">+{gt.queue.length}</span>
                 )}
               </div>
             );
-          })}
-          <span
-            className={`thread-count-pill ${atThreadLimit ? "full" : ""}`}
-            title={`Số thread đang mở (${openThreadIds.length}/${MAX_OPEN_THREADS})`}
-          >
-            {openThreadIds.length}/{MAX_OPEN_THREADS}
-          </span>
-        </div>
+          })()}
+        </>
       )}
 
       {(provider === "codex" || provider === "claude") && status === "ready" && !isAuthenticated && (

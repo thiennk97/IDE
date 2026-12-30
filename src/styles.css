@@ -5745,6 +5745,7 @@ body.tab-dragging * {
   cursor: pointer;
   flex-shrink: 0;
   user-select: none;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .agent-thread-tab:hover {
@@ -5757,6 +5758,40 @@ body.tab-dragging * {
   border-color: var(--accent);
   color: var(--text);
   font-weight: 500;
+}
+
+.agent-thread-tab.dragging-slot {
+  opacity: 0.24;
+  background: rgba(255, 138, 76, 0.08);
+  border: 1px dashed rgba(255, 138, 76, 0.55);
+  box-shadow: none;
+}
+
+.agent-thread-tab.agent-thread-tab-drag-ghost {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  margin: 0;
+  background: var(--bg-elevated);
+  border-color: var(--accent-strong);
+  color: var(--text);
+  box-shadow:
+    inset 0 1px 0 var(--accent-strong),
+    0 10px 24px rgba(0, 0, 0, 0.5),
+    0 2px 8px rgba(0, 0, 0, 0.34);
+  transform: translateY(-2px) scale(1.02);
+  opacity: 0.97;
+  transition: none;
+  will-change: left;
+}
+
+[data-theme="daylight"] .agent-thread-tab.agent-thread-tab-drag-ghost {
+  background: #ffffff;
+  color: #1f2328;
+  box-shadow:
+    inset 0 1px 0 var(--accent-strong),
+    0 10px 22px rgba(31, 35, 40, 0.22),
+    0 2px 6px rgba(31, 35, 40, 0.12);
 }
 
 .agent-thread-tab-title {
@@ -8741,14 +8776,24 @@ body.tab-dragging * {
 .cm-conflict-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
-  padding: 3px 10px;
+  height: 26px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
   background: rgba(255, 255, 255, 0.04);
   border-top: 1px solid var(--border-light);
   border-left: 3px solid var(--accent);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 11px;
+}
+
+.cm-conflict-actions::-webkit-scrollbar {
+  display: none;
 }
 
 .cm-conflict-btn {
@@ -8759,6 +8804,7 @@ body.tab-dragging * {
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .cm-conflict-btn.current {
@@ -8786,6 +8832,7 @@ body.tab-dragging * {
   color: var(--text-muted);
   opacity: 0.5;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .cm-conflict-marker-current {
@@ -9225,7 +9272,7 @@ body.tab-dragging * {
 }
 
 /* Editor Column Ruler */
-.cm-content.cm-has-ruler {
+.cm-scroller.cm-has-ruler .cm-content {
   background-image: linear-gradient(
     to right,
     var(--cm-ruler-color, color-mix(in srgb, var(--cm-indent-guide-active, rgba(255, 255, 255, 0.24)) 58%, transparent)) 0,
@@ -9237,8 +9284,55 @@ body.tab-dragging * {
   background-repeat: no-repeat;
 }
 
-[data-theme="daylight"] .cm-content.cm-has-ruler {
+[data-theme="daylight"] .cm-scroller.cm-has-ruler .cm-content {
   --cm-ruler-color: rgba(31, 35, 40, 0.14);
+}
+
+/* Code Folding Gutter Chevrons & Inline Placeholder Pill */
+.cm-foldGutter .cm-gutterElement {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.cm-fold-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.cm-fold-chevron.open {
+  opacity: 0.34;
+}
+
+.cm-gutters:hover .cm-fold-chevron.open {
+  opacity: 0.85;
+}
+
+.cm-fold-chevron.open:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="daylight"] .cm-fold-chevron.open:hover {
+  background: rgba(31, 35, 40, 0.08);
+}
+
+.cm-fold-chevron.closed {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.cm-foldPlaceholder:hover {
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 .settings-row.disabled-row {

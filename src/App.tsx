@@ -138,7 +138,7 @@ import {
   registerCustomIconPacks,
   setActiveIconPackId,
 } from "./lib/iconPacks";
-import { FileTree, type GitDecorStatus } from "./components/FileTree";
+import { FileTree, type FileRevealRequest, type GitDecorStatus } from "./components/FileTree";
 import { FileIcon } from "./components/FileIcon";
 import { SearchPanel } from "./components/SearchPanel";
 import { FindResultsView } from "./components/FindResultsView";
@@ -150,6 +150,7 @@ import {
   EditorPane,
   evictEditorSnapshotsWhere,
   flushAllPendingEditorChanges,
+  runActiveEditorFoldAction,
   type CursorSelectionInfo,
   type EditorJumpTarget,
   type SearchHighlightSpec,
@@ -578,7 +579,8 @@ export default function App() {
   const quickOpenVisibleRef = useRef(quickOpenVisible);
   quickOpenVisibleRef.current = quickOpenVisible;
   const [editorFocusSeq, setEditorFocusSeq] = useState(0);
-  const [revealFileSeq, setRevealFileSeq] = useState(0);
+  const [revealRequest, setRevealRequest] = useState<FileRevealRequest | null>(null);
+  const revealSeqCounterRef = useRef(0);
   const [commandPaletteVisible, setCommandPaletteVisible] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
@@ -2805,7 +2807,6 @@ export default function App() {
 
         if (!activeTabPathRef.current) {
           setActiveTabPath(matchedActive);
-          setRevealFileSeq((s) => s + 1);
           if (matchedSplit && !splitTabPathRef.current) {
             setSplitTabPath(matchedSplit);
           }
@@ -3364,6 +3365,7 @@ export default function App() {
 
   const handleFileTreeSelectFile = useCallback(
     (p: string, projDir?: string) => {
+      setRevealRequest(null);
       void openFile(p, undefined, projDir);
     },
     [openFile]
@@ -4104,7 +4106,8 @@ export default function App() {
     if (ownerProj) {
       setCollapsedProjects((prev) => (prev[ownerProj] ? { ...prev, [ownerProj]: false } : prev));
     }
-    setRevealFileSeq((s) => s + 1);
+    const nextSeq = ++revealSeqCounterRef.current;
+    setRevealRequest({ path: tabPath, seq: nextSeq });
   }, []);
   const handleOpenAccountModal = useCallback(() => setAccountModalOpen(true), []);
   const handleAgentConnectionChange = useCallback((connected: boolean, label: string) => {
@@ -4684,6 +4687,63 @@ export default function App() {
         keywords: "ruler column guide line length",
         action: () =>
           patchIdeSettingsRef.current({ rulerEnabled: !ideSettingsRef.current.rulerEnabled }),
+      },
+      {
+        id: "fold-toggle",
+        category: "Editor",
+        label: "Toggle Fold Block (Thu gọn / Mở khối code)",
+        shortcut: isMac ? "⌘⌥[" : "Ctrl+Shift+[",
+        keywords: "fold collapse expand block code",
+        action: () => {
+          runActiveEditorFoldAction("toggle");
+        },
+      },
+      {
+        id: "fold-all",
+        category: "Editor",
+        label: "Fold All Blocks (Thu gọn toàn bộ)",
+        shortcut: isMac ? "⌘⌥⇧[" : "Ctrl+Alt+[",
+        keywords: "fold collapse all",
+        action: () => {
+          runActiveEditorFoldAction("fold-all");
+        },
+      },
+      {
+        id: "unfold-all",
+        category: "Editor",
+        label: "Unfold All Blocks (Mở toàn bộ)",
+        shortcut: isMac ? "⌘⌥⇧]" : "Ctrl+Alt+]",
+        keywords: "unfold expand all",
+        action: () => {
+          runActiveEditorFoldAction("unfold-all");
+        },
+      },
+      {
+        id: "fold-level-1",
+        category: "Editor",
+        label: "Fold Level 1 (Thu gọn khối cấp 1)",
+        keywords: "fold collapse level 1",
+        action: () => {
+          runActiveEditorFoldAction("fold-level-1");
+        },
+      },
+      {
+        id: "fold-level-2",
+        category: "Editor",
+        label: "Fold Level 2 (Thu gọn method / describe)",
+        keywords: "fold collapse level 2",
+        action: () => {
+          runActiveEditorFoldAction("fold-level-2");
+        },
+      },
+      {
+        id: "fold-level-3",
+        category: "Editor",
+        label: "Fold Level 3 (Thu gọn khối lồng cấp 3)",
+        keywords: "fold collapse level 3",
+        action: () => {
+          runActiveEditorFoldAction("fold-level-3");
+        },
       },
       {
         id: "toggle-left",
@@ -5388,10 +5448,10 @@ export default function App() {
                             <FileTree
                               rootPath={projDir}
                               activeFilePath={activeTabPath}
-                              revealSeq={
-                                activeTabPath && isSubpathOf(activeTabPath, projDir)
-                                  ? revealFileSeq
-                                  : 0
+                              revealRequest={
+                                revealRequest && isSubpathOf(revealRequest.path, projDir)
+                                  ? revealRequest
+                                  : null
                               }
                               gitFileMap={projGit?.fileMap ?? EMPTY_GIT_MAP}
                               gitDirtyDirs={projGit?.dirtyDirs ?? EMPTY_DIR_SET}

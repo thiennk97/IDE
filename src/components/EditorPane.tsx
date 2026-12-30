@@ -54,10 +54,12 @@ import {
 } from "@codemirror/commands";
 import {
   bracketMatching,
-  foldGutter,
+  foldAll,
   foldKeymap,
+  foldedRanges,
   indentOnInput,
   indentUnit,
+  unfoldAll,
 } from "@codemirror/language";
 import {
   SearchQuery,
@@ -81,6 +83,8 @@ import {
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import {
   AtSign,
+  ChevronsDownUp,
+  ChevronsUpDown,
   ClipboardPaste,
   Code2,
   Copy,
@@ -104,6 +108,15 @@ import {
 } from "../lib/languages";
 import { createIndentGuidesExtension } from "../lib/indentGuides";
 import { mergeConflictsExtension } from "../lib/mergeConflicts";
+import {
+  canFoldAtLine,
+  codeFoldingExtension,
+  foldAtOrEnclosing,
+  isLineFolded,
+  runEditorFoldAction,
+  unfoldAtLineOrCursor,
+  type EditorFoldAction,
+} from "../lib/codeFolding";
 import { renderLspHoverDom } from "../lib/hoverMarkdown";
 import { isMac, isSamePath, MOD_SYMBOL, pathBasename, relativePathFrom, SHIFT_SYMBOL } from "../lib/pathUtils";
 import {
@@ -295,6 +308,22 @@ let lastConsumedJumpSeq = 0;
 
 const mountedEditorFlushers = new Set<() => boolean>();
 const mountedCachePruners = new Set<(predicate: (filePath: string) => boolean) => void>();
+const mountedFoldRunners = new Map<"primary" | "split", (action: EditorFoldAction) => boolean>();
+let lastFocusedPaneId: "primary" | "split" = "primary";
+
+export type { EditorFoldAction } from "../lib/codeFolding";
+
+export function runActiveEditorFoldAction(action: EditorFoldAction): boolean {
+  const order: Array<"primary" | "split"> =
+    lastFocusedPaneId === "split" ? ["split", "primary"] : ["primary", "split"];
+  for (const id of order) {
+    const runner = mountedFoldRunners.get(id);
+    if (runner) {
+      return runner(action);
+    }
+  }
+  return false;
+}
 
 function makeUnmountSnapshotKey(paneId: "primary" | "split", filePath: string): string {
   return `${paneId}:${filePath}`;
@@ -803,7 +832,8 @@ const gitGutterExtension = [
     class: "cm-git-gutter",
     markers: (v) => v.state.field(gitGutterField),
     domEventHandlers: {
-      mousedown(view, line) {
+      mousedown(view, line, event) {
+        if (event instanceof MouseEvent && event.button !== 0) return false;
         return toggleGitPeekAtPos(view, line.from);
       },
     },
@@ -825,15 +855,16 @@ function createRulerExtension(enabled: boolean, column: number) {
       private view: EditorView;
       private measureScheduled = false;
       private destroyed = false;
+      private lastX: number | null = null;
 
       constructor(view: EditorView) {
         this.view = view;
-        this.view.contentDOM.classList.add("cm-has-ruler");
+        this.view.scrollDOM.classList.add("cm-has-ruler");
         this.scheduleMeasure();
       }
 
       update(update: ViewUpdate) {
-        if (update.geometryChanged || update.viewportChanged) {
+        if (update.geometryChanged || (update.viewportChanged && this.lastX === null)) {
           this.scheduleMeasure();
         }
       }
@@ -856,16 +887,21 @@ function createRulerExtension(enabled: boolean, column: number) {
           write: (x, view) => {
             this.measureScheduled = false;
             if (this.destroyed) return;
-            view.contentDOM.classList.add("cm-has-ruler");
-            view.contentDOM.style.setProperty("--cm-ruler-x", `${x}px`);
+            if (!view.scrollDOM.classList.contains("cm-has-ruler")) {
+              view.scrollDOM.classList.add("cm-has-ruler");
+            }
+            if (x !== this.lastX) {
+              this.lastX = x;
+              view.scrollDOM.style.setProperty("--cm-ruler-x", `${x}px`);
+            }
           },
         });
       }
 
       destroy() {
         this.destroyed = true;
-        this.view.contentDOM.classList.remove("cm-has-ruler");
-        this.view.contentDOM.style.removeProperty("--cm-ruler-x");
+        this.view.scrollDOM.classList.remove("cm-has-ruler");
+        this.view.scrollDOM.style.removeProperty("--cm-ruler-x");
       }
     }
   );
@@ -938,7 +974,11 @@ interface EditorContextMenuState {
   endLine: number;
   word: string;
   selectedText: string;
+  insideSelection: boolean;
   hasHunk: boolean;
+  isFolded: boolean;
+  canFold: boolean;
+  hasAnyFold: boolean;
   blameLoading: boolean;
   blame: GitBlameInfo | null;
 }
@@ -1034,6 +1074,15 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const [ctxMenuPos, setCtxMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const ctxMenuRef = useRef<HTMLDivElement>(null);
   const blameReqSeqRef = useRef(0);
+  const preContextMenuSelRef = useRef<{
+    anchor: number;
+    head: number;
+    from: number;
+    to: number;
+    empty: boolean;
+    at: number;
+  } | null>(null);
+  const rightClickGuardSeqRef = useRef(0);
   const latestSelectionRef = useRef<CursorSelectionInfo>({
     line: 1,
     col: 1,
@@ -1260,11 +1309,21 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         pendingChangeRef.current = null;
       }
     };
+    const paneKey = paneIdRef.current;
+    const foldRunner = (action: EditorFoldAction) => {
+      const activeView = viewRef.current;
+      if (!activeView) return false;
+      return runEditorFoldAction(activeView, action);
+    };
     mountedEditorFlushers.add(flusher);
     mountedCachePruners.add(pruner);
+    mountedFoldRunners.set(paneKey, foldRunner);
     return () => {
       mountedEditorFlushers.delete(flusher);
       mountedCachePruners.delete(pruner);
+      if (mountedFoldRunners.get(paneKey) === foldRunner) {
+        mountedFoldRunners.delete(paneKey);
+      }
       flushPendingEditorChange(viewRef.current);
       const currentPaneId = paneIdRef.current;
       for (const [cachedPath, entry] of stateCacheRef.current.entries()) {
@@ -1472,29 +1531,86 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         event.preventDefault();
         event.stopPropagation();
 
-        const rawPos = targetView.posAtCoords({ x: event.clientX, y: event.clientY });
         const doc = targetView.state.doc;
-        const mainSel = targetView.state.selection.main;
-        const clickPos = rawPos !== null ? rawPos : mainSel.head;
+        const snap = preContextMenuSelRef.current;
+        preContextMenuSelRef.current = null;
+        const currentMainSel = targetView.state.selection.main;
+        const priorSel =
+          snap && Date.now() - snap.at < 800
+            ? {
+                anchor: Math.min(snap.anchor, doc.length),
+                head: Math.min(snap.head, doc.length),
+                from: Math.min(snap.from, doc.length),
+                to: Math.min(snap.to, doc.length),
+                empty: snap.empty,
+              }
+            : {
+                anchor: currentMainSel.anchor,
+                head: currentMainSel.head,
+                from: currentMainSel.from,
+                to: currentMainSel.to,
+                empty: currentMainSel.empty,
+              };
 
-        // If right-clicking outside current selection, move cursor to clicked position
+        const rawPos = targetView.posAtCoords({ x: event.clientX, y: event.clientY });
+        const clickPos = rawPos !== null ? rawPos : priorSel.head;
         const insideSelection =
-          !mainSel.empty && clickPos >= mainSel.from && clickPos <= mainSel.to;
-        if (!insideSelection && rawPos !== null) {
-          targetView.dispatch({ selection: { anchor: clickPos } });
-        }
+          !priorSel.empty &&
+          rawPos !== null &&
+          clickPos >= priorSel.from &&
+          clickPos <= priorSel.to;
 
-        const activeSel = targetView.state.selection.main;
+        const restorePriorSelection = () => {
+          if (viewRef.current !== targetView) return;
+          const docLen = targetView.state.doc.length;
+          const targetAnchor = Math.min(priorSel.anchor, docLen);
+          const targetHead = Math.min(priorSel.head, docLen);
+          const liveSel = targetView.state.selection.main;
+          if (liveSel.anchor !== targetAnchor || liveSel.head !== targetHead) {
+            targetView.dispatch({
+              selection: { anchor: targetAnchor, head: targetHead },
+            });
+          }
+          if (priorSel.empty) {
+            const domSel = window.getSelection();
+            if (
+              domSel &&
+              !domSel.isCollapsed &&
+              ((domSel.anchorNode && targetView.contentDOM.contains(domSel.anchorNode)) ||
+                (domSel.focusNode && targetView.contentDOM.contains(domSel.focusNode)))
+            ) {
+              domSel.removeAllRanges();
+              if (targetView.hasFocus) {
+                targetView.dispatch({ selection: { anchor: targetAnchor } });
+              }
+            }
+          }
+        };
+
+        restorePriorSelection();
+        const guardSeq = ++rightClickGuardSeqRef.current;
+        queueMicrotask(() => {
+          if (rightClickGuardSeqRef.current !== guardSeq) return;
+          restorePriorSelection();
+        });
+        window.setTimeout(() => {
+          if (rightClickGuardSeqRef.current !== guardSeq) return;
+          restorePriorSelection();
+        }, 0);
+
         const lineObj = doc.lineAt(clickPos);
-        const startLine = doc.lineAt(activeSel.from).number;
-        const endLine = doc.lineAt(activeSel.to).number;
-        const selectedText = activeSel.empty
-          ? ""
-          : targetView.state.sliceDoc(activeSel.from, Math.min(activeSel.to, activeSel.from + 4000));
+        const startLine = insideSelection ? doc.lineAt(priorSel.from).number : lineObj.number;
+        const endLine = insideSelection ? doc.lineAt(priorSel.to).number : lineObj.number;
+        const selectedText = insideSelection
+          ? targetView.state.sliceDoc(priorSel.from, Math.min(priorSel.to, priorSel.from + 4000))
+          : "";
         const word = extractWordAtPos(targetView, clickPos, latestFilePathRef.current);
         const hasHunk = Boolean(
           findAnchorHunkForLine(targetView.state.field(gitHunksDataField), lineObj.number)
         );
+        const isFolded = isLineFolded(targetView.state, lineObj.number);
+        const canFold = canFoldAtLine(targetView.state, lineObj.number);
+        const hasAnyFold = foldedRanges(targetView.state).size > 0;
 
         const reqSeq = ++blameReqSeqRef.current;
         setCtxMenu({
@@ -1506,7 +1622,11 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           endLine,
           word,
           selectedText,
+          insideSelection,
           hasHunk,
+          isFolded,
+          canFold,
+          hasAnyFold,
           blameLoading: true,
           blame: null,
         });
@@ -1535,7 +1655,33 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
 
         return true;
       },
+      focus() {
+        lastFocusedPaneId = paneIdRef.current;
+        return false;
+      },
+      keydown() {
+        rightClickGuardSeqRef.current += 1;
+        return false;
+      },
       mousedown(event, targetView) {
+        lastFocusedPaneId = paneIdRef.current;
+        rightClickGuardSeqRef.current += 1;
+        const isContextMouseDown =
+          event.button === 2 || (isMac && event.ctrlKey && event.button === 0);
+        if (isContextMouseDown) {
+          const sel = targetView.state.selection.main;
+          preContextMenuSelRef.current = {
+            anchor: sel.anchor,
+            head: sel.head,
+            from: sel.from,
+            to: sel.to,
+            empty: sel.empty,
+            at: Date.now(),
+          };
+          event.preventDefault();
+          return true;
+        }
+        preContextMenuSelRef.current = null;
         const modClick = isMac ? event.metaKey : event.ctrlKey;
         if (modClick && event.button === 0) {
           const pos = targetView.posAtCoords({ x: event.clientX, y: event.clientY });
@@ -1725,6 +1871,28 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           run: toggleSearchPanel,
         },
         {
+          key: "Ctrl-Shift-[",
+          mac: "Cmd-Alt-[",
+          preventDefault: true,
+          run: (targetView) => foldAtOrEnclosing(targetView),
+        },
+        {
+          key: "Ctrl-Shift-]",
+          mac: "Cmd-Alt-]",
+          preventDefault: true,
+          run: (targetView) => unfoldAtLineOrCursor(targetView),
+        },
+        {
+          key: "Mod-Alt-Shift-[",
+          preventDefault: true,
+          run: foldAll,
+        },
+        {
+          key: "Mod-Alt-Shift-]",
+          preventDefault: true,
+          run: unfoldAll,
+        },
+        {
           key: "F12",
           preventDefault: true,
           run: (targetView) => {
@@ -1909,16 +2077,17 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         search(),
         lineNumbers({
           domEventHandlers: {
-            mousedown(targetView, line) {
+            mousedown(targetView, line, event) {
+              if (event instanceof MouseEvent && event.button !== 0) return false;
               return toggleGitPeekAtPos(targetView, line.from);
             },
           },
         }),
         highlightActiveLineGutter(),
+        codeFoldingExtension,
         mergeConflictsExtension,
         highlightSpecialChars(),
         history(),
-        foldGutter(),
         drawSelection(),
         dropCursor(),
         EditorState.allowMultipleSelections.of(true),
@@ -2362,9 +2531,17 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   };
 
   const handleCtxCopy = async () => {
+    const menu = ctxMenu;
     const view = viewRef.current;
     setCtxMenu(null);
     if (!view) return;
+    if (menu && !menu.insideSelection) {
+      const pos = Math.min(menu.pos, view.state.doc.length);
+      const text = view.state.doc.lineAt(pos).text + "\n";
+      await copyTextWithToast(text, "line");
+      view.focus();
+      return;
+    }
     const sel = view.state.selection.main;
     const text = sel.empty
       ? view.state.doc.lineAt(sel.head).text + "\n"
@@ -2374,9 +2551,21 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   };
 
   const handleCtxCut = async () => {
+    const menu = ctxMenu;
     const view = viewRef.current;
     setCtxMenu(null);
     if (!view) return;
+    rightClickGuardSeqRef.current += 1;
+    if (menu && !menu.insideSelection) {
+      const pos = Math.min(menu.pos, view.state.doc.length);
+      const line = view.state.doc.lineAt(pos);
+      const from = line.from;
+      const to = line.to < view.state.doc.length ? line.to + 1 : line.to;
+      await copyTextWithToast(view.state.sliceDoc(from, to), "line");
+      view.dispatch({ changes: { from, to, insert: "" }, userEvent: "delete.cut" });
+      view.focus();
+      return;
+    }
     const sel = view.state.selection.main;
     if (sel.empty) {
       const line = view.state.doc.lineAt(sel.head);
@@ -2393,19 +2582,31 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   };
 
   const handleCtxPaste = async () => {
+    const menu = ctxMenu;
     const view = viewRef.current;
     setCtxMenu(null);
     if (!view) return;
+    rightClickGuardSeqRef.current += 1;
     try {
       const text = await readClipboardText();
       if (text) {
-        const sel = view.state.selection.main;
-        view.dispatch({
-          changes: { from: sel.from, to: sel.to, insert: text },
-          selection: { anchor: sel.from + text.length },
-          scrollIntoView: true,
-          userEvent: "input.paste",
-        });
+        if (menu && !menu.insideSelection) {
+          const pos = Math.min(menu.pos, view.state.doc.length);
+          view.dispatch({
+            changes: { from: pos, to: pos, insert: text },
+            selection: { anchor: pos + text.length },
+            scrollIntoView: true,
+            userEvent: "input.paste",
+          });
+        } else {
+          const sel = view.state.selection.main;
+          view.dispatch({
+            changes: { from: sel.from, to: sel.to, insert: text },
+            selection: { anchor: sel.from + text.length },
+            scrollIntoView: true,
+            userEvent: "input.paste",
+          });
+        }
       }
     } catch (err) {
       onNotifyRef.current(`Paste failed: ${String(err)}`);
@@ -2531,7 +2732,21 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
               type="button"
               className="context-menu-item"
               onClick={() => {
+                const menu = ctxMenu;
                 setCtxMenu(null);
+                if (menu && !menu.insideSelection && view) {
+                  rightClickGuardSeqRef.current += 1;
+                  const pos = Math.min(menu.pos, view.state.doc.length);
+                  const line = view.state.doc.lineAt(pos);
+                  view.dispatch({ selection: { anchor: pos } });
+                  latestSelectionRef.current = {
+                    line: menu.lineNo,
+                    col: pos - line.from + 1,
+                    startLine: menu.lineNo,
+                    endLine: menu.lineNo,
+                    selectedText: "",
+                  };
+                }
                 setInlineOpen(true);
                 setTimeout(() => inlineInputRef.current?.focus(), 15);
               }}
@@ -2701,8 +2916,14 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
               type="button"
               className="context-menu-item"
               onClick={() => {
+                const menu = ctxMenu;
                 setCtxMenu(null);
                 if (view) {
+                  if (menu && !menu.insideSelection) {
+                    rightClickGuardSeqRef.current += 1;
+                    const pos = Math.min(menu.pos, view.state.doc.length);
+                    view.dispatch({ selection: { anchor: pos } });
+                  }
                   toggleComment(view);
                   view.focus();
                 }
@@ -2712,6 +2933,79 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
               <span>Toggle Comment</span>
               <span className="context-menu-shortcut">{MOD_SYMBOL}/</span>
             </button>
+
+            {(ctxMenu.isFolded || ctxMenu.canFold || ctxMenu.hasAnyFold) && (
+              <>
+                <div className="context-menu-sep" />
+                {ctxMenu.isFolded ? (
+                  <button
+                    type="button"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const targetLine = ctxMenu.lineNo;
+                      setCtxMenu(null);
+                      if (view) {
+                        unfoldAtLineOrCursor(view, targetLine);
+                        view.focus();
+                      }
+                    }}
+                  >
+                    <ChevronsUpDown size={13} />
+                    <span>Unfold Block</span>
+                    <span className="context-menu-shortcut">{isMac ? "⌘⌥]" : "Ctrl+Shift+]"}</span>
+                  </button>
+                ) : ctxMenu.canFold ? (
+                  <button
+                    type="button"
+                    className="context-menu-item"
+                    onClick={() => {
+                      const targetLine = ctxMenu.lineNo;
+                      setCtxMenu(null);
+                      if (view) {
+                        foldAtOrEnclosing(view, targetLine);
+                        view.focus();
+                      }
+                    }}
+                  >
+                    <ChevronsDownUp size={13} />
+                    <span>Fold Block</span>
+                    <span className="context-menu-shortcut">{isMac ? "⌘⌥[" : "Ctrl+Shift+["}</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (view) {
+                      foldAll(view);
+                      view.focus();
+                    }
+                  }}
+                >
+                  <ChevronsDownUp size={13} />
+                  <span>Fold All</span>
+                  <span className="context-menu-shortcut">{isMac ? "⌘⌥⇧[" : "Ctrl+Alt+["}</span>
+                </button>
+                {ctxMenu.hasAnyFold && (
+                  <button
+                    type="button"
+                    className="context-menu-item"
+                    onClick={() => {
+                      setCtxMenu(null);
+                      if (view) {
+                        unfoldAll(view);
+                        view.focus();
+                      }
+                    }}
+                  >
+                    <ChevronsUpDown size={13} />
+                    <span>Unfold All</span>
+                    <span className="context-menu-shortcut">{isMac ? "⌘⌥⇧]" : "Ctrl+Alt+]"}</span>
+                  </button>
+                )}
+              </>
+            )}
 
             <div className="context-menu-sep" />
 

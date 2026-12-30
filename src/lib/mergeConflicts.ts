@@ -182,6 +182,7 @@ class ConflictActionWidget extends WidgetType {
     const addBtn = (label: string, choice: ConflictChoice, cls: string) => {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.tabIndex = -1;
       btn.className = `cm-conflict-btn ${cls}`;
       btn.textContent = label;
       btn.addEventListener("mousedown", (e) => {
@@ -210,6 +211,10 @@ class ConflictActionWidget extends WidgetType {
     }
 
     return bar;
+  }
+
+  get estimatedHeight(): number {
+    return 26;
   }
 
   ignoreEvent(): boolean {

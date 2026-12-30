@@ -15,6 +15,9 @@ import {
   filterSlashMenuItems,
   matchSlashTrigger,
 } from "../src/lib/slashSkillUtils";
+import { Text } from "@codemirror/state";
+import { computeFoldRangesAtLevel, computeIndentFoldRange } from "../src/lib/codeFolding";
+import { computeDragSwapTarget, reorderItemByIndex } from "../src/lib/tabOrderUtils";
 import type { AgentSkillInfo, CustomLspConfig } from "../src/lib/tauri";
 
 function makeLsp(partial: Partial<CustomLspConfig> & Pick<CustomLspConfig, "id">): CustomLspConfig {
@@ -366,4 +369,119 @@ test("getFeatureGuideGroups returns 6 complete groups with platform-aware shortc
   assert.ok(macText.includes("Kéo-thả"));
   assert.ok(macText.includes("History"));
   assert.ok(macText.includes("Multi-LSP"));
+});
+
+test("reorderItemByIndex moves items cleanly without mutating the source array", () => {
+  const original = ["a", "b", "c", "d"];
+  assert.deepEqual(reorderItemByIndex(original, 0, 2), ["b", "c", "a", "d"]);
+  assert.deepEqual(reorderItemByIndex(original, 3, 1), ["a", "d", "b", "c"]);
+  assert.deepEqual(reorderItemByIndex(original, 2, 2), ["a", "b", "c", "d"]);
+  assert.deepEqual(reorderItemByIndex(original, -1, 1), ["a", "b", "c", "d"]);
+  assert.deepEqual(reorderItemByIndex(original, 1, 9), ["a", "b", "c", "d"]);
+  assert.deepEqual(original, ["a", "b", "c", "d"]);
+});
+
+test("computeDragSwapTarget swaps across asymmetric deadzone thresholds and avoids jitter", () => {
+  const left = { left: 10, width: 100 }; // 55% threshold = 65
+  const right = { left: 210, width: 100 }; // 45% threshold = 255
+
+  // Inside deadzone: no swap
+  assert.equal(computeDragSwapTarget(1, 100, left, right, 3), null);
+  assert.equal(computeDragSwapTarget(1, 65, left, right, 3), null);
+  assert.equal(computeDragSwapTarget(1, 255, left, right, 3), null);
+
+  // Cross left / right thresholds
+  assert.equal(computeDragSwapTarget(1, 64.9, left, right, 3), 0);
+  assert.equal(computeDragSwapTarget(1, 255.1, left, right, 3), 2);
+
+  // Edge guards & small arrays
+  assert.equal(computeDragSwapTarget(0, 0, null, right, 3), null);
+  assert.equal(computeDragSwapTarget(2, 999, left, null, 3), null);
+  assert.equal(computeDragSwapTarget(0, 50, null, null, 1), null);
+});
+
+test("computeIndentFoldRange folds Ruby RSpec blocks while keeping closing and trailing blank lines visible", () => {
+  const doc = Text.of([
+    "RSpec.describe Order, type: :model do", // 1
+    "  # comment", // 2
+    "  describe '#total' do", // 3
+    "    let(:order) do", // 4
+    "      FactoryBot.create(", // 5
+    "        :order,", // 6
+    "        status: :paid", // 7
+    "      )", // 8
+    "    end", // 9
+    "", // 10
+    "    it 'works' do", // 11
+    "      expect(order).to be_present", // 12
+    "    end", // 13
+    "  end", // 14
+    "", // 15
+    "  # region Helpers", // 16
+    "    def helper; end", // 17
+    "  # endregion", // 18
+    "end", // 19
+  ]);
+
+  const foldOf = (lineNo: number) => {
+    const l = doc.line(lineNo);
+    return computeIndentFoldRange(doc, l.from, l.to, 2);
+  };
+
+  // Top-level RSpec.describe folds through line 18 (keeps `end` on line 19 visible)
+  const r1 = foldOf(1);
+  assert.ok(r1);
+  assert.equal(r1.from, doc.line(1).to);
+  assert.equal(r1.to, doc.line(18).to);
+
+  // Nested `let(:order) do` folds through line 8 (keeps `end` on line 9 and blank line 10 visible)
+  const r4 = foldOf(4);
+  assert.ok(r4);
+  assert.equal(r4.from, doc.line(4).to);
+  assert.equal(r4.to, doc.line(8).to);
+
+  // Multi-line FactoryBot.create( folds lines 6-7 (keeps `)` on line 8 visible)
+  const r5 = foldOf(5);
+  assert.ok(r5);
+  assert.equal(r5.from, doc.line(5).to);
+  assert.equal(r5.to, doc.line(7).to);
+
+  // Pure closing lines and normal comments are not foldable
+  assert.equal(foldOf(2), null);
+  assert.equal(foldOf(8), null);
+  assert.equal(foldOf(9), null);
+  assert.equal(foldOf(10), null);
+  assert.equal(foldOf(14), null);
+  assert.equal(foldOf(19), null);
+
+  // # region comments remain foldable
+  const r16 = foldOf(16);
+  assert.ok(r16);
+  assert.equal(r16.from, doc.line(16).to);
+  assert.equal(r16.to, doc.line(17).to);
+});
+
+test("computeFoldRangesAtLevel returns exact ranges for nesting levels 1, 2, and 3", () => {
+  const doc = Text.of([
+    "class Order", // 1 (level 1)
+    "  def calculate", // 2 (level 2)
+    "    items.each do |item|", // 3 (level 3)
+    "      sum += item.price", // 4
+    "    end", // 5
+    "  end", // 6
+    "end", // 7
+  ]);
+
+  const getFold = (from: number, to: number) => computeIndentFoldRange(doc, from, to, 2);
+
+  const l1 = computeFoldRangesAtLevel(doc, getFold, 1);
+  assert.deepEqual(l1, [{ from: doc.line(1).to, to: doc.line(6).to }]);
+
+  const l2 = computeFoldRangesAtLevel(doc, getFold, 2);
+  assert.deepEqual(l2, [{ from: doc.line(2).to, to: doc.line(5).to }]);
+
+  const l3 = computeFoldRangesAtLevel(doc, getFold, 3);
+  assert.deepEqual(l3, [{ from: doc.line(3).to, to: doc.line(4).to }]);
+
+  assert.deepEqual(computeFoldRangesAtLevel(doc, getFold, 0), []);
 });

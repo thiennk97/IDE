@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Sửa lệch tọa độ kéo-thả file/ảnh trên màn hình Retina macOS và đổi banner thả sang overlay nổi không đẩy cây thư mục, sửa hộp thoại xác nhận native (confirm) trước khi xóa file/thư mục, discard Git hoặc ghi đè file xung đột, thêm tab Hướng dẫn tổng hợp tính năng dạng accordion đóng/mở trong Settings và cập nhật README, kèm giữ máy không tự sleep khi Agent đang chạy (macOS caffeinate / Windows SetThreadExecutionState)."
+          BODY="MatchBoxIDE ${TAG} — Sửa lỗi chuột phải trong editor tự bôi đen cả dòng trên macOS WKWebView, sửa cây thư mục bên trái chỉ auto-scroll ra giữa trục dọc khi bấm tiêu đề tab file (không tự cuộn khi bấm file trong thư mục), hỗ trợ kéo-thả sắp xếp lại các tab chat mượt mà (floating ghost + FLIP animation), bổ sung tính năng thu gọn/mở rộng khối code (Code Folding đa ngôn ngữ kể cả Ruby/ERB với chevron SVG, pill đếm dòng, phím tắt, menu chuột phải & Fold Level 1/2/3 trong Command Palette), và sửa lỗi đơ/trắng editor khi tìm HEAD trong file Git merge conflict (dời Editor Ruler sang scrollDOM, cố định chiều cao thanh Conflict Action và nâng @codemirror/view lên 6.44.5)."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
