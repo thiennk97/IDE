@@ -9,6 +9,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import {
+  confirmDialog,
   gitChangedFiles,
   gitCommit,
   gitDiscardFile,
@@ -255,9 +256,17 @@ export const GitPanel: React.FC<GitPanelProps> = React.memo(({
 
   const handleDiscard = useCallback(
     (relPath: string, untracked: boolean, base: string) => {
-      if (window.confirm(`Discard changes in ${relPath}?`)) {
-        void runAction(() => gitDiscardFile(rootPath, relPath, untracked), `Discarded ${base}`);
-      }
+      void (async () => {
+        const confirmed = await confirmDialog(`Discard changes in ${relPath}?`, {
+          title: "Discard Changes",
+          kind: "warning",
+          okLabel: "Discard",
+          cancelLabel: "Cancel",
+        });
+        if (confirmed) {
+          await runAction(() => gitDiscardFile(rootPath, relPath, untracked), `Discarded ${base}`);
+        }
+      })();
     },
     [rootPath, runAction]
   );

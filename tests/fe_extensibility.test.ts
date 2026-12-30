@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { detectLspTargets, inferLspLanguageId } from "../src/lib/languages";
 import { extractUserMessageImages } from "../src/lib/chatImageUtils";
+import { getFeatureGuideGroups } from "../src/lib/featureGuide";
 import {
+  dragDropPositionToCss,
   isImageFilePath,
   isSafeExternalUrl,
   splitTrailingUrlPunctuation,
@@ -300,4 +302,68 @@ test("extractUserMessageImages handles leading Gemini/Codex refs, Claude headers
     { label: "banner.jpg", absPath: "/repo/assets/banner.jpg" },
   ]);
   assert.equal(inline.cleanedText, "Check @[assets/logo.png] and @[assets/banner.jpg] here");
+});
+
+test("dragDropPositionToCss keeps logical points on macOS and scales physical pixels on Windows", () => {
+  // macOS (wry WKWebView) emits AppKit logical points even on Retina 2x/3x
+  assert.deepEqual(dragDropPositionToCss({ x: 180, y: 320 }, { isMacPlatform: true, dpr: 2 }), {
+    x: 180,
+    y: 320,
+  });
+  assert.deepEqual(dragDropPositionToCss({ x: 180, y: 320 }, { isMacPlatform: true, dpr: 3 }), {
+    x: 180,
+    y: 320,
+  });
+
+  // Windows (wry WebView2) emits physical pixels from ScreenToClient
+  assert.deepEqual(dragDropPositionToCss({ x: 300, y: 450 }, { isMacPlatform: false, dpr: 1.5 }), {
+    x: 200,
+    y: 300,
+  });
+  assert.deepEqual(dragDropPositionToCss({ x: 360, y: 640 }, { isMacPlatform: false, dpr: 2 }), {
+    x: 180,
+    y: 320,
+  });
+
+  // Defensive fallback for invalid DPR
+  assert.deepEqual(dragDropPositionToCss({ x: 120, y: 240 }, { isMacPlatform: false, dpr: 0 }), {
+    x: 120,
+    y: 240,
+  });
+  assert.deepEqual(
+    dragDropPositionToCss({ x: 120, y: 240 }, { isMacPlatform: false, dpr: Number.NaN }),
+    {
+      x: 120,
+      y: 240,
+    }
+  );
+});
+
+test("getFeatureGuideGroups returns 6 complete groups with platform-aware shortcuts", () => {
+  const macGroups = getFeatureGuideGroups("Cmd");
+  const winGroups = getFeatureGuideGroups("Ctrl");
+
+  assert.equal(macGroups.length, 6);
+  const ids = new Set(macGroups.map((g) => g.id));
+  assert.equal(ids.size, 6);
+
+  for (const g of macGroups) {
+    assert.ok(g.title.trim().length > 0);
+    assert.ok(g.summary.trim().length > 0);
+    assert.ok(g.items.length >= 3);
+    for (const item of g.items) {
+      assert.ok(item.title.trim().length > 0);
+      assert.ok(item.description.trim().length > 0);
+    }
+  }
+
+  const macText = JSON.stringify(macGroups);
+  const winText = JSON.stringify(winGroups);
+  assert.ok(macText.includes("Cmd+P") && macText.includes("Cmd+V"));
+  assert.ok(winText.includes("Ctrl+P") && winText.includes("Ctrl+V"));
+  assert.ok(macText.includes("Keep-Awake"));
+  assert.ok(macText.includes("Multiple Threads"));
+  assert.ok(macText.includes("Kéo-thả"));
+  assert.ok(macText.includes("History"));
+  assert.ok(macText.includes("Multi-LSP"));
 });

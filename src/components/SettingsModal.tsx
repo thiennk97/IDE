@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,9 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  GitBranch,
+  Image,
+  Keyboard,
   Palette,
   Plug,
   Plus,
@@ -32,8 +36,13 @@ import {
   type IdeSettings,
   type SettingsTab,
 } from "../lib/ideSettings";
+import {
+  FEATURE_GUIDE_GROUPS,
+  type FeatureGuideGroupId,
+} from "../lib/featureGuide";
 import { SetupPanel } from "./SetupModal";
 import {
+  confirmDialog,
   mcpListServers,
   mcpSaveAndSync,
   packagesCreateSampleIconPack,
@@ -363,6 +372,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const toggleAllGroups = () => {
     const next = !allGroupsOpen;
     setOpenGroups({ ui: next, fonts: next, editor: next, files: next, agent: next });
+  };
+  const [openGuideGroups, setOpenGuideGroups] = useState<Record<FeatureGuideGroupId, boolean>>({
+    agent: true,
+    media_dnd: false,
+    editor_lsp: false,
+    git_terminal: false,
+    extensions: false,
+    shortcuts: false,
+  });
+  const toggleGuideGroup = (id: FeatureGuideGroupId) =>
+    setOpenGuideGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+  const allGuideGroupsOpen = FEATURE_GUIDE_GROUPS.every((g) => openGuideGroups[g.id]);
+  const toggleAllGuideGroups = () => {
+    const next = !allGuideGroupsOpen;
+    setOpenGuideGroups({
+      agent: next,
+      media_dnd: next,
+      editor_lsp: next,
+      git_terminal: next,
+      extensions: next,
+      shortcuts: next,
+    });
+  };
+  const renderGuideGroupIcon = (id: FeatureGuideGroupId) => {
+    switch (id) {
+      case "agent":
+        return <Sparkles size={13} className="settings-group-icon" />;
+      case "media_dnd":
+        return <Image size={13} className="settings-group-icon" />;
+      case "editor_lsp":
+        return <Code2 size={13} className="settings-group-icon" />;
+      case "git_terminal":
+        return <GitBranch size={13} className="settings-group-icon" />;
+      case "extensions":
+        return <Puzzle size={13} className="settings-group-icon" />;
+      case "shortcuts":
+        return <Keyboard size={13} className="settings-group-icon" />;
+    }
   };
   const missingSetupCount = setupDeps.filter((d) => !d.installed).length;
 
@@ -753,7 +800,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     fileName?: string
   ) => {
     if (!fileName) return;
-    if (!window.confirm(`Xóa file package "${fileName}"?`)) return;
+    const confirmed = await confirmDialog(`Xóa file package "${fileName}"?`, {
+      title: "Xóa Package",
+      kind: "warning",
+      okLabel: "Xóa",
+      cancelLabel: "Hủy",
+    });
+    if (!confirmed) return;
     setPkgError(null);
     setPkgMsg(null);
     setPkgBusy(true);
@@ -880,6 +933,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {missingSetupCount > 0 && !setupInstalling && (
               <span className="settings-tab-badge">{missingSetupCount}</span>
             )}
+          </button>
+          <button
+            type="button"
+            className={`settings-tab-btn ${activeTab === "guide" ? "active" : ""}`}
+            onClick={() => setActiveTab("guide")}
+          >
+            <BookOpen size={13} />
+            <span>Hướng dẫn</span>
           </button>
         </div>
 
@@ -2257,6 +2318,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onRefresh={() => onSetupRefresh?.()}
               onInstallIds={(ids) => onSetupInstallIds?.(ids)}
             />
+          )}
+
+          {activeTab === "guide" && (
+            <div className="settings-accordion-list">
+              <div className="settings-groups-toolbar">
+                <span className="settings-groups-hint">
+                  Tổng hợp tính năng nổi bật — bấm tiêu đề cụm để mở rộng hoặc thu gọn
+                </span>
+                <button
+                  type="button"
+                  className="settings-groups-toggle-all"
+                  onClick={toggleAllGuideGroups}
+                >
+                  {allGuideGroupsOpen ? "Thu gọn tất cả" : "Mở tất cả"}
+                </button>
+              </div>
+
+              {FEATURE_GUIDE_GROUPS.map((group) => {
+                const isOpen = openGuideGroups[group.id];
+                return (
+                  <section
+                    key={group.id}
+                    className={`settings-group-card ${isOpen ? "open" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="settings-group-header"
+                      onClick={() => toggleGuideGroup(group.id)}
+                    >
+                      {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      {renderGuideGroupIcon(group.id)}
+                      <span className="settings-group-title">{group.title}</span>
+                      <span className="settings-group-summary">{group.summary}</span>
+                    </button>
+                    {isOpen && (
+                      <div className="settings-group-body">
+                        <div className="guide-item-list">
+                          {group.items.map((item) => (
+                            <div key={item.title} className="guide-item">
+                              <div className="guide-item-title">{item.title}</div>
+                              <div className="guide-item-desc">{item.description}</div>
+                              {item.tip && <div className="guide-item-tip">{item.tip}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
           )}
         </div>
       </div>

@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import {
   acpFetchQuota,
+  confirmDialog,
   copyPathsToDir,
   createDir,
   createFile,
@@ -104,6 +105,7 @@ import {
   REVEAL_IN_OS_LABEL,
   SHIFT_SYMBOL,
   commonAncestorDir,
+  dragDropPositionToCss,
   isImageFilePath,
   isMac,
   isSameOrSubpathOf,
@@ -942,9 +944,7 @@ export default function App() {
       if (!pos || leftTabRef.current !== "files" || projectsRef.current.length === 0) return null;
       const sidebar = leftSidebarRef.current;
       if (!sidebar) return null;
-      const dpr = window.devicePixelRatio || 1;
-      const x = pos.x / dpr;
-      const y = pos.y / dpr;
+      const { x, y } = dragDropPositionToCss(pos);
       const rect = sidebar.getBoundingClientRect();
       if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return null;
       const hit = document.elementFromPoint(x, y)?.closest?.("[data-drop-dir]");
@@ -2617,7 +2617,13 @@ export default function App() {
 
   const handleDeleteEntry = async (entry: FileEntry) => {
     const label = entry.isDir ? `folder "${entry.name}" and ALL files inside` : `file "${entry.name}"`;
-    if (!window.confirm(`Permanently delete ${label}?`)) return;
+    const confirmed = await confirmDialog(`Permanently delete ${label}?`, {
+      title: "Delete Confirmation",
+      kind: "warning",
+      okLabel: "Delete",
+      cancelLabel: "Cancel",
+    });
+    if (!confirmed) return;
     try {
       await deletePath(entry.path);
       setTabs((prev) => prev.filter((t) => !isSameOrSubpathOf(t.path, entry.path)));
@@ -3086,8 +3092,14 @@ export default function App() {
             );
             return;
           }
-          const okOverwrite = window.confirm(
-            `File "${tab.name}" đã thay đổi trên đĩa sau lần tải cuối. Ghi đè bản trong Editor xuống đĩa?`
+          const okOverwrite = await confirmDialog(
+            `File "${tab.name}" đã thay đổi trên đĩa sau lần tải cuối. Ghi đè bản trong Editor xuống đĩa?`,
+            {
+              title: "File Changed on Disk",
+              kind: "warning",
+              okLabel: "Overwrite",
+              cancelLabel: "Cancel",
+            }
           );
           if (!okOverwrite) return;
         }
@@ -5234,11 +5246,6 @@ export default function App() {
             </div>
 
             <div className="sidebar-body">
-              {leftTab === "files" && sidebarDropDir && (
-                <div className="sidebar-drop-banner">
-                  Thả để lưu vào: <strong>{pathBasename(sidebarDropDir) || sidebarDropDir}</strong>
-                </div>
-              )}
               {leftTab === "files" && (
                 <div className="projects-sidebar">
                   {projects.length === 0 ? (
@@ -5422,6 +5429,11 @@ export default function App() {
                 />
               )}
             </div>
+            {leftTab === "files" && sidebarDropDir && (
+              <div className="sidebar-drop-banner">
+                Thả để lưu vào: <strong>{pathBasename(sidebarDropDir) || sidebarDropDir}</strong>
+              </div>
+            )}
             </aside>
             <div
               className={`pane-resizer ${resizingSide === "left" ? "dragging" : ""}`}

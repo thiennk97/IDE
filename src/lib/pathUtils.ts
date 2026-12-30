@@ -224,3 +224,22 @@ export function splitTrailingUrlPunctuation(rawUrl: string): {
   }
   return { url, trailing };
 }
+
+/**
+ * Convert a Tauri `onDragDropEvent` position into CSS viewport pixels.
+ * On macOS (`wry` WKWebView), `NSDraggingInfo.draggingLocation` is already in
+ * AppKit logical points (CSS px). On Windows (`wry` WebView2), `ScreenToClient`
+ * emits physical pixels that must be divided by `devicePixelRatio`.
+ */
+export function dragDropPositionToCss(
+  pos: { x: number; y: number },
+  options?: { isMacPlatform?: boolean; dpr?: number }
+): { x: number; y: number } {
+  const mac = options?.isMacPlatform ?? isMac;
+  if (mac) {
+    return { x: pos.x, y: pos.y };
+  }
+  const dpr = options?.dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return { x: pos.x / scale, y: pos.y / scale };
+}

@@ -47,4 +47,4 @@ export const DEFAULT_IDE_SETTINGS: IdeSettings = {
   autoApproveAgent: true,
 };
 
-export type SettingsTab = "general" | "packages" | "mcp" | "plugins" | "setup";
+export type SettingsTab = "general" | "packages" | "mcp" | "plugins" | "setup" | "guide";

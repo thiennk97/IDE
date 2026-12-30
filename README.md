@@ -2,9 +2,33 @@
 
 IDE desktop siêu nhẹ lấy cảm hứng từ Sublime Text (Tauri 2 + CodeMirror 6) tích hợp **Git Source Control**, **LSP (`ruby-lsp` / `typescript-language-server`)** và chạy đa luồng **Antigravity ACP (`agy acp`) / Codex / Claude** — hỗ trợ cả **macOS** và **Windows**.
 
-## Multiple Threads (Đa luồng Agent)
-- Mở tối đa **5 tab thread cùng lúc** (`x/5`); khi chạm `5/5`, nút `+` sẽ khóa và mở hội thoại từ **History** sẽ tự thay vào tab đang rảnh.
-- Mỗi tab giữ riêng **Project Focus**, **Model**, **bản nháp** và hỗ trợ **Rollback** (có thể chọn từng file cần khôi phục).
+## Tính năng nổi bật
+
+### 1. AI Agent đa luồng & Chạy nền khi khóa máy
+- **Đa luồng song song (Multiple Threads, tối đa 5 tab `x/5`):** hỗ trợ Antigravity ACP (`agy acp`), Codex và Claude; mỗi tab giữ riêng Project Focus, Model, bản nháp và không ngắt luồng khi chuyển tab.
+- **Chạy nền khi khóa máy (Auto Keep-Awake):** tự động chống idle sleep khi có Agent đang chạy (macOS `caffeinate -i -w`, Windows `SetThreadExecutionState`), không cần cấp quyền và tự trả về sleep bình thường khi xong. *(Khóa màn hình chạy bình thường; gập nắp MacBook không cắm màn hình ngoài vẫn sleep theo phần cứng.)*
+- **History & Selective Rollback:** mở lại toàn bộ threads cũ theo từng dự án (kèm ảnh đã gửi/dán), xem diff checkpoint và chọn từng file cần khôi phục.
+- **Menu `/` chọn Skill & Command:** quét tự động Workspace, Packages, Plugins và Global (`~/.gemini`, `~/.claude`, `~/.codex`).
+
+### 2. Ảnh, Kéo-Thả & Đính kèm thông minh
+- **Kéo-thả vào Sidebar trái:** kéo file/ảnh/thư mục trực tiếp từ Finder/Explorer vào đúng thư mục đích (tự đổi tên tránh ghi đè, không đính kèm nhầm sang ô chat).
+- **Dán & kéo-thả vào Agent Chat:** dán ảnh `Cmd/Ctrl+V` (lưu bền vững tại `~/.matchbox-ide/pasted-images/` để xem lại trong History) hoặc kéo file vào khung chat.
+- **Preview & Lightbox ảnh:** bấm ảnh trong chat để phóng to, zoom; file gốc bị xóa vẫn hiển thị gọn không vỡ khung.
+- **Gửi nhanh code:** `Cmd/Ctrl+L` đính kèm đoạn đang chọn kèm ngữ cảnh dòng; `Cmd/Ctrl+I` gọi inline prompt ngay trong Editor.
+
+### 3. Editor siêu nhẹ & Multi-LSP thời gian thực
+- **Sublime-style (Tauri 2 + CodeMirror 6):** hỗ trợ Multi-project workspace, mở nhanh `Cmd/Ctrl+P` (`file:line`), tìm toàn workspace bằng Ripgrep `Cmd/Ctrl+Shift+F`, multi-cursor `Cmd/Ctrl+D`.
+- **Multi-LSP JSON & check chính tả realtime:** tích hợp sẵn `ruby-lsp`, `typescript-language-server` và chạy song song nhiều Language Server qua JSON (`~/.matchbox-ide/packages/lsp/*.json`, `.matchbox/lsp/*.json`, mẫu 1-click `typos-lsp` + hot-reload).
+- **Mở link ngoài & điều hướng code:** `F12` / `Cmd/Ctrl+Click` Go to Definition, Hover xem docs; mở link `https://`, `http://`, `mailto:` trực tiếp ra trình duyệt mặc định.
+- **Live Reload & xác nhận an toàn:** tự reload tab đang mở khi Agent sửa file trên đĩa; hộp thoại native xác nhận trước khi xóa, discard Git hoặc ghi đè file có xung đột.
+
+### 4. Git Source Control, Diff & Terminal tích hợp
+- Bảng Git (`Cmd/Ctrl+Shift+G`) hỗ trợ stage/unstage, discard an toàn, commit và xem Diff trực quan.
+- Live Git Gutter & blame ngay trên lề Editor; Terminal PTY đa phiên streaming UTF-8 mượt mà.
+
+### 5. Mở rộng & Hướng dẫn ngay trong Settings (`Cmd+,` / `Ctrl+,`)
+- Đồng bộ **MCP Servers**, quản lý **Plugins/Skills**, **Themes & Icon Packs** (Modern/Classic, Mariana/Daylight, gói `.json` tùy chỉnh).
+- Có sẵn tab **Hướng dẫn** dạng accordion (đóng/mở theo từng cụm) ngay trong Settings.
 
 ## Chạy Development & Test Local
 ```bash

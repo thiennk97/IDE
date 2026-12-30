@@ -73,6 +73,7 @@ import {
 } from "./ChatImageLightbox";
 import { extractUserMessageImages } from "../lib/chatImageUtils";
 import {
+  dragDropPositionToCss,
   isImageFilePath,
   isLikelyFileRef,
   isSafeExternalUrl,
@@ -2044,9 +2045,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     let unlisten: (() => void) | null = null;
     const isInsidePanel = (pos: { x: number; y: number } | undefined) => {
       if (!pos || !panelRef.current) return false;
-      const dpr = window.devicePixelRatio || 1;
-      const x = pos.x / dpr;
-      const y = pos.y / dpr;
+      const { x, y } = dragDropPositionToCss(pos);
       const rect = panelRef.current.getBoundingClientRect();
       return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     };

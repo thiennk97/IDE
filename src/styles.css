@@ -672,6 +672,7 @@ body,
 
 /* Left Sidebar — Sublime Adaptive */
 .left-sidebar {
+  position: relative;
   width: 252px;
   min-width: 190px;
   background: var(--bg-sidebar);
@@ -784,14 +785,18 @@ body,
 }
 
 .sidebar-drop-banner {
-  position: sticky;
-  top: 0;
-  z-index: 12;
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 20;
   padding: 6px 10px;
+  border-radius: 6px;
   font-size: 11.5px;
   color: var(--accent);
   background: rgba(24, 30, 38, 0.94);
-  border-bottom: 1px dashed var(--accent-strong);
+  border: 1px dashed var(--accent-strong);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4680,11 +4685,17 @@ body,
   background: #ffffff !important;
 }
 
-[data-theme="daylight"] .tab-close:hover,
-[data-theme="daylight"] .sidebar-drop-banner {
+[data-theme="daylight"] .tab-close:hover {
   background: rgba(255, 255, 255, 0.94);
   color: #c2410c;
   border-bottom-color: rgba(194, 65, 12, 0.45);
+}
+
+[data-theme="daylight"] .sidebar-drop-banner {
+  background: rgba(255, 255, 255, 0.96);
+  color: #c2410c;
+  border-color: rgba(194, 65, 12, 0.5);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
 }
 
 [data-theme="daylight"] .sidebar-drop-banner strong {
@@ -7842,13 +7853,14 @@ body.tab-dragging * {
   padding: 6px 14px 0;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border);
+  overflow-x: auto;
 }
 
 .settings-tab-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 12px;
+  padding: 7px 10px;
   border: none;
   border-bottom: 2px solid transparent;
   background: transparent;
@@ -7856,6 +7868,8 @@ body.tab-dragging * {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: color 0.12s ease, border-color 0.12s ease;
 }
 
@@ -9363,4 +9377,49 @@ body.tab-dragging * {
 [data-theme="daylight"] .settings-group-body {
   background: #ffffff;
   border-top-color: #e6eaf0;
+}
+
+/* Feature Guide Tab inside Settings */
+.guide-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.guide-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.guide-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.guide-item-desc {
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--text-muted);
+}
+
+.guide-item-tip {
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--accent);
+  padding-top: 2px;
+}
+
+[data-theme="daylight"] .guide-item {
+  border-color: #e6eaf0;
+  background: #f6f8fa;
+}
+
+[data-theme="daylight"] .guide-item-tip {
+  color: #c2410c;
 }

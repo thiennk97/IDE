@@ -1,7 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 export { convertFileSrc };
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm as tauriConfirm, open, save } from "@tauri-apps/plugin-dialog";
 
 export interface FileEntry {
   name: string;
@@ -406,6 +406,27 @@ export const renamePath = (oldPath: string, newPath: string) =>
   invoke<void>("rename_path", { oldPath, newPath });
 
 export const deletePath = (path: string) => invoke<void>("delete_path", { path });
+
+export async function confirmDialog(
+  message: string,
+  options?: {
+    title?: string;
+    kind?: "info" | "warning" | "error";
+    okLabel?: string;
+    cancelLabel?: string;
+  }
+): Promise<boolean> {
+  try {
+    return await tauriConfirm(message, {
+      title: options?.title ?? "MatchBoxIDE",
+      kind: options?.kind ?? "warning",
+      okLabel: options?.okLabel,
+      cancelLabel: options?.cancelLabel,
+    });
+  } catch {
+    return false;
+  }
+}
 
 export const revealInFinder = (path: string) => invoke<void>("reveal_in_finder", { path });
 
