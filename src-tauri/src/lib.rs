@@ -2,6 +2,7 @@ pub mod acp;
 pub mod deps;
 pub mod fs_ops;
 pub mod git_ops;
+pub mod keep_awake;
 pub mod lsp;
 pub mod mcp_config;
 pub mod packages;

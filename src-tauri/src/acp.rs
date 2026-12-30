@@ -647,6 +647,7 @@ pub struct AcpState {
     session_owners: Mutex<HashMap<String, String>>,
     login_stdin: Mutex<Option<Arc<Mutex<ChildStdin>>>>,
     login_pid: Mutex<Option<u32>>,
+    keep_awake: Arc<crate::keep_awake::KeepAwakeManager>,
 }
 
 impl AcpState {
@@ -679,6 +680,7 @@ impl AcpState {
                 crate::deps::kill_pid(pid, true);
             }
         }
+        self.keep_awake.release_all_sync();
     }
 }
 
@@ -3953,6 +3955,8 @@ pub async fn acp_prompt(
         )
     };
 
+    let _keep_awake_guard = state.keep_awake.acquire();
+
     let effective_ws = cwd
         .as_deref()
         .map(str::trim)
@@ -4975,6 +4979,7 @@ pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
         let mut owners = state.session_owners.lock().await;
         owners.clear();
     }
+    state.keep_awake.release_all_sync();
     Ok(())
 }
 

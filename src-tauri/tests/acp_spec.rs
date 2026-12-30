@@ -189,3 +189,192 @@ mod describe_provider_parsers_and_protocol_helpers {
         );
     }
 }
+
+mod describe_keep_awake {
+    use matchbox_ide_lib::keep_awake::{KeepAwakeManager, WakeLockBackend};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[derive(Clone, Default)]
+    struct MockWakeLock {
+        acquire_calls: Arc<AtomicUsize>,
+        release_calls: Arc<AtomicUsize>,
+        fail_next_acquire: Arc<AtomicBool>,
+    }
+
+    impl WakeLockBackend for MockWakeLock {
+        fn acquire(&self) -> Result<(), String> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_acquire.swap(false, Ordering::SeqCst) {
+                return Err("mock acquire failure".to_string());
+            }
+            Ok(())
+        }
+
+        fn release(&self) {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn it_acquires_and_releases_on_single_guard_lifecycle() {
+        let mock = MockWakeLock::default();
+        let manager = Arc::new(KeepAwakeManager::with_backend(Box::new(mock.clone())));
+
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+
+        {
+            let _guard = manager.acquire();
+            assert_eq!(manager.active_count(), 1);
+            assert!(manager.is_awake());
+            assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.release_calls.load(Ordering::SeqCst), 0);
+        }
+
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn it_refcounts_concurrent_guards_and_reacquires_after_zero() {
+        let mock = MockWakeLock::default();
+        let manager = Arc::new(KeepAwakeManager::with_backend(Box::new(mock.clone())));
+
+        let g1 = manager.acquire();
+        let g2 = manager.acquire();
+        let g3 = manager.acquire();
+        assert_eq!(manager.active_count(), 3);
+        assert!(manager.is_awake());
+        assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 0);
+
+        drop(g2);
+        assert_eq!(manager.active_count(), 2);
+        assert!(manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 0);
+
+        drop(g1);
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 0);
+
+        drop(g3);
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 1);
+
+        {
+            let _g4 = manager.acquire();
+            assert_eq!(manager.active_count(), 1);
+            assert!(manager.is_awake());
+            assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn it_handles_backend_acquire_failure_and_recovers() {
+        let mock = MockWakeLock::default();
+        mock.fail_next_acquire.store(true, Ordering::SeqCst);
+        let manager = Arc::new(KeepAwakeManager::with_backend(Box::new(mock.clone())));
+
+        {
+            let _g1 = manager.acquire();
+            assert_eq!(manager.active_count(), 1);
+            assert!(!manager.is_awake());
+            assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 1);
+        }
+
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 0);
+
+        {
+            let _g2 = manager.acquire();
+            assert_eq!(manager.active_count(), 1);
+            assert!(manager.is_awake());
+            assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn it_isolates_epochs_on_release_all_sync() {
+        let mock = MockWakeLock::default();
+        let manager = Arc::new(KeepAwakeManager::with_backend(Box::new(mock.clone())));
+
+        let stale_guard = manager.acquire();
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_awake());
+
+        manager.release_all_sync();
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 1);
+
+        let new_guard = manager.acquire();
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_awake());
+        assert_eq!(mock.acquire_calls.load(Ordering::SeqCst), 2);
+
+        drop(stale_guard);
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 1);
+
+        drop(new_guard);
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        assert_eq!(mock.release_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn it_stays_balanced_under_multithreaded_stress() {
+        let mock = MockWakeLock::default();
+        let manager = Arc::new(KeepAwakeManager::with_backend(Box::new(mock.clone())));
+        let mut handles = Vec::new();
+
+        for _ in 0..16 {
+            let mgr = Arc::clone(&manager);
+            handles.push(thread::spawn(move || {
+                for _ in 0..20 {
+                    let _g = mgr.acquire();
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+        let acq = mock.acquire_calls.load(Ordering::SeqCst);
+        let rel = mock.release_calls.load(Ordering::SeqCst);
+        assert!(acq >= 1);
+        assert_eq!(acq, rel);
+    }
+
+    #[test]
+    fn it_acquires_and_releases_system_wake_lock_cleanly() {
+        let manager = Arc::new(KeepAwakeManager::new());
+        {
+            let _guard = manager.acquire();
+            assert_eq!(manager.active_count(), 1);
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                assert!(manager.is_awake());
+            }
+        }
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_awake());
+    }
+}
