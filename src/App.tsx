@@ -1,49 +1,10 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch as relaunchApp } from "@tauri-apps/plugin-process";
-import {
-  AlertCircle,
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  ArrowUpCircle,
-  ArrowUpToLine,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Code2,
-  Columns2,
-  Copy,
-  CopyMinus,
-  Cpu,
-  Edit3,
-  Eye,
-  FilePlus,
-  Files,
-  FolderOpen,
-  FolderPlus,
-  GitBranch,
-  Link2,
-  LocateFixed,
-  MoreHorizontal,
-  Palette,
-  PanelLeft,
-  PanelRight,
-  RefreshCw,
-  Save,
-  Search,
-  Settings,
-  Sparkles,
-  Table2,
-  TerminalSquare,
-  Trash2,
-  UserCircle2,
-  X,
-} from "lucide-react";
 import {
   acpFetchQuota,
   confirmDialog,
@@ -60,7 +21,6 @@ import {
   gitChangedFiles,
   gitFileDiff,
   gitFileGutter,
-  gitLineBlame,
   gitShowCommitDiff,
   listWorkspaceFiles,
   lspDidChange,
@@ -89,12 +49,10 @@ import {
   type AgentProvider,
   type DepStatus,
   type FileEntry,
-  type GitBlameInfo,
   type GitChangedFile,
   type GitLineHunk,
   type GitStatusSummary,
   type LspDiagnostic,
-  type MediaFileKind,
   type SearchOptions,
   type SearchResponse,
   type SymbolDefinition,
@@ -138,16 +96,11 @@ import {
   registerCustomIconPacks,
   setActiveIconPackId,
 } from "./lib/iconPacks";
-import { FileTree, type FileRevealRequest, type GitDecorStatus } from "./components/FileTree";
-import { FileIcon } from "./components/FileIcon";
-import { SearchPanel } from "./components/SearchPanel";
-import { FindResultsView } from "./components/FindResultsView";
-import { GitPanel } from "./components/GitPanel";
+import { type FileRevealRequest, type GitDecorStatus } from "./components/FileTree";
 import { QuickOpenModal, type QuickOpenEntry } from "./components/QuickOpenModal";
 import type { AvailableUpdateInfo, UpdateStatus } from "./components/UpdateModal";
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
 import {
-  EditorPane,
   evictEditorSnapshotsWhere,
   flushAllPendingEditorChanges,
   runActiveEditorFoldAction,
@@ -166,312 +119,55 @@ import {
   type IdeSettings,
   type SettingsTab,
 } from "./lib/ideSettings";
-import { ChatMarkdown } from "./components/ChatMarkdown";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import {
+  ACTIVE_PROJECT_KEY,
+  AGENT_PROVIDER_KEY,
+  EMPTY_COMMANDS,
+  EMPTY_DIAGNOSTICS,
+  EMPTY_DIR_SET,
+  EMPTY_GIT_MAP,
+  EMPTY_GIT_STATUS,
+  EMPTY_HUNKS,
+  FIRST_RUN_DEPS_AUTO_KEY,
+  FONT_SIZE_KEY,
+  IDE_SETTINGS_KEY,
+  LEFT_WIDTH_KEY,
+  OPEN_TABS_SESSION_KEY,
+  PROJECTS_STORAGE_KEY,
+  RECENT_FILES_KEY,
+  RIGHT_WIDTH_KEY,
+  THEME_STORAGE_KEY,
+  buildGitDecorations,
+  createCursorStore,
+  inferImageMimeType,
+  isCsvPath,
+  isMarkdownPath,
+  isMediaOrBinaryPath,
+  safeGetStorage,
+  safeSetStorage,
+  sameGitHunks,
+  type CursorStore,
+  type DiffViewState,
+  type FindResultsTabState,
+  type OpenTab,
+  type ProjectGitState,
+} from "./app/appUtils";
+import { TopBar } from "./app/TopBar";
+import { LeftSidebar } from "./app/LeftSidebar";
+import { CenterPane } from "./app/CenterPane";
+import { StatusBar } from "./app/StatusBar";
+import { AppOverlays } from "./app/AppOverlays";
 
-const DiffViewer = lazy(() =>
-  import("./components/DiffViewer").then((m) => ({ default: m.DiffViewer }))
-);
 const AccountModal = lazy(() =>
   import("./components/AccountModal").then((m) => ({ default: m.AccountModal }))
 );
 const UpdateModal = lazy(() =>
   import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
 );
-const ImageViewer = lazy(() =>
-  import("./components/ImageViewer").then((m) => ({ default: m.ImageViewer }))
-);
-const MediaViewer = lazy(() =>
-  import("./components/MediaViewer").then((m) => ({ default: m.MediaViewer }))
-);
-const TerminalPanel = lazy(() =>
-  import("./components/TerminalPanel").then((m) => ({ default: m.TerminalPanel }))
-);
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
-const CsvViewer = lazy(() =>
-  import("./components/CsvViewer").then((m) => ({ default: m.CsvViewer }))
-);
-
-const IDE_SETTINGS_KEY = "matchbox.ideSettings.v1";
-const RECENT_FILES_KEY = "matchbox.recentFiles.v1";
-
-const EMPTY_GIT_MAP: Record<string, GitDecorStatus> = {};
-const EMPTY_DIR_SET = new Set<string>();
-const EMPTY_DIAGNOSTICS: LspDiagnostic[] = [];
-const EMPTY_HUNKS: GitLineHunk[] = [];
-const EMPTY_GIT_STATUS: GitStatusSummary = { branch: "", changedCount: 0 };
-const NOOP_CURSOR = () => {};
-const EMPTY_COMMANDS: PaletteCommand[] = [];
-
-interface ProjectGitState {
-  status: GitStatusSummary;
-  changed: GitChangedFile[];
-  fileMap: Record<string, GitDecorStatus>;
-  dirtyDirs: Set<string>;
-}
-
-function sameGitHunks(a: GitLineHunk[] | undefined, b: GitLineHunk[]): boolean {
-  if (!a || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (
-      x.line !== y.line ||
-      x.kind !== y.kind ||
-      x.hunkStart !== y.hunkStart ||
-      x.hunkEnd !== y.hunkEnd ||
-      x.oldCount !== y.oldCount ||
-      x.newCount !== y.newCount ||
-      x.baseHasTrailingNewline !== y.baseHasTrailingNewline
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-const INITIAL_CURSOR_INFO: CursorSelectionInfo = {
-  line: 1,
-  col: 1,
-  startLine: 1,
-  endLine: 1,
-  selectedText: "",
-};
-
-interface CursorStore {
-  get: () => CursorSelectionInfo;
-  set: (info: CursorSelectionInfo) => void;
-  subscribe: (listener: () => void) => () => void;
-}
-
-function createCursorStore(): CursorStore {
-  let current = INITIAL_CURSOR_INFO;
-  const listeners = new Set<() => void>();
-  return {
-    get: () => current,
-    set: (next) => {
-      if (
-        current.line === next.line &&
-        current.col === next.col &&
-        current.startLine === next.startLine &&
-        current.endLine === next.endLine &&
-        current.selectedText === next.selectedText
-      ) {
-        return;
-      }
-      current = next;
-      listeners.forEach((l) => l());
-    },
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-  };
-}
-
-const StatusCursor: React.FC<{ store: CursorStore }> = React.memo(({ store }) => {
-  const cursor = useSyncExternalStore(store.subscribe, store.get, store.get);
-  return (
-    <span className="status-item">
-      Ln {cursor.line}, Col {cursor.col}
-    </span>
-  );
-});
-
-const StatusLineBlame: React.FC<{
-  store: CursorStore;
-  projects: string[];
-  workspaceDir: string;
-  activeTabPath: string | null;
-  activeIsBinary: boolean;
-  gitRefreshSeq: number;
-}> = React.memo(({ store, projects, workspaceDir, activeTabPath, activeIsBinary, gitRefreshSeq }) => {
-  const cursorLine = useSyncExternalStore(
-    store.subscribe,
-    () => store.get().line,
-    () => INITIAL_CURSOR_INFO.line
-  );
-  const [lineBlame, setLineBlame] = useState<GitBlameInfo | null>(null);
-
-  useEffect(() => {
-    if (!activeTabPath || activeIsBinary || !cursorLine) {
-      setLineBlame(null);
-      return;
-    }
-    const ownerRoot = projects.find((p) => isSubpathOf(activeTabPath, p)) || workspaceDir;
-    if (!ownerRoot) {
-      setLineBlame(null);
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      gitLineBlame(ownerRoot, activeTabPath, cursorLine)
-        .then((info) => {
-          if (!cancelled) setLineBlame(info);
-        })
-        .catch(() => {
-          if (!cancelled) setLineBlame(null);
-        });
-    }, 280);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [projects, workspaceDir, activeTabPath, activeIsBinary, cursorLine, gitRefreshSeq]);
-
-  if (!lineBlame) return null;
-  return (
-    <span
-      className="status-blame"
-      title={`${lineBlame.hash} • ${lineBlame.author} (${lineBlame.date}) ${lineBlame.summary}`}
-    >
-      {lineBlame.author}, {lineBlame.date}
-      {lineBlame.summary ? ` — ${lineBlame.summary}` : ""}
-    </span>
-  );
-});
-
-function safeGetStorage(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function safeSetStorage(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // ignore storage quota / privacy mode errors
-  }
-}
-
-function inferImageMimeType(path: string, fallbackMime?: string): string {
-  if (fallbackMime && fallbackMime !== "application/octet-stream") return fallbackMime;
-  const ext = path.split(".").pop()?.toLowerCase() || "";
-  switch (ext) {
-    case "png":
-      return "image/png";
-    case "jpg":
-    case "jpeg":
-      return "image/jpeg";
-    case "webp":
-      return "image/webp";
-    case "gif":
-      return "image/gif";
-    case "bmp":
-      return "image/bmp";
-    case "ico":
-      return "image/x-icon";
-    case "avif":
-      return "image/avif";
-    case "svg":
-      return "image/svg+xml";
-    case "tif":
-    case "tiff":
-      return "image/tiff";
-    case "heic":
-      return "image/heic";
-    default:
-      return "image/png";
-  }
-}
-
-function isMarkdownPath(p: string): boolean {
-  return /\.(md|mdx|markdown)$/i.test(p);
-}
-
-function isCsvPath(p: string): boolean {
-  return /\.(csv|tsv)$/i.test(p);
-}
-
-const MEDIA_OR_BINARY_REGEX =
-  /\.(pdf|mp4|m4v|webm|mov|ogv|mkv|avi|mp3|wav|ogg|opus|m4a|aac|flac|ttf|otf|woff2?|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|exe|msi|dmg|apk|wasm|sqlite|db)$/i;
-function isMediaOrBinaryPath(path: string): boolean {
-  return MEDIA_OR_BINARY_REGEX.test(path);
-}
-
-interface OpenTab {
-  path: string;
-  name: string;
-  content: string;
-  savedContent: string;
-  isDirty?: boolean;
-  mtime: number;
-  version: number;
-  docVersion: number;
-  isUntitled?: boolean;
-  isImageTab?: boolean;
-  imageMimeType?: string;
-  imageSizeBytes?: number;
-  isMediaTab?: boolean;
-  mediaKind?: MediaFileKind;
-  mediaMimeType?: string;
-  mediaSizeBytes?: number;
-}
-
-interface DiffViewState {
-  relPath: string;
-  absPath: string;
-  staged: boolean;
-  diffText: string;
-  badgeLabel?: string;
-  subtitle?: string;
-  commitHash?: string;
-}
-
-interface FindResultsTabState {
-  response: SearchResponse;
-  includeGlob?: string;
-  caseSensitive?: boolean;
-  useRegex?: boolean;
-  wholeWord?: boolean;
-}
-
-const PROJECTS_STORAGE_KEY = "matchbox_ide_projects_v2";
-const ACTIVE_PROJECT_KEY = "matchbox_ide_active_project_v2";
-const OPEN_TABS_SESSION_KEY = "matchbox_ide_open_tabs_v1";
-const THEME_STORAGE_KEY = "matchbox_ide_theme";
-const FONT_SIZE_KEY = "matchbox_ide_font_size";
-const LEFT_WIDTH_KEY = "matchbox_ide_left_width";
-const RIGHT_WIDTH_KEY = "matchbox_ide_right_width";
-const AGENT_PROVIDER_KEY = "matchbox_ide_agent_provider";
-const FIRST_RUN_DEPS_AUTO_KEY = "matchbox_ide_first_run_deps_v1";
-
-function buildGitDecorations(
-  root: string,
-  changed: GitChangedFile[]
-): { fileMap: Record<string, GitDecorStatus>; dirtyDirs: Set<string> } {
-  const fileMap: Record<string, GitDecorStatus> = {};
-  const dirtyDirs = new Set<string>();
-  const normRoot = stripTrailingSep(root);
-
-  for (const f of changed) {
-    let status: GitDecorStatus = "modified";
-    if (f.untracked) status = "untracked";
-    else if (f.worktreeStatus === "D" || f.indexStatus === "D") status = "deleted";
-    else if (f.staged && !f.unstaged) status = "staged";
-    else status = "modified";
-
-    fileMap[f.absPath] = status;
-
-    // Mark every ancestor folder up to project root
-    let cur = f.absPath;
-    while (cur.length > normRoot.length) {
-      const parent = pathDirname(cur);
-      if (!parent || parent === cur || parent.length <= normRoot.length) break;
-      cur = parent;
-      dirtyDirs.add(cur);
-    }
-  }
-
-  return { fileMap, dirtyDirs };
-}
 
 export default function App() {
   const [projects, setProjects] = useState<string[]>(() => {
@@ -2420,12 +2116,12 @@ export default function App() {
     [depsList]
   );
 
-  const refreshAccountQuota = useCallback(async () => {
+  const refreshAccountQuota = useCallback(async (force = false) => {
     const seq = ++quotaReqSeqRef.current;
     lastQuotaFetchAtRef.current = Date.now();
     setQuotaLoading(true);
     try {
-      const q = await acpFetchQuota(agentProvider);
+      const q = await acpFetchQuota(agentProvider, force);
       if (seq !== quotaReqSeqRef.current) return;
       setAccountQuota(q);
     } catch {
@@ -3718,8 +3414,8 @@ export default function App() {
     ) => {
       const now = Date.now();
       if (!opts?.fromWatcher) {
-        if (!opts?.fromFocus || now - lastQuotaFetchAtRef.current >= 15_000) {
-          void refreshAccountQuotaRef.current();
+        if (!opts?.fromFocus || now - lastQuotaFetchAtRef.current >= 180_000) {
+          void refreshAccountQuotaRef.current(false);
         }
         if (workspaceDirRef.current) {
           // Avoid redundant FileTree reloads on window focus when the OS watcher already tracks changes live
@@ -3867,7 +3563,9 @@ export default function App() {
           return { ...t, ...patch };
         })
       );
-      setGitRefreshSeq((n) => n + 1);
+      if (!opts?.fromWatcher) {
+        setGitRefreshSeq((n) => n + 1);
+      }
 
       for (const note of lspToSend) {
         if (!eligiblePaths.has(note.path)) continue;
@@ -5011,490 +4709,85 @@ export default function App() {
         } as React.CSSProperties
       }
     >
-      <header
-        className={`topbar ${isMac ? "topbar-mac-overlay" : "topbar-win-frameless"}`}
-        data-tauri-drag-region
-      >
-        <div className="topbar-left" data-tauri-drag-region>
-          <div className="brand" data-tauri-drag-region>
-            <img src="/mb-logo-app.png" alt="MatchBoxIDE" className="brand-logo" />
-            <span className="brand-name">MatchBoxIDE</span>
-          </div>
-          <div className="workspace-switcher" ref={projectMenuRef}>
-            <button
-              type="button"
-              className={`workspace-btn ${projectMenuOpen ? "open" : ""}`}
-              onClick={() => {
-                if (projects.length === 0) {
-                  void addProjectFolder();
-                } else {
-                  setProjectMenuOpen((v) => !v);
-                }
-              }}
-              title={
-                workspaceDir
-                  ? `Active Project: ${workspaceDir} (click để đổi dự án focus)`
-                  : "Add Project Folder"
-              }
-            >
-              <FolderOpen size={13} />
-              <span className="workspace-btn-label">
-                {workspaceDir ? workspaceName : "Add Project"}
-              </span>
-              {projects.length > 0 && <ChevronDown size={11} className="workspace-btn-caret" />}
-            </button>
-
-            {projectMenuOpen && (
-              <div className="workspace-popover">
-                <div className="workspace-popover-header">Active Project</div>
-                <div className="workspace-popover-list">
-                  {projects.map((projDir) => {
-                    const name = pathBasename(projDir) || projDir;
-                    const isSelected = projDir === workspaceDir;
-                    return (
-                      <button
-                        key={projDir}
-                        type="button"
-                        className={`workspace-option ${isSelected ? "selected" : ""}`}
-                        onClick={() => selectActiveProject(projDir)}
-                        title={projDir}
-                      >
-                        <FolderOpen size={13} className="workspace-option-icon" />
-                        <span className="workspace-option-name">{name}</span>
-                        {isSelected && <Check size={12} className="workspace-option-check" />}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="workspace-popover-sep" />
-                <button
-                  type="button"
-                  className="workspace-option add-project-opt"
-                  onClick={() => {
-                    setProjectMenuOpen(false);
-                    void addProjectFolder();
-                  }}
-                >
-                  <FolderPlus size={13} />
-                  <span className="workspace-option-name">Add Project Folder...</span>
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div
-          className="topbar-drag-spacer"
-          data-tauri-drag-region
-          onDoubleClick={() => {
-            if (!isMac) void getCurrentWindow().toggleMaximize().catch(() => {});
-          }}
-        />
-
-        <div className="topbar-right">
-          {activeTab && activeTab.isDirty && (
-            <button className="topbar-btn accent" onClick={saveActiveFile} title={`Save (${MOD_LABEL}+S)`}>
-              <Save size={13} />
-              <span>Save</span>
-            </button>
-          )}
-          <button
-            className="topbar-btn account-trigger-btn"
-            onClick={() => setAccountModalOpen(true)}
-            title={
-              agentProvider === "codex"
-                ? "Quản lý / Đăng nhập tài khoản OpenAI Codex"
-                : agentProvider === "claude"
-                  ? "Quản lý / Đăng nhập tài khoản Anthropic Claude"
-                  : "Quản lý / Đổi tài khoản Google Antigravity"
-            }
-          >
-            <UserCircle2 size={13} className={acpConnected ? "accent-icon" : "muted-icon"} />
-            <span>
-              {modelQuota?.tierName ||
-                (agentProvider === "codex"
-                  ? "Codex"
-                  : agentProvider === "claude"
-                    ? "Claude"
-                    : "Account")}
-            </span>
-          </button>
-          <button
-            className={`icon-btn ${showTerminal ? "active" : ""}`}
-            onClick={() => setShowTerminal((v) => !v)}
-            title={`Toggle Integrated Terminal (${MOD_LABEL}+\`)`}
-          >
-            <TerminalSquare size={15} />
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() => {
-              setSettingsInitialTab("general");
-              setSettingsModalOpen(true);
-            }}
-            title={
-              depsInstalling
-                ? `Cài đặt MatchBoxIDE (${MOD_LABEL}+,) — đang cài công cụ...`
-                : missingDepsCount > 0
-                  ? `Cài đặt MatchBoxIDE (${MOD_LABEL}+,) — còn thiếu ${missingDepsCount} công cụ trong tab Setup`
-                  : `Cài đặt MatchBoxIDE (${MOD_LABEL}+,)`
-            }
-            style={{ position: "relative" }}
-          >
-            <Settings size={15} />
-            {(missingDepsCount > 0 || depsInstalling) && (
-              <span
-                style={{
-                  position: "absolute",
-                  top: 3,
-                  right: 3,
-                  width: 6,
-                  height: 6,
-                  borderRadius: "50%",
-                  background: depsInstalling ? "var(--accent)" : "var(--yellow, #fac863)",
-                }}
-              />
-            )}
-          </button>
-          <button
-            className={`icon-btn ${showLeft ? "active" : ""}`}
-            onClick={() => setShowLeft((v) => !v)}
-            title={`Toggle Sidebar (${MOD_LABEL}+B)`}
-          >
-            <PanelLeft size={15} />
-          </button>
-          <button
-            className={`icon-btn ${showRight ? "active" : ""}`}
-            onClick={() => setShowRight((v) => !v)}
-            title={`Toggle Antigravity Agent (${MOD_LABEL}+L)`}
-          >
-            <PanelRight size={15} />
-          </button>
-          {!isMac && (
-            <div className="win-window-controls" aria-label="Window controls">
-              <button
-                type="button"
-                className="win-ctrl-btn"
-                onClick={() => void getCurrentWindow().minimize().catch(() => {})}
-                title="Minimize"
-                aria-label="Minimize"
-              >
-                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                  <path d="M1 5.5h8" stroke="currentColor" strokeWidth="1" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                className="win-ctrl-btn"
-                onClick={() => void getCurrentWindow().toggleMaximize().catch(() => {})}
-                title={isWindowMaximized ? "Restore" : "Maximize"}
-                aria-label={isWindowMaximized ? "Restore" : "Maximize"}
-              >
-                {isWindowMaximized ? (
-                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                    <path
-                      d="M3 2.5V1.5h5.5V7H7.5M1.5 3.5h5.5V9H1.5z"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1"
-                    />
-                  </svg>
-                ) : (
-                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                    <rect
-                      x="1.5"
-                      y="1.5"
-                      width="7"
-                      height="7"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1"
-                    />
-                  </svg>
-                )}
-              </button>
-              <button
-                type="button"
-                className="win-ctrl-btn close"
-                onClick={() => void getCurrentWindow().close().catch(() => {})}
-                title="Close"
-                aria-label="Close"
-              >
-                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                  <path
-                    d="M1.5 1.5l7 7M8.5 1.5l-7 7"
-                    stroke="currentColor"
-                    strokeWidth="1.1"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              </button>
-            </div>
-          )}
-        </div>
-      </header>
+      <TopBar
+        projects={projects}
+        workspaceDir={workspaceDir}
+        workspaceName={workspaceName}
+        projectMenuRef={projectMenuRef}
+        projectMenuOpen={projectMenuOpen}
+        setProjectMenuOpen={setProjectMenuOpen}
+        onAddProjectFolder={() => void addProjectFolder()}
+        onSelectActiveProject={selectActiveProject}
+        activeTabDirty={Boolean(activeTab && activeTab.isDirty)}
+        onSaveActiveFile={() => void saveActiveFile()}
+        agentProvider={agentProvider}
+        acpConnected={acpConnected}
+        modelQuota={modelQuota}
+        onOpenAccountModal={() => setAccountModalOpen(true)}
+        showTerminal={showTerminal}
+        onToggleTerminal={() => setShowTerminal((v) => !v)}
+        depsInstalling={depsInstalling}
+        missingDepsCount={missingDepsCount}
+        onOpenSettings={() => {
+          setSettingsInitialTab("general");
+          setSettingsModalOpen(true);
+        }}
+        showLeft={showLeft}
+        onToggleLeft={() => setShowLeft((v) => !v)}
+        showRight={showRight}
+        onToggleRight={() => setShowRight((v) => !v)}
+        isWindowMaximized={isWindowMaximized}
+      />
 
       <main className="ide-main">
         {showLeft && (
           <>
-            <aside
-              ref={leftSidebarRef}
-              className={`left-sidebar${sidebarDropDir ? " drag-over-files" : ""}`}
-              style={{ width: "var(--left-sidebar-width)" }}
-            >
-            <div className="sidebar-tabs">
-              <button
-                className={`sidebar-tab ${leftTab === "files" ? "active" : ""}`}
-                onClick={() => setLeftTab("files")}
-              >
-                <Files size={13} />
-                <span>Folders</span>
-              </button>
-              <button
-                className={`sidebar-tab ${leftTab === "search" ? "active" : ""}`}
-                onClick={() => {
-                  setLeftTab("search");
-                  setSearchFocusSeq((n) => n + 1);
-                }}
-              >
-                <Search size={13} />
-                <span>Search</span>
-              </button>
-              <button
-                className={`sidebar-tab ${leftTab === "git" ? "active" : ""}`}
-                onClick={() => {
-                  setLeftTab("git");
-                  setGitRefreshSeq((n) => n + 1);
-                }}
-              >
-                <GitBranch size={13} />
-                <span>Git</span>
-                {gitStatus.changedCount > 0 && (
-                  <span className="sidebar-badge">{gitStatus.changedCount}</span>
-                )}
-              </button>
-              <button
-                className="icon-btn ml-auto"
-                onClick={toggleCollapseOrRevealActive}
-                disabled={projects.length === 0}
-                title={
-                  allProjectsCollapsed
-                    ? "Định vị & mở đúng dự án chứa file đang xem"
-                    : "Thu gọn toàn bộ dự án về thư mục root"
-                }
-              >
-                {allProjectsCollapsed ? <LocateFixed size={13} /> : <CopyMinus size={13} />}
-              </button>
-              <button
-                className="icon-btn"
-                onClick={addProjectFolder}
-                title="Add Project Folder"
-              >
-                <FolderPlus size={13} />
-              </button>
-              <button
-                className="icon-btn"
-                onClick={() => {
-                  setTreeRefreshSeq((n) => n + 1);
-                  setFilesRefreshSeq((n) => n + 1);
-                  setGitRefreshSeq((n) => n + 1);
-                }}
-                title="Refresh Workspace"
-              >
-                <RefreshCw size={12} />
-              </button>
-            </div>
-
-            <div className="sidebar-body">
-              {leftTab === "files" && (
-                <div className="projects-sidebar">
-                  {projects.length === 0 ? (
-                    <div className="empty-projects">
-                      <p>Chưa thêm dự án nào vào Sidebar.</p>
-                      <button className="add-project-cta" onClick={addProjectFolder}>
-                        <FolderPlus size={13} />
-                        <span>Add Project Folder</span>
-                      </button>
-                    </div>
-                  ) : (
-                    projects.map((projDir, projIdx) => {
-                      const projName = pathBasename(projDir) || projDir;
-                      const isActiveProject = projDir === workspaceDir;
-                      const projGit = gitByProject[projDir];
-                      const isCollapsed = !!collapsedProjects[projDir];
-                      const isDragging = draggedProjectDir === projDir;
-                      const dragPos =
-                        dragOverProject && dragOverProject.dir === projDir
-                          ? dragOverProject.position
-                          : null;
-                      return (
-                        <div
-                          key={projDir}
-                          data-drop-dir={projDir}
-                          className={`project-group${isActiveProject ? " active-project" : ""}${
-                            isDragging ? " dragging" : ""
-                          }${dragPos === "above" ? " drag-over-above" : ""}${
-                            dragPos === "below" ? " drag-over-below" : ""
-                          }${
-                            sidebarDropDir && isSamePath(sidebarDropDir, projDir)
-                              ? " drop-target"
-                              : ""
-                          }`}
-                        >
-                          <div
-                            className="project-header"
-                            data-drop-dir={projDir}
-                            draggable={projects.length > 1}
-                            onDragStart={(e) => {
-                              setDraggedProjectDir(projDir);
-                              e.dataTransfer.effectAllowed = "move";
-                              try {
-                                e.dataTransfer.setData("text/plain", projDir);
-                              } catch {
-                                // ignore WebView restrictions
-                              }
-                            }}
-                            onDragOver={(e) => {
-                              if (!draggedProjectDir || draggedProjectDir === projDir) return;
-                              e.preventDefault();
-                              e.dataTransfer.dropEffect = "move";
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const position: "above" | "below" =
-                                e.clientY < rect.top + rect.height / 2 ? "above" : "below";
-                              setDragOverProject((prev) =>
-                                prev && prev.dir === projDir && prev.position === position
-                                  ? prev
-                                  : { dir: projDir, position }
-                              );
-                            }}
-                            onDragLeave={(e) => {
-                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                                setDragOverProject((prev) =>
-                                  prev && prev.dir === projDir ? null : prev
-                                );
-                              }
-                            }}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              const fromDir =
-                                draggedProjectDir || e.dataTransfer.getData("text/plain");
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const position: "above" | "below" =
-                                e.clientY < rect.top + rect.height / 2 ? "above" : "below";
-                              if (fromDir && fromDir !== projDir) {
-                                dropProjectAt(fromDir, projDir, position);
-                              }
-                              setDraggedProjectDir(null);
-                              setDragOverProject(null);
-                            }}
-                            onDragEnd={() => {
-                              setDraggedProjectDir(null);
-                              setDragOverProject(null);
-                            }}
-                            onClick={() => {
-                              setCollapsedProjects((prev) => ({
-                                ...prev,
-                                [projDir]: !prev[projDir],
-                              }));
-                            }}
-                            onContextMenu={(e) =>
-                              openContextMenu(
-                                e,
-                                { name: projName, path: projDir, isDir: true },
-                                projDir,
-                                true
-                              )
-                            }
-                            title={projDir}
-                          >
-                            <span className="tree-chevron">
-                              {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                            </span>
-                            <span className="project-name">{projName}</span>
-                            {projGit && projGit.status.changedCount > 0 && (
-                              <span className="project-git-count">{projGit.status.changedCount}</span>
-                            )}
-                            {projects.length > 1 && (
-                              <span className="project-reorder-actions">
-                                <button
-                                  type="button"
-                                  className="project-move-btn"
-                                  disabled={projIdx === 0}
-                                  onClick={(e) => moveProjectByOffset(projDir, -1, e)}
-                                  title="Di chuyển dự án lên trên"
-                                >
-                                  <ArrowUp size={12} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="project-move-btn"
-                                  disabled={projIdx === projects.length - 1}
-                                  onClick={(e) => moveProjectByOffset(projDir, 1, e)}
-                                  title="Di chuyển dự án xuống dưới"
-                                >
-                                  <ArrowDown size={12} />
-                                </button>
-                              </span>
-                            )}
-                            <button
-                              className="project-remove-btn"
-                              onClick={(e) => removeProjectFolder(projDir, e)}
-                              title="Remove folder from sidebar"
-                            >
-                              <X size={15} />
-                            </button>
-                          </div>
-                          {!isCollapsed && (
-                            <FileTree
-                              rootPath={projDir}
-                              activeFilePath={activeTabPath}
-                              revealRequest={
-                                revealRequest && isSubpathOf(revealRequest.path, projDir)
-                                  ? revealRequest
-                                  : null
-                              }
-                              gitFileMap={projGit?.fileMap ?? EMPTY_GIT_MAP}
-                              gitDirtyDirs={projGit?.dirtyDirs ?? EMPTY_DIR_SET}
-                              onSelectFile={handleFileTreeSelectFile}
-                              onContextMenuEntry={handleFileTreeContextMenu}
-                              refreshTrigger={treeRefreshSeq}
-                              dropTargetDir={sidebarDropDir}
-                              lastDroppedDir={lastDroppedDir}
-                            />
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-              {leftTab === "search" && (
-                <SearchPanel
-                  rootPath={workspaceDir}
-                  focusTrigger={searchFocusSeq}
-                  presetWhere={searchPresetWhere}
-                  presetQuery={searchPresetQuery}
-                  onSelectMatch={handleSelectSearchMatch}
-                  onSearchHighlightChange={setActiveSearchHighlight}
-                  onOpenFindResultsTab={openFindResultsTab}
-                />
-              )}
-              {leftTab === "git" && (
-                <GitPanel
-                  rootPath={workspaceDir}
-                  refreshTrigger={gitRefreshSeq}
-                  onSelectDiff={openGitDiff}
-                  onOpenFile={handleGitOpenFile}
-                  onGitMutated={handleGitMutated}
-                />
-              )}
-            </div>
-            {leftTab === "files" && sidebarDropDir && (
-              <div className="sidebar-drop-banner">
-                Thả để lưu vào: <strong>{pathBasename(sidebarDropDir) || sidebarDropDir}</strong>
-              </div>
-            )}
-            </aside>
+            <LeftSidebar
+              leftSidebarRef={leftSidebarRef}
+              sidebarDropDir={sidebarDropDir}
+              leftTab={leftTab}
+              setLeftTab={setLeftTab}
+              setSearchFocusSeq={setSearchFocusSeq}
+              setGitRefreshSeq={setGitRefreshSeq}
+              gitStatus={gitStatus}
+              projects={projects}
+              allProjectsCollapsed={allProjectsCollapsed}
+              onToggleCollapseOrRevealActive={toggleCollapseOrRevealActive}
+              onAddProjectFolder={() => void addProjectFolder()}
+              onRefreshWorkspace={() => {
+                setTreeRefreshSeq((n) => n + 1);
+                setFilesRefreshSeq((n) => n + 1);
+                setGitRefreshSeq((n) => n + 1);
+              }}
+              workspaceDir={workspaceDir}
+              gitByProject={gitByProject}
+              collapsedProjects={collapsedProjects}
+              setCollapsedProjects={setCollapsedProjects}
+              draggedProjectDir={draggedProjectDir}
+              setDraggedProjectDir={setDraggedProjectDir}
+              dragOverProject={dragOverProject}
+              setDragOverProject={setDragOverProject}
+              onDropProjectAt={dropProjectAt}
+              onOpenContextMenu={openContextMenu}
+              onMoveProjectByOffset={moveProjectByOffset}
+              onRemoveProjectFolder={removeProjectFolder}
+              activeTabPath={activeTabPath}
+              revealRequest={revealRequest}
+              onFileTreeSelectFile={handleFileTreeSelectFile}
+              onFileTreeContextMenu={handleFileTreeContextMenu}
+              treeRefreshSeq={treeRefreshSeq}
+              lastDroppedDir={lastDroppedDir}
+              searchFocusSeq={searchFocusSeq}
+              searchPresetWhere={searchPresetWhere}
+              searchPresetQuery={searchPresetQuery}
+              onSelectSearchMatch={handleSelectSearchMatch}
+              onSearchHighlightChange={setActiveSearchHighlight}
+              onOpenFindResultsTab={openFindResultsTab}
+              gitRefreshSeq={gitRefreshSeq}
+              onSelectGitDiff={openGitDiff}
+              onGitOpenFile={handleGitOpenFile}
+              onGitMutated={handleGitMutated}
+            />
             <div
               className={`pane-resizer ${resizingSide === "left" ? "dragging" : ""}`}
               onMouseDown={(e) => startPaneResize("left", e)}
@@ -5508,419 +4801,83 @@ export default function App() {
           </>
         )}
 
-        <section className="center-pane">
-          <div className="tabs-bar">
-            <div
-              className="tabs-scroll"
-              ref={tabsScrollRef}
-              onWheel={(e) => {
-                if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && tabsScrollRef.current) {
-                  tabsScrollRef.current.scrollLeft += e.deltaY;
-                }
-              }}
-            >
-              {findResultsTab && (
-                <div
-                  className={`editor-tab find-results-tab ${showingFindResults && !diffView ? "active" : ""}`}
-                  onClick={() => {
-                    setDiffView(null);
-                    setShowingFindResults(true);
-                  }}
-                  title={`Find Results: ${findResultsTab.response.query}`}
-                >
-                  <Search size={12} className="accent-icon" />
-                  <span className="tab-name">Find Results</span>
-                  <button
-                    className="tab-close"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setFindResultsTab(null);
-                      setShowingFindResults(false);
-                    }}
-                    title="Close Find Results"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              )}
-              {tabs.map((tab) => {
-                const isDirty = Boolean(tab.isDirty);
-                const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
-                const tabGitStatus = lookupGitDecor(tab.path);
-                const isDragging = tabDragGhost?.path === tab.path;
-                return (
-                  <div
-                    key={tab.path}
-                    ref={(el) => {
-                      if (el) tabElsRef.current.set(tab.path, el);
-                      else tabElsRef.current.delete(tab.path);
-                    }}
-                    className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""} ${isDragging ? "dragging-slot" : ""}`}
-                    onMouseDown={(e) => startTabDrag(e, tab, isActive, tabGitStatus)}
-                    onClick={() => {
-                      if (suppressTabClickRef.current) return;
-                      if (activeTabPath && activeTabPath !== tab.path) {
-                        autoSaveActiveFile();
-                      }
-                      setDiffView(null);
-                      setShowingFindResults(false);
-                      setActiveTabPath(tab.path);
-                      if (!tab.isUntitled) {
-                        revealTabInSidebar(tab.path);
-                      }
-                    }}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        closeTab(tab.path, e);
-                      }
-                    }}
-                    onContextMenu={(e) => openTabContextMenu(e, tab.path)}
-                    title={tab.path}
-                  >
-                    <FileIcon name={tab.name} size={15} />
-                    <span className={`tab-name ${tabGitStatus ? `git-${tabGitStatus}` : ""}`}>
-                      {tab.name}
-                    </span>
-                    <button
-                      className="tab-close"
-                      onClick={(e) => closeTab(tab.path, e)}
-                      title={isDirty ? "Unsaved changes (click to close)" : `Close (${MOD_LABEL}+W)`}
-                    >
-                      {isDirty && <span className="dirty-dot" />}
-                      <X size={11} className="tab-close-x" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-            {tabDragGhost && (
-              <div
-                className={`editor-tab tab-drag-ghost ${tabDragGhost.isActive ? "active" : ""} ${tabDragGhost.isDirty ? "dirty" : ""}`}
-                style={{
-                  left: `${tabDragGhost.left}px`,
-                  top: `${tabDragGhost.top}px`,
-                  width: `${tabDragGhost.width}px`,
-                  height: `${tabDragGhost.height}px`,
-                }}
-                aria-hidden="true"
-              >
-                <FileIcon name={tabDragGhost.name} size={15} />
-                <span
-                  className={`tab-name ${tabDragGhost.gitStatus ? `git-${tabDragGhost.gitStatus}` : ""}`}
-                >
-                  {tabDragGhost.name}
-                </span>
-                {tabDragGhost.isDirty && <span className="dirty-dot" />}
-              </div>
-            )}
-            {tabs.length > 0 && (
-              <div className="tabbar-actions">
-                {activeTab && !diffView && !showingFindResults && (activeIsMarkdown || activeIsCsv) && (
-                  <button
-                    type="button"
-                    className={`tabbar-action-btn ${activePreviewOn ? "active" : ""}`}
-                    onClick={() => {
-                      flushAllPendingEditorChanges();
-                      setPreviewModeByPath((prev) => ({
-                        ...prev,
-                        [activeTab.path]: !prev[activeTab.path],
-                      }));
-                    }}
-                    title={
-                      activePreviewOn
-                        ? "Quay lại chế độ mã nguồn"
-                        : activeIsMarkdown
-                          ? "Xem trước Markdown"
-                          : "Xem dạng bảng CSV/TSV"
-                    }
-                  >
-                    {activePreviewOn ? (
-                      <>
-                        <Code2 size={12} />
-                        <span>Code</span>
-                      </>
-                    ) : activeIsMarkdown ? (
-                      <>
-                        <Eye size={12} />
-                        <span>Preview</span>
-                      </>
-                    ) : (
-                      <>
-                        <Table2 size={12} />
-                        <span>Table</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                {activeTab && !diffView && !showingFindResults && !activeTab.isImageTab && !activeTab.isMediaTab && (
-                  <button
-                    type="button"
-                    className={`tabbar-action-btn ${splitTabPath ? "active" : ""}`}
-                    onClick={toggleSplitEditor}
-                    title={`Chia đôi màn hình soạn thảo (${MOD_LABEL}+\\)`}
-                  >
-                    <Columns2 size={12} />
-                    <span>{splitTabPath ? "1 Pane" : "Split"}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="tabbar-action-btn tabbar-menu-btn"
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    const targetPath = activeTab?.path || tabs[tabs.length - 1]?.path;
-                    if (!targetPath) return;
-                    if (tabContextMenu) {
-                      setTabContextMenu(null);
-                      return;
-                    }
-                    openTabContextMenu(e, targetPath, e.currentTarget.getBoundingClientRect());
-                  }}
-                  title="Quản lý tab (Đóng các tab khác, bên trái, bên phải, tất cả...)"
-                >
-                  <MoreHorizontal size={13} />
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="editor-container">
-            <ErrorBoundary name="Editor">
-            <Suspense fallback={null}>
-            {diffView ? (
-              <DiffViewer
-                relPath={diffView.relPath}
-                absPath={diffView.absPath}
-                staged={diffView.staged}
-                diffText={diffView.diffText}
-                badgeLabel={diffView.badgeLabel}
-                subtitle={diffView.subtitle}
-                commitHash={diffView.commitHash}
-                onOpenFile={(p) => openFile(p)}
-                onClose={() => setDiffView(null)}
-              />
-            ) : showingFindResults && findResultsTab ? (
-              <FindResultsView
-                response={findResultsTab.response}
-                includeGlob={findResultsTab.includeGlob}
-                onJumpToMatch={(p, line) => {
-                  setActiveSearchHighlight({
-                    query: findResultsTab.response.query,
-                    caseSensitive: !!findResultsTab.caseSensitive,
-                    useRegex: !!findResultsTab.useRegex,
-                    wholeWord: !!findResultsTab.wholeWord,
-                  });
-                  void openFile(p, line);
-                }}
-                onClose={() => {
-                  setFindResultsTab(null);
-                  setShowingFindResults(false);
-                }}
-              />
-            ) : activeTab ? (
-              activeTab.isImageTab ? (
-                <ImageViewer
-                  path={activeTab.path}
-                  name={activeTab.name}
-                  mimeType={activeTab.imageMimeType || "image/png"}
-                  sizeBytes={activeTab.imageSizeBytes || 0}
-                  version={activeTab.version}
-                  onRevealInFinder={handleRevealInFinder}
-                  onAttachToAgent={handleAttachToAgent}
-                  onOpenAsText={handleOpenImageAsText}
-                />
-              ) : activeTab.isMediaTab ? (
-                <MediaViewer
-                  path={activeTab.path}
-                  name={activeTab.name}
-                  kind={activeTab.mediaKind || "binary"}
-                  mimeType={activeTab.mediaMimeType || "application/octet-stream"}
-                  sizeBytes={activeTab.mediaSizeBytes || 0}
-                  version={activeTab.version}
-                  onRevealInFinder={handleRevealInFinder}
-                  onAttachToAgent={handleAttachToAgent}
-                />
-              ) : activePreviewOn && activeIsMarkdown ? (
-                <div className="doc-preview-pane">
-                  <div className="doc-preview-inner">
-                    <ChatMarkdown
-                      text={getTabLiveContent(activeTab)}
-                      workspaceDir={
-                        projects.find((p) => isSubpathOf(activeTab.path, p)) || workspaceDir
-                      }
-                      openProjects={projects}
-                      onOpenFile={stableOpenFileFromAgent}
-                    />
-                  </div>
-                </div>
-              ) : activePreviewOn && activeIsCsv ? (
-                <CsvViewer content={getTabLiveContent(activeTab)} fileName={activeTab.name} />
-              ) : (
-                <div className={`editor-split-wrap ${splitTab ? "split" : ""}`}>
-                  <div className="editor-split-pane">
-                    <EditorPane
-                      paneId="primary"
-                      workspaceDir={
-                        projects.find((p) => isSubpathOf(activeTab.path, p)) || workspaceDir
-                      }
-                      filePath={activeTab.path}
-                      content={getTabLiveContent(activeTab)}
-                      version={activeTab.version}
-                      contentSyncSeq={contentSyncSeq}
-                      themeName={themeName}
-                      themeRevision={packagesRevision}
-                      fontSize={fontSize}
-                      tabSize={extraSettings.tabSize}
-                      wordWrap={extraSettings.wordWrap}
-                      rulerEnabled={extraSettings.rulerEnabled}
-                      rulerColumn={extraSettings.rulerColumn}
-                      autoComplete={extraSettings.autoComplete}
-                      autoCompleteOnTyping={extraSettings.autoCompleteOnTyping}
-                      autoCompleteDelayMs={extraSettings.autoCompleteDelayMs}
-                      autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
-                      jumpTarget={jumpTarget}
-                      focusSeq={editorFocusSeq}
-                      searchHighlight={activeSearchHighlight}
-                      gitHunks={gitHunksByPath[activeTab.path] || EMPTY_HUNKS}
-                      diagnostics={activeDiagnostics}
-                      lspReady={activeLspReadyKeys.length > 0}
-                      lspServerKeys={activeLspReadyKeys}
-                      onChange={handleEditorChange}
-                      onSave={saveActiveFile}
-                      onBlurSave={autoSaveActiveFile}
-                      onCursorChange={handleCursorChange}
-                      onInlineAgentPrompt={handleInlineAgentPrompt}
-                      onNavigateToLocation={stableOpenFileFromAgent}
-                      onShowDefinitions={handleShowDefinitions}
-                      onFlushLsp={flushLspForFile}
-                      onConsumeJumpTarget={handleConsumeJumpTarget}
-                      onNotify={showToast}
-                      onClearSearchHighlight={handleClearSearchHighlight}
-                      onSendToChat={handleEditorSendToChat}
-                      onFindInProject={handleEditorFindInProject}
-                      onShowFileDiff={handleEditorShowFileDiff}
-                      onShowCommitDiff={handleEditorShowCommitDiff}
-                    />
-                  </div>
-                  {splitTab && (
-                    <div className="editor-split-pane secondary">
-                      <div className="split-pane-header">
-                        <FileIcon name={splitTab.name} size={13} />
-                        <select
-                          className="split-pane-select"
-                          value={splitTab.path}
-                          onChange={(e) => setSplitTabPath(e.target.value)}
-                        >
-                          {tabs
-                            .filter(
-                              (t) =>
-                                !t.isImageTab &&
-                                !t.isMediaTab &&
-                                !isSamePath(t.path, activeTab.path)
-                            )
-                            .map((t) => (
-                              <option key={t.path} value={t.path}>
-                                {t.name}
-                              </option>
-                            ))}
-                        </select>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => setSplitTabPath(null)}
-                          title="Đóng khung chia đôi"
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
-                      <div className="split-pane-body">
-                        <EditorPane
-                          paneId="split"
-                          workspaceDir={
-                            projects.find((p) => isSubpathOf(splitTab.path, p)) || workspaceDir
-                          }
-                          filePath={splitTab.path}
-                          content={getTabLiveContent(splitTab)}
-                          version={splitTab.version}
-                          contentSyncSeq={splitContentSyncSeq}
-                          themeName={themeName}
-                          themeRevision={packagesRevision}
-                          fontSize={fontSize}
-                          tabSize={extraSettings.tabSize}
-                          wordWrap={extraSettings.wordWrap}
-                          rulerEnabled={extraSettings.rulerEnabled}
-                          rulerColumn={extraSettings.rulerColumn}
-                          autoComplete={extraSettings.autoComplete}
-                          autoCompleteOnTyping={extraSettings.autoCompleteOnTyping}
-                          autoCompleteDelayMs={extraSettings.autoCompleteDelayMs}
-                          autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
-                          jumpTarget={null}
-                          searchHighlight={activeSearchHighlight}
-                          gitHunks={gitHunksByPath[splitTab.path] || EMPTY_HUNKS}
-                          diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
-                          lspReady={splitLspReadyKeys.length > 0}
-                          lspServerKeys={splitLspReadyKeys}
-                          onChange={handleSplitEditorChange}
-                          onSave={handleSplitEditorSave}
-                          onBlurSave={handleSplitEditorBlurSave}
-                          onCursorChange={NOOP_CURSOR}
-                          onInlineAgentPrompt={handleInlineAgentPrompt}
-                          onNavigateToLocation={stableOpenFileFromAgent}
-                          onShowDefinitions={handleShowDefinitions}
-                          onFlushLsp={flushLspForFile}
-                          onNotify={showToast}
-                          onSendToChat={handleEditorSendToChat}
-                          onFindInProject={handleEditorFindInProject}
-                          onShowFileDiff={handleEditorShowFileDiff}
-                          onShowCommitDiff={handleEditorShowCommitDiff}
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )
-            ) : (
-              <div className="welcome-view">
-                <img src="/mb-logo-app.png" alt="MatchBoxIDE" className="welcome-logo-img" />
-                <div className="welcome-logo">MatchBoxIDE</div>
-                <p className="welcome-sub">Sublime Adaptive + Git + LSP + Antigravity ACP</p>
-                <div className="shortcut-grid">
-                  <div><kbd>{MOD_SYMBOL}P</kbd> Goto Anything (file / file:line)</div>
-                  <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}P</kbd> Command Palette</div>
-                  <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}F</kbd> Find in Workspace (Ripgrep)</div>
-                  <div><kbd>{MOD_SYMBOL}{SHIFT_SYMBOL}G</kbd> Git Source Control & Diff</div>
-                  <div><kbd>{MOD_SYMBOL}`</kbd> Toggle Integrated Terminal</div>
-                  <div><kbd>{MOD_SYMBOL}\</kbd> Split Editor Side-by-Side</div>
-                  <div><kbd>{MOD_SYMBOL}I</kbd> Inline Antigravity Edit</div>
-                  <div><kbd>F12</kbd> / <kbd>{MOD_SYMBOL}Click</kbd> Go to Definition (LSP)</div>
-                </div>
-                <button className="welcome-btn" onClick={addProjectFolder}>
-                  <FolderOpen size={14} /> Add Project Folder
-                </button>
-              </div>
-            )}
-            </Suspense>
-            </ErrorBoundary>
-          </div>
-
-          <ErrorBoundary name="Terminal">
-            {terminalEverOpened && (
-              <Suspense fallback={null}>
-                <TerminalPanel
-                  open={showTerminal}
-                  workspaceDir={workspaceDir}
-                  height={terminalHeight}
-                  fontSize={extraSettings.terminalFontSize}
-                  uiStyle={extraSettings.uiStyle}
-                  themeName={themeName}
-                  onClose={handleCloseTerminal}
-                  onStartResize={handleStartTerminalResize}
-                />
-              </Suspense>
-            )}
-          </ErrorBoundary>
-        </section>
+        <CenterPane
+          tabsScrollRef={tabsScrollRef}
+          tabElsRef={tabElsRef}
+          suppressTabClickRef={suppressTabClickRef}
+          findResultsTab={findResultsTab}
+          showingFindResults={showingFindResults}
+          diffView={diffView}
+          setDiffView={setDiffView}
+          setShowingFindResults={setShowingFindResults}
+          setFindResultsTab={setFindResultsTab}
+          tabs={tabs}
+          activeTab={activeTab}
+          activeTabPath={activeTabPath}
+          setActiveTabPath={setActiveTabPath}
+          lookupGitDecor={lookupGitDecor}
+          tabDragGhost={tabDragGhost}
+          onStartTabDrag={startTabDrag}
+          autoSaveActiveFile={autoSaveActiveFile}
+          revealTabInSidebar={revealTabInSidebar}
+          closeTab={closeTab}
+          openTabContextMenu={openTabContextMenu}
+          tabContextMenu={tabContextMenu}
+          setTabContextMenu={setTabContextMenu}
+          activeIsMarkdown={activeIsMarkdown}
+          activeIsCsv={activeIsCsv}
+          activePreviewOn={activePreviewOn}
+          setPreviewModeByPath={setPreviewModeByPath}
+          splitTab={splitTab}
+          splitTabPath={splitTabPath}
+          setSplitTabPath={setSplitTabPath}
+          onToggleSplitEditor={toggleSplitEditor}
+          openFile={openFile}
+          setActiveSearchHighlight={setActiveSearchHighlight}
+          getTabLiveContent={getTabLiveContent}
+          projects={projects}
+          workspaceDir={workspaceDir}
+          handleRevealInFinder={handleRevealInFinder}
+          handleAttachToAgent={handleAttachToAgent}
+          handleOpenImageAsText={handleOpenImageAsText}
+          stableOpenFileFromAgent={stableOpenFileFromAgent}
+          contentSyncSeq={contentSyncSeq}
+          splitContentSyncSeq={splitContentSyncSeq}
+          themeName={themeName}
+          packagesRevision={packagesRevision}
+          fontSize={fontSize}
+          extraSettings={extraSettings}
+          jumpTarget={jumpTarget}
+          editorFocusSeq={editorFocusSeq}
+          activeSearchHighlight={activeSearchHighlight}
+          gitHunksByPath={gitHunksByPath}
+          activeDiagnostics={activeDiagnostics}
+          diagnosticsMap={diagnosticsMap}
+          activeLspReadyKeys={activeLspReadyKeys}
+          splitLspReadyKeys={splitLspReadyKeys}
+          handleEditorChange={handleEditorChange}
+          saveActiveFile={saveActiveFile}
+          handleCursorChange={handleCursorChange}
+          handleInlineAgentPrompt={handleInlineAgentPrompt}
+          handleShowDefinitions={handleShowDefinitions}
+          flushLspForFile={flushLspForFile}
+          handleConsumeJumpTarget={handleConsumeJumpTarget}
+          showToast={showToast}
+          handleClearSearchHighlight={handleClearSearchHighlight}
+          handleEditorSendToChat={handleEditorSendToChat}
+          handleEditorFindInProject={handleEditorFindInProject}
+          handleEditorShowFileDiff={handleEditorShowFileDiff}
+          handleEditorShowCommitDiff={handleEditorShowCommitDiff}
+          handleSplitEditorChange={handleSplitEditorChange}
+          handleSplitEditorSave={handleSplitEditorSave}
+          handleSplitEditorBlurSave={handleSplitEditorBlurSave}
+          onAddProjectFolder={() => void addProjectFolder()}
+          terminalEverOpened={terminalEverOpened}
+          showTerminal={showTerminal}
+          terminalHeight={terminalHeight}
+          onCloseTerminal={handleCloseTerminal}
+          onStartTerminalResize={handleStartTerminalResize}
+        />
 
         <div
           className={`pane-resizer ${resizingSide === "right" ? "dragging" : ""}`}
@@ -5962,282 +4919,45 @@ export default function App() {
         </aside>
       </main>
 
-      <footer className="statusbar">
-        <div className="status-left">
-          {gitStatus.branch && (
-            <button
-              className="status-btn"
-              onClick={() => {
-                setShowLeft(true);
-                setLeftTab("git");
-                setGitRefreshSeq((n) => n + 1);
-              }}
-              title={`Open Git Panel (${MOD_LABEL}+Shift+G)`}
-            >
-              <GitBranch size={12} />
-              <span>{gitStatus.branch}</span>
-              {gitStatus.changedCount > 0 && (
-                <span className="status-badge">{gitStatus.changedCount}</span>
-              )}
-            </button>
-          )}
-          {(() => {
-            const selectedModelId = modelQuota?.modelId || "";
-            const isThirdPartyModel =
-              selectedModelId.startsWith("claude-") || selectedModelId.startsWith("gpt-");
-            const activeGroup =
-              accountQuota?.groups.find((g) => {
-                const n = g.name.toLowerCase();
-                return isThirdPartyModel ? n.includes("claude") || n.includes("gpt") : n.includes("gemini");
-              }) || accountQuota?.groups[0];
-
-            const bucket5h = activeGroup?.buckets.find((b) => b.window === "5h");
-            const bucketWeekly = activeGroup?.buckets.find((b) => b.window === "weekly");
-            const pct5h = bucket5h?.remainingPercent;
-            const pctWeekly = bucketWeekly?.remainingPercent;
-            const barClass = (pct?: number | null) =>
-              pct == null ? "ok" : pct <= 15 ? "danger" : pct <= 35 ? "warn" : "ok";
-
-            const formatResetShort = (iso?: string | null) => {
-              if (!iso) return "";
-              const diffMs = new Date(iso).getTime() - Date.now();
-              if (!Number.isFinite(diffMs) || diffMs <= 0) return "refreshing soon";
-              const mins = Math.round(diffMs / 60000);
-              if (mins < 60) return `resets in ${mins}m`;
-              const hrs = Math.floor(mins / 60);
-              const remM = mins % 60;
-              if (hrs < 24) return `resets in ${hrs}h ${remM}m`;
-              const days = Math.floor(hrs / 24);
-              const remH = hrs % 24;
-              return `resets in ${days}d ${remH}h`;
-            };
-
-            return (
-              <div className="quota-status-wrap" ref={quotaPopoverRef}>
-                <button
-                  type="button"
-                  className="status-quota"
-                  onClick={() => {
-                    setQuotaPopoverOpen((v) => !v);
-                    if (!quotaPopoverOpen) void refreshAccountQuota();
-                  }}
-                  title="Click để xem chi tiết Quota 5-hour & Weekly giống Antigravity"
-                >
-                  <Sparkles size={11} className={acpConnected ? "accent-icon" : "muted-icon"} />
-                  <span className="quota-model">
-                    {modelQuota?.modelName || acpStatusLabel}
-                  </span>
-                  {pct5h != null && (
-                    <span className="quota-metric">
-                      <span className="quota-label">5h</span>
-                      <span className="quota-bar">
-                        <span
-                          className={`quota-bar-fill ${barClass(pct5h)}`}
-                          style={{ width: `${pct5h}%` }}
-                        />
-                      </span>
-                      <span className={`quota-pct ${barClass(pct5h)}`}>{pct5h}%</span>
-                    </span>
-                  )}
-                  {pctWeekly != null && (
-                    <span className="quota-metric">
-                      <span className="quota-label">Wk</span>
-                      <span className="quota-bar">
-                        <span
-                          className={`quota-bar-fill ${barClass(pctWeekly)}`}
-                          style={{ width: `${pctWeekly}%` }}
-                        />
-                      </span>
-                      <span className={`quota-pct ${barClass(pctWeekly)}`}>{pctWeekly}%</span>
-                    </span>
-                  )}
-                </button>
-
-                {quotaPopoverOpen && (
-                  <div className="quota-popover">
-                    <div className="quota-popover-header">
-                      <span>
-                        Quota (
-                        {modelQuota?.tierName ||
-                          (agentProvider === "codex"
-                            ? "Codex"
-                            : agentProvider === "claude"
-                              ? "Claude"
-                              : "Antigravity")}
-                        )
-                      </span>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() => void refreshAccountQuota()}
-                        title="Refresh Quota"
-                      >
-                        <RefreshCw size={11} className={quotaLoading ? "spin" : ""} />
-                      </button>
-                    </div>
-                    <div className="quota-popover-body">
-                      {!accountQuota || accountQuota.groups.length === 0 ? (
-                        <div className="tree-muted">
-                          {quotaLoading
-                            ? "Đang tải quota..."
-                            : accountQuota?.description || "Không có dữ liệu quota."}
-                        </div>
-                      ) : (
-                        accountQuota.groups.map((grp) => {
-                          const isCurrent = grp.name === activeGroup?.name;
-                          return (
-                            <div
-                              key={grp.name}
-                              className={`quota-group-card ${isCurrent ? "active-group" : ""}`}
-                            >
-                              <div className="quota-group-title">
-                                <span>{grp.name}</span>
-                                {isCurrent && <span className="quota-active-tag">Active</span>}
-                              </div>
-                              {grp.buckets.map((b) => {
-                                const p = b.remainingPercent ?? 0;
-                                const cls = barClass(b.remainingPercent);
-                                const resetLabel = formatResetShort(b.resetTime);
-                                return (
-                                  <div key={b.id} className="quota-bucket-row">
-                                    <div className="quota-bucket-top">
-                                      <span className="quota-bucket-name">
-                                        {b.window === "5h"
-                                          ? "5-Hour Limit"
-                                          : b.window === "weekly"
-                                            ? "Weekly Limit"
-                                            : b.name}
-                                      </span>
-                                      <span className={`quota-pct ${cls}`}>
-                                        {b.remainingPercent != null ? `${p}%` : "N/A"}
-                                      </span>
-                                    </div>
-                                    <div className="quota-popover-bar">
-                                      <div
-                                        className={`quota-bar-fill ${cls}`}
-                                        style={{ width: `${p}%` }}
-                                      />
-                                    </div>
-                                    {resetLabel && (
-                                      <div className="quota-bucket-reset">{resetLabel}</div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-          {activeLspSummary && (
-            <span
-              className={`status-item lsp-status ${activeLspSummary.status}`}
-              title={activeLspSummary.tooltip}
-            >
-              <Cpu size={11} />
-              <span>{activeLspSummary.label}</span>
-            </span>
-          )}
-          {(errorCount > 0 || warnCount > 0) && (
-            <span className="status-item">
-              {errorCount > 0 && (
-                <span className="diag-count error">
-                  <AlertCircle size={11} /> {errorCount}
-                </span>
-              )}
-              {warnCount > 0 && (
-                <span className="diag-count warn">
-                  <AlertTriangle size={11} /> {warnCount}
-                </span>
-              )}
-            </span>
-          )}
-          <StatusLineBlame
-            store={cursorStoreRef.current}
-            projects={projects}
-            workspaceDir={workspaceDir}
-            activeTabPath={activeTabPath}
-            activeIsBinary={activeIsBinary}
-            gitRefreshSeq={gitRefreshSeq}
-          />
-        </div>
-
-        <div className="status-right">
-          {toast && <span className="status-toast">{toast}</span>}
-          <button
-            type="button"
-            className={`status-btn status-version-btn ${updateInfo ? "has-update" : ""}`}
-            onClick={() => {
-              if (updateInfo) setUpdateModalOpen(true);
-              else void checkForUpdates(true);
-            }}
-            title={
-              updateInfo
-                ? `Có bản cập nhật v${updateInfo.version} — nhấn để cập nhật`
-                : `MatchBoxIDE v${appVersion} — nhấn để kiểm tra cập nhật`
-            }
-          >
-            {updateInfo && <ArrowUpCircle size={11} />}
-            <span>{updateInfo ? `v${appVersion} → v${updateInfo.version}` : `v${appVersion}`}</span>
-          </button>
-          {activeTab && (
-            <>
-              <StatusCursor store={cursorStoreRef.current} />
-              <span className="status-item">{detectLanguageLabel(activeTab.path)}</span>
-            </>
-          )}
-          <div className="theme-picker-wrap" ref={themeMenuRef}>
-            <button
-              className={`status-btn theme-btn ${themeMenuOpen ? "open" : ""}`}
-              onClick={() => setThemeMenuOpen((v) => !v)}
-              title="Switch Color Theme"
-            >
-              <Palette size={11} />
-              <span>{allThemes.find((t) => t.id === themeName)?.label || "Mariana"}</span>
-            </button>
-
-            {themeMenuOpen && (
-              <div className="theme-popover">
-                <div className="theme-popover-header">Color Theme</div>
-                <div className="theme-popover-list">
-                  {allThemes.map((opt) => {
-                    const isSelected = opt.id === themeName;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        className={`theme-option ${isSelected ? "selected" : ""}`}
-                        onClick={() => {
-                          patchIdeSettings({ themeName: opt.id });
-                          setThemeMenuOpen(false);
-                        }}
-                      >
-                        <span className="theme-swatches" aria-hidden="true">
-                          {opt.swatches.map((hex, i) => (
-                            <span
-                              key={i}
-                              className="theme-swatch-dot"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </span>
-                        <span className="theme-option-name">{opt.label}</span>
-                        {opt.custom && <span className="theme-custom-tag">PKG</span>}
-                        {isSelected && <Check size={12} className="theme-option-check" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      </footer>
+      <StatusBar
+        gitStatus={gitStatus}
+        onOpenGitPanel={() => {
+          setShowLeft(true);
+          setLeftTab("git");
+          setGitRefreshSeq((n) => n + 1);
+        }}
+        modelQuota={modelQuota}
+        accountQuota={accountQuota}
+        quotaLoading={quotaLoading}
+        quotaPopoverRef={quotaPopoverRef}
+        quotaPopoverOpen={quotaPopoverOpen}
+        setQuotaPopoverOpen={setQuotaPopoverOpen}
+        onRefreshQuota={(force = false) => void refreshAccountQuota(force)}
+        acpConnected={acpConnected}
+        acpStatusLabel={acpStatusLabel}
+        agentProvider={agentProvider}
+        activeLspSummary={activeLspSummary}
+        errorCount={errorCount}
+        warnCount={warnCount}
+        cursorStore={cursorStoreRef.current}
+        projects={projects}
+        workspaceDir={workspaceDir}
+        activeTabPath={activeTabPath}
+        activeIsBinary={activeIsBinary}
+        gitRefreshSeq={gitRefreshSeq}
+        toast={toast}
+        updateInfo={updateInfo}
+        appVersion={appVersion}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
+        onCheckUpdates={() => void checkForUpdates(true)}
+        hasActiveTab={Boolean(activeTab)}
+        themeMenuRef={themeMenuRef}
+        themeMenuOpen={themeMenuOpen}
+        setThemeMenuOpen={setThemeMenuOpen}
+        allThemes={allThemes}
+        themeName={themeName}
+        onSelectTheme={(id) => patchIdeSettings({ themeName: id })}
+      />
 
       {quickOpenVisible && (
         <QuickOpenModal
@@ -6335,394 +5055,48 @@ export default function App() {
         onSelect={stableOpenFileFromAgent}
       />
 
-      {contextMenu && (() => {
-        const { entry, rootPath, isProjectRoot } = contextMenu;
-        const targetDir = entry.isDir ? entry.path : parentDirOf(entry.path);
-        const relPath = relativePathFrom(entry.path, rootPath);
-
-        return (
-          <div
-            className="context-menu"
-            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setContextMenu(null);
-                setFilePromptValue("");
-                setFilePrompt({ mode: "new_file", targetDir, initialValue: "" });
-              }}
-            >
-              <FilePlus size={13} />
-              <span>New File...</span>
-            </button>
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setContextMenu(null);
-                setFilePromptValue("");
-                setFilePrompt({ mode: "new_folder", targetDir, initialValue: "" });
-              }}
-            >
-              <FolderPlus size={13} />
-              <span>New Folder...</span>
-            </button>
-            {entry.isDir && (
-              <button
-                className="context-menu-item"
-                onClick={() => {
-                  setContextMenu(null);
-                  switchActiveProject(rootPath);
-                  setShowLeft(true);
-                  setLeftTab("search");
-                  setSearchPresetWhere({
-                    glob: relPath ? `${relPath.replace(/\\/g, "/")}/**` : "",
-                    seq: Date.now(),
-                  });
-                }}
-              >
-                <Search size={13} />
-                <span>Find in Folder...</span>
-              </button>
-            )}
-
-            <div className="context-menu-sep" />
-
-            {isProjectRoot && projects.length > 1 && (() => {
-              const pIdx = projects.indexOf(rootPath);
-              if (pIdx === -1) return null;
-              return (
-                <>
-                  <button
-                    className="context-menu-item"
-                    disabled={pIdx === 0}
-                    onClick={() => {
-                      setContextMenu(null);
-                      moveProjectToTop(rootPath);
-                    }}
-                  >
-                    <ArrowUpToLine size={13} />
-                    <span>Move Project to Top</span>
-                  </button>
-                  <button
-                    className="context-menu-item"
-                    disabled={pIdx === 0}
-                    onClick={() => {
-                      setContextMenu(null);
-                      moveProjectByOffset(rootPath, -1);
-                    }}
-                  >
-                    <ArrowUp size={13} />
-                    <span>Move Project Up</span>
-                  </button>
-                  <button
-                    className="context-menu-item"
-                    disabled={pIdx === projects.length - 1}
-                    onClick={() => {
-                      setContextMenu(null);
-                      moveProjectByOffset(rootPath, 1);
-                    }}
-                  >
-                    <ArrowDown size={13} />
-                    <span>Move Project Down</span>
-                  </button>
-                  <div className="context-menu-sep" />
-                </>
-              );
-            })()}
-
-            {!isProjectRoot && (
-              <>
-                <button
-                  className="context-menu-item"
-                  onClick={() => {
-                    setContextMenu(null);
-                    setFilePromptValue(entry.name);
-                    setFilePrompt({
-                      mode: "rename",
-                      targetDir: parentDirOf(entry.path),
-                      oldPath: entry.path,
-                      initialValue: entry.name,
-                    });
-                  }}
-                >
-                  <Edit3 size={13} />
-                  <span>Rename...</span>
-                </button>
-                <button
-                  className="context-menu-item danger"
-                  onClick={() => {
-                    setContextMenu(null);
-                    void handleDeleteEntry(entry);
-                  }}
-                >
-                  <Trash2 size={13} />
-                  <span>Delete</span>
-                </button>
-                <div className="context-menu-sep" />
-              </>
-            )}
-
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setContextMenu(null);
-                void copyToClipboard(entry.path, "Path");
-              }}
-            >
-              <Copy size={13} />
-              <span>Copy Path</span>
-            </button>
-            {relPath && (
-              <button
-                className="context-menu-item"
-                onClick={() => {
-                  setContextMenu(null);
-                  void copyToClipboard(relPath, "Relative Path");
-                }}
-              >
-                <Copy size={13} />
-                <span>Copy Relative Path</span>
-              </button>
-            )}
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setContextMenu(null);
-                void copyToClipboard(pathToFileUrl(entry.path), "File URL");
-              }}
-            >
-              <Link2 size={13} />
-              <span>Copy File URL</span>
-            </button>
-
-            <div className="context-menu-sep" />
-
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setContextMenu(null);
-                void revealInFinder(entry.path).catch((err) => showToast(String(err)));
-              }}
-            >
-              <FolderOpen size={13} />
-              <span>{REVEAL_IN_OS_LABEL}</span>
-            </button>
-
-            {!entry.isDir && (
-              <button
-                className="context-menu-item"
-                onClick={() => {
-                  setContextMenu(null);
-                  setShowRight(true);
-                  setQueuedContextRef({
-                    id: `ctx-${Date.now()}`,
-                    path: entry.path,
-                    lineRange: "L1",
-                    seq: Date.now(),
-                  });
-                }}
-              >
-                <Sparkles size={13} className="accent-icon" />
-                <span>Attach to Antigravity</span>
-              </button>
-            )}
-          </div>
-        );
-      })()}
-
-      {tabContextMenu && (() => {
-        const targetIdx = tabs.findIndex((t) => t.path === tabContextMenu.path);
-        const targetTab = targetIdx >= 0 ? tabs[targetIdx] : null;
-        if (!targetTab) return null;
-        const hasOthers = tabs.length > 1;
-        const hasLeft = targetIdx > 0;
-        const hasRight = targetIdx < tabs.length - 1;
-        const hasSaved = tabs.some((t) => !t.isDirty);
-        const ownerRoot =
-          projects.find((p) => isSubpathOf(targetTab.path, p)) || workspaceDir || "";
-        const relPath = ownerRoot ? relativePathFrom(targetTab.path, ownerRoot) : targetTab.path;
-
-        return (
-          <div
-            className="context-menu"
-            style={{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }}
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setTabContextMenu(null);
-                closeTab(targetTab.path);
-              }}
-            >
-              <X size={13} />
-              <span>Close</span>
-              <span className="context-menu-shortcut">{MOD_SYMBOL}W</span>
-            </button>
-            <button
-              className="context-menu-item"
-              disabled={!hasOthers}
-              onClick={() => {
-                setTabContextMenu(null);
-                closeOtherTabs(targetTab.path);
-              }}
-            >
-              <X size={13} />
-              <span>Close Others</span>
-            </button>
-            <button
-              className="context-menu-item"
-              disabled={!hasLeft}
-              onClick={() => {
-                setTabContextMenu(null);
-                closeTabsToLeft(targetTab.path);
-              }}
-            >
-              <X size={13} />
-              <span>Close to the Left</span>
-            </button>
-            <button
-              className="context-menu-item"
-              disabled={!hasRight}
-              onClick={() => {
-                setTabContextMenu(null);
-                closeTabsToRight(targetTab.path);
-              }}
-            >
-              <X size={13} />
-              <span>Close to the Right</span>
-            </button>
-            <button
-              className="context-menu-item"
-              disabled={!hasSaved}
-              onClick={() => {
-                setTabContextMenu(null);
-                closeSavedTabs();
-              }}
-            >
-              <Check size={13} />
-              <span>Close Saved</span>
-            </button>
-            <button
-              className="context-menu-item danger"
-              onClick={() => {
-                setTabContextMenu(null);
-                closeAllTabs();
-              }}
-            >
-              <Trash2 size={13} />
-              <span>Close All</span>
-            </button>
-
-            <div className="context-menu-sep" />
-
-            {!targetTab.isUntitled && (
-              <button
-                className="context-menu-item"
-                onClick={() => {
-                  setTabContextMenu(null);
-                  void syncOpenTabsFromDisk(true, { onlyPaths: [targetTab.path] });
-                }}
-              >
-                <RefreshCw size={13} />
-                <span>Reload from Disk</span>
-              </button>
-            )}
-
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setTabContextMenu(null);
-                void copyToClipboard(targetTab.path, "path");
-              }}
-            >
-              <Copy size={13} />
-              <span>Copy Path</span>
-            </button>
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setTabContextMenu(null);
-                void copyToClipboard(relPath, "relative path");
-              }}
-            >
-              <Link2 size={13} />
-              <span>Copy Relative Path</span>
-            </button>
-            <button
-              className="context-menu-item"
-              onClick={() => {
-                setTabContextMenu(null);
-                void revealInFinder(targetTab.path);
-              }}
-            >
-              <FolderOpen size={13} />
-              <span>{REVEAL_IN_OS_LABEL}</span>
-            </button>
-          </div>
-        );
-      })()}
-
-      {filePrompt && (
-        <div className="modal-backdrop" onClick={() => setFilePrompt(null)}>
-          <form
-            className="file-prompt-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleFilePromptSubmit}
-          >
-            <div className="file-prompt-title">
-              {filePrompt.mode === "new_file"
-                ? "New File"
-                : filePrompt.mode === "new_folder"
-                  ? "New Folder"
-                  : "Rename"}
-            </div>
-            <div className="file-prompt-dir">{filePrompt.targetDir}</div>
-            <input
-              type="text"
-              className="file-prompt-input"
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              value={filePromptValue}
-              onChange={(e) => setFilePromptValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  setFilePrompt(null);
-                }
-              }}
-              placeholder={
-                filePrompt.mode === "new_file"
-                  ? "e.g. my_service.rb or sub/my_file.ts"
-                  : filePrompt.mode === "new_folder"
-                    ? "Folder name"
-                    : "New name"
-              }
-              autoFocus
-            />
-            <div className="file-prompt-actions">
-              <button
-                type="button"
-                className="account-btn"
-                onClick={() => setFilePrompt(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="account-btn primary"
-                disabled={!filePromptValue.trim()}
-              >
-                Confirm
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <AppOverlays
+        contextMenu={contextMenu}
+        setContextMenu={setContextMenu}
+        parentDirOf={parentDirOf}
+        projects={projects}
+        switchActiveProject={switchActiveProject}
+        setShowLeft={setShowLeft}
+        setLeftTab={setLeftTab}
+        setSearchPresetWhere={setSearchPresetWhere}
+        moveProjectToTop={moveProjectToTop}
+        moveProjectByOffset={moveProjectByOffset}
+        handleDeleteEntry={(entry) => void handleDeleteEntry(entry)}
+        copyToClipboard={(text, label) => void copyToClipboard(text, label)}
+        showToast={showToast}
+        setShowRight={setShowRight}
+        onAttachContextRef={(entryPath) =>
+          setQueuedContextRef({
+            id: `ctx-${Date.now()}`,
+            path: entryPath,
+            lineRange: "L1",
+            seq: Date.now(),
+          })
+        }
+        tabContextMenu={tabContextMenu}
+        setTabContextMenu={setTabContextMenu}
+        tabs={tabs}
+        workspaceDir={workspaceDir}
+        closeTab={(tabPath) => closeTab(tabPath)}
+        closeOtherTabs={closeOtherTabs}
+        closeTabsToLeft={closeTabsToLeft}
+        closeTabsToRight={closeTabsToRight}
+        closeSavedTabs={closeSavedTabs}
+        closeAllTabs={closeAllTabs}
+        onReloadTabFromDisk={(tabPath) =>
+          void syncOpenTabsFromDisk(true, { onlyPaths: [tabPath] })
+        }
+        filePrompt={filePrompt}
+        setFilePrompt={setFilePrompt}
+        filePromptValue={filePromptValue}
+        setFilePromptValue={setFilePromptValue}
+        onFilePromptSubmit={handleFilePromptSubmit}
+      />
     </div>
   );
 }

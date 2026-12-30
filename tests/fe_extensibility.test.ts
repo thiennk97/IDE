@@ -18,6 +18,11 @@ import {
 import { Text } from "@codemirror/state";
 import { computeFoldRangesAtLevel, computeIndentFoldRange } from "../src/lib/codeFolding";
 import { computeDragSwapTarget, reorderItemByIndex } from "../src/lib/tabOrderUtils";
+import {
+  splitMarkdownChunks,
+  splitMarkdownChunksIncremental,
+  type IncrementalMarkdownCache,
+} from "../src/components/ChatMarkdown";
 import type { AgentSkillInfo, CustomLspConfig } from "../src/lib/tauri";
 
 function makeLsp(partial: Partial<CustomLspConfig> & Pick<CustomLspConfig, "id">): CustomLspConfig {
@@ -484,4 +489,60 @@ test("computeFoldRangesAtLevel returns exact ranges for nesting levels 1, 2, and
   assert.deepEqual(l3, [{ from: doc.line(3).to, to: doc.line(4).to }]);
 
   assert.deepEqual(computeFoldRangesAtLevel(doc, getFold, 0), []);
+});
+
+test("splitMarkdownChunksIncremental matches splitMarkdownChunks at every streaming step", () => {
+  const sample = [
+    "# Heading One",
+    "",
+    "Intro paragraph with **bold** and `code`.",
+    "Second line of intro.",
+    "",
+    "- item 1",
+    "- item 2",
+    "",
+    "| Col A | Col B |",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "",
+    "````markdown",
+    "Outer fence example",
+    "```ts",
+    "const nested = true;",
+    "```",
+    "````",
+    "",
+    "Paragraph right before fence",
+    "```rust",
+    "fn main() {",
+    "    println!(\"hi\");",
+    "}",
+    "```",
+    "",
+    "Trailing partial fence",
+    "```js",
+    "const incomplete = 1;",
+  ].join("\r\n");
+
+  for (const step of [1, 2, 3, 5, 7]) {
+    let cache: IncrementalMarkdownCache | null = null;
+    for (let i = 0; i <= sample.length; i += step) {
+      const prefix = sample.slice(0, i);
+      const res = splitMarkdownChunksIncremental(prefix, cache);
+      cache = res.nextCache;
+      assert.deepEqual(
+        res.chunks,
+        splitMarkdownChunks(prefix),
+        `mismatch at step=${step}, i=${i}`
+      );
+    }
+    const finalRes = splitMarkdownChunksIncremental(sample, cache);
+    assert.deepEqual(finalRes.chunks, splitMarkdownChunks(sample));
+  }
+
+  // Non-append edit resets cache safely
+  const initial = splitMarkdownChunksIncremental("a\n\nb\n\nc\n\nd", null);
+  assert.ok(initial.nextCache.stableChunks.length > 0);
+  const edited = splitMarkdownChunksIncremental("x\n\ny", initial.nextCache);
+  assert.deepEqual(edited.chunks, splitMarkdownChunks("x\n\ny"));
 });

@@ -642,8 +642,11 @@ export const acpSubmitLoginCode = (code: string) =>
 
 export const acpCancelLogin = () => invoke<void>("acp_cancel_login");
 
-export const acpFetchQuota = (provider?: AgentProvider) =>
-  invoke<AccountQuotaResponse>("acp_fetch_quota", { provider: provider || null });
+export const acpFetchQuota = (provider?: AgentProvider, force = false) =>
+  invoke<AccountQuotaResponse>("acp_fetch_quota", {
+    provider: provider || null,
+    force,
+  });
 
 export const onAcpAuthLog = (cb: (line: string) => void): Promise<UnlistenFn> =>
   listen<string>("acp-auth-log", (e) => cb(e.payload));
@@ -651,9 +654,19 @@ export const onAcpAuthLog = (cb: (line: string) => void): Promise<UnlistenFn> =>
 export const onAcpUpdate = (cb: (payload: AcpUpdatePayload) => void): Promise<UnlistenFn> =>
   listen<AcpUpdatePayload>("acp-update", (e) => cb(e.payload));
 
+export interface AcpStderrPayload {
+  provider?: string;
+  sessionId?: string;
+  line: string;
+}
+
+export const onAcpStderr = (cb: (payload: AcpStderrPayload) => void): Promise<UnlistenFn> =>
+  listen<AcpStderrPayload>("acp-stderr", (e) => cb(e.payload));
+
 export interface AcpDisconnectedPayload {
   provider?: string;
   sessionId?: string;
+  detail?: string;
 }
 
 export const onAcpDisconnected = (

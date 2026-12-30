@@ -561,56 +561,169 @@ const MarkdownBlock: React.FC<{
   return <>{blocks}</>;
 });
 
+interface MarkdownChunkEntry {
+  raw: string;
+  startOffset: number;
+}
+
 /**
- * Splits markdown into top-level fence-aware chunks separated by blank lines so completed
- * paragraphs & code blocks remain memoized while only the trailing streaming chunk re-renders.
+ * Splits normalized (\n-only) markdown into top-level fence-aware chunks while recording each
+ * chunk's startOffset so incremental streaming only re-scans the trailing open region.
  */
-function splitMarkdownChunks(text: string): string[] {
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  const chunks: string[] = [];
-  let cur: string[] = [];
+function splitMarkdownChunksWithOffsets(normalized: string): MarkdownChunkEntry[] {
+  const chunks: MarkdownChunkEntry[] = [];
+  let curStart = -1;
+  let curEnd = 0;
   let activeFence: FenceInfo | null = null;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  let pos = 0;
+  const len = normalized.length;
+  while (pos < len || (pos === 0 && len === 0)) {
+    const nlIdx = normalized.indexOf("\n", pos);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const line = normalized.slice(pos, lineEnd);
+
     if (!activeFence) {
       const opened = parseOpeningFence(line);
       if (opened) {
-        if (cur.length > 0) {
-          chunks.push(cur.join("\n"));
-          cur = [];
+        if (curStart !== -1) {
+          chunks.push({ raw: normalized.slice(curStart, curEnd), startOffset: curStart });
+          curStart = -1;
         }
         activeFence = opened;
-        cur.push(line);
-        continue;
-      }
-      if (line.trim() === "") {
-        if (cur.length > 0) {
-          chunks.push(cur.join("\n"));
-          cur = [];
+        curStart = pos;
+        curEnd = lineEnd;
+      } else if (line.trim() === "") {
+        if (curStart !== -1) {
+          chunks.push({ raw: normalized.slice(curStart, curEnd), startOffset: curStart });
+          curStart = -1;
         }
-        continue;
+      } else {
+        if (curStart === -1) curStart = pos;
+        curEnd = lineEnd;
       }
-      cur.push(line);
     } else {
-      cur.push(line);
+      curEnd = lineEnd;
       if (isClosingFence(line, activeFence)) {
-        chunks.push(cur.join("\n"));
-        cur = [];
+        chunks.push({ raw: normalized.slice(curStart, curEnd), startOffset: curStart });
+        curStart = -1;
         activeFence = null;
       }
     }
+
+    if (nlIdx === -1) break;
+    pos = nlIdx + 1;
   }
-  if (cur.length > 0) {
-    chunks.push(cur.join("\n"));
+
+  if (curStart !== -1) {
+    chunks.push({ raw: normalized.slice(curStart, curEnd), startOffset: curStart });
   }
   return chunks;
 }
 
+/**
+ * Splits markdown into top-level fence-aware chunks separated by blank lines so completed
+ * paragraphs & code blocks remain memoized while only the trailing streaming chunk re-renders.
+ */
+export function splitMarkdownChunks(text: string): string[] {
+  const normalized = text.replace(/\r\n/g, "\n");
+  return splitMarkdownChunksWithOffsets(normalized).map((c) => c.raw);
+}
+
+export interface IncrementalMarkdownCache {
+  rawText: string;
+  normalizedLen: number;
+  cutOffset: number;
+  tailNormalized: string;
+  stableChunks: string[];
+}
+
+export function splitMarkdownChunksIncremental(
+  text: string,
+  cache: IncrementalMarkdownCache | null
+): { chunks: string[]; nextCache: IncrementalMarkdownCache } {
+  const canAppend =
+    cache !== null &&
+    cache.stableChunks.length > 0 &&
+    text.length >= cache.rawText.length &&
+    text.startsWith(cache.rawText) &&
+    !cache.rawText.endsWith("\r");
+
+  if (canAppend && cache) {
+    if (text.length === cache.rawText.length) {
+      const tailEntries = splitMarkdownChunksWithOffsets(cache.tailNormalized);
+      return {
+        chunks: [...cache.stableChunks, ...tailEntries.map((e) => e.raw)],
+        nextCache: cache,
+      };
+    }
+    const deltaNorm = text.slice(cache.rawText.length).replace(/\r\n/g, "\n");
+    const nextTail = cache.tailNormalized + deltaNorm;
+    const tailEntries = splitMarkdownChunksWithOffsets(nextTail);
+    const chunks = [...cache.stableChunks, ...tailEntries.map((e) => e.raw)];
+    if (tailEntries.length >= 3) {
+      const newlyFinalized = tailEntries.slice(0, -2);
+      const advanceBy = tailEntries[tailEntries.length - 2].startOffset;
+      return {
+        chunks,
+        nextCache: {
+          rawText: text,
+          normalizedLen: cache.normalizedLen + deltaNorm.length,
+          cutOffset: cache.cutOffset + advanceBy,
+          tailNormalized: nextTail.slice(advanceBy),
+          stableChunks: [...cache.stableChunks, ...newlyFinalized.map((e) => e.raw)],
+        },
+      };
+    }
+    return {
+      chunks,
+      nextCache: {
+        rawText: text,
+        normalizedLen: cache.normalizedLen + deltaNorm.length,
+        cutOffset: cache.cutOffset,
+        tailNormalized: nextTail,
+        stableChunks: cache.stableChunks,
+      },
+    };
+  }
+
+  const normalized = text.replace(/\r\n/g, "\n");
+  const entries = splitMarkdownChunksWithOffsets(normalized);
+  const chunks = entries.map((e) => e.raw);
+  if (entries.length >= 3) {
+    const stableEntries = entries.slice(0, -2);
+    const cutOffset = entries[entries.length - 2].startOffset;
+    return {
+      chunks,
+      nextCache: {
+        rawText: text,
+        normalizedLen: normalized.length,
+        cutOffset,
+        tailNormalized: normalized.slice(cutOffset),
+        stableChunks: stableEntries.map((e) => e.raw),
+      },
+    };
+  }
+  return {
+    chunks,
+    nextCache: {
+      rawText: text,
+      normalizedLen: normalized.length,
+      cutOffset: 0,
+      tailNormalized: normalized,
+      stableChunks: [],
+    },
+  };
+}
+
 export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(
   ({ text, workspaceDir, openProjects, onOpenFile }) => {
-    const chunks = useMemo(() => splitMarkdownChunks(text), [text]);
+    const cacheRef = useRef<IncrementalMarkdownCache | null>(null);
+    const chunks = useMemo(() => {
+      const res = splitMarkdownChunksIncremental(text, cacheRef.current);
+      cacheRef.current = res.nextCache;
+      return res.chunks;
+    }, [text]);
     return (
       <div className="md-root">
         {chunks.map((chunk, idx) => (

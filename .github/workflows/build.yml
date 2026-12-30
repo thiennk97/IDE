@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Sửa lỗi chuột phải trong editor tự bôi đen cả dòng trên macOS WKWebView, sửa cây thư mục bên trái chỉ auto-scroll ra giữa trục dọc khi bấm tiêu đề tab file (không tự cuộn khi bấm file trong thư mục), hỗ trợ kéo-thả sắp xếp lại các tab chat mượt mà (floating ghost + FLIP animation), bổ sung tính năng thu gọn/mở rộng khối code (Code Folding đa ngôn ngữ kể cả Ruby/ERB với chevron SVG, pill đếm dòng, phím tắt, menu chuột phải & Fold Level 1/2/3 trong Command Palette), và sửa lỗi đơ/trắng editor khi tìm HEAD trong file Git merge conflict (dời Editor Ruler sang scrollDOM, cố định chiều cao thanh Conflict Action và nâng @codemirror/view lên 6.44.5)."
+          BODY="MatchBoxIDE ${TAG} — Streaming mượt ~60fps (rAF + giảm coalesce window xuống 8ms) kèm parse Markdown incremental chống giật trên câu trả lời dài, hiển thị cảnh báo khi agent chạy nền lâu/bị kẹt kèm log lỗi stderr & lý do disconnect (lọc đúng theo provider), tối ưu worker pool Antigravity theo LRU tối đa 5 worker và tái sử dụng worker rảnh, cache quota 120s (bấm Refresh tay ép tải mới), fix tìm lịch sử & session Claude CLI trên Windows, và tái cấu trúc modular 4 file lớn (acp/, styles/, components/agent/, app/)."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)
