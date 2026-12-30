@@ -1,7 +1,8 @@
 use matchbox_ide_lib::acp::{
     build_codex_quota_group, decode_base64, describe_claude_tool, describe_codex_item,
     encode_base64, encode_claude_project_slug, extract_claude_message_text,
-    extract_claude_todo_entries, image_mime_for_path, parse_agy_login_status,
+    extract_claude_todo_entries, extract_codex_user_message_parts, image_mime_for_path,
+    parse_agy_login_status,
     parse_claude_auth_status, parse_codex_account, parse_session_info, resolve_attachment_path,
     sanitize_session_title, session_matches_workspace, unix_secs_to_iso8601,
 };
@@ -171,5 +172,20 @@ mod describe_provider_parsers_and_protocol_helpers {
 
         assert_eq!(unix_secs_to_iso8601(0), "");
         assert_eq!(unix_secs_to_iso8601(1735689600), "2025-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn it_extracts_codex_user_message_text_and_local_image_refs() {
+        let content = vec![
+            json!({ "type": "text", "text": "Fix alignment" }),
+            json!({ "type": "text", "text": "" }),
+            json!({ "type": "localImage", "path": "/Users/me/shot 1.png" }),
+            json!({ "type": "localImage", "path": "" }),
+            json!({ "type": "localImage", "path": "/Users/me/shot 2.webp" }),
+        ];
+        assert_eq!(
+            extract_codex_user_message_parts(&content),
+            vec!["@[/Users/me/shot 1.png] @[/Users/me/shot 2.webp]", "Fix alignment"]
+        );
     }
 }

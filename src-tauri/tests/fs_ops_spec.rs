@@ -1,10 +1,11 @@
 mod support;
 
 use matchbox_ide_lib::fs_ops::{
-    byte_offset_to_utf16, create_dir, create_file, delete_path, find_symbol_definitions,
-    get_file_meta, get_file_mtime, list_dir, list_workspace_files, passes_strict_whole_word,
-    read_file_binary_base64, read_file_image, read_file_text, rename_path,
-    search_workspace_with_state, validate_external_url, write_file_text, SearchState,
+    byte_offset_to_utf16, copy_paths_to_dir_sync, create_dir, create_file, delete_path,
+    find_symbol_definitions, get_file_meta, get_file_mtime, list_dir, list_workspace_files,
+    passes_strict_whole_word, read_file_binary_base64, read_file_image, read_file_text,
+    rename_path, save_pasted_image_bytes_in_dir, search_workspace_with_state,
+    validate_external_url, write_file_text, SearchState,
 };
 use support::TempWorkspace;
 
@@ -191,5 +192,102 @@ mod describe_search_and_symbol_definitions {
         assert!(validate_external_url("https://example.com/\nfoo").is_err());
         assert!(validate_external_url("https://").is_err());
         assert!(validate_external_url("").is_err());
+    }
+
+    #[test]
+    fn it_copies_external_files_and_dirs_with_collision_renaming_and_guards() {
+        let external = TempWorkspace::new();
+        let target = TempWorkspace::new();
+        create_dir(target.path_str("assets/sub")).unwrap();
+
+        let src_img = external.root.join("shot.png");
+        let img_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 42];
+        std::fs::write(&src_img, &img_bytes).unwrap();
+
+        let src_dir = external.root.join("pack");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(src_dir.join("nested/note.txt"), "hello nested").unwrap();
+
+        let target_assets = target.root.join("assets");
+        let first = copy_paths_to_dir_sync(
+            &[
+                src_img.to_string_lossy().to_string(),
+                src_dir.to_string_lossy().to_string(),
+            ],
+            &target_assets,
+        )
+        .unwrap();
+        assert_eq!(first.copied.len(), 2);
+        assert!(first.skipped.is_empty());
+        assert_eq!(std::fs::read(target_assets.join("shot.png")).unwrap(), img_bytes);
+        assert_eq!(
+            std::fs::read_to_string(target_assets.join("pack/nested/note.txt")).unwrap(),
+            "hello nested"
+        );
+
+        // Collision auto-renames without overwriting existing files
+        let second = copy_paths_to_dir_sync(&[src_img.to_string_lossy().to_string()], &target_assets)
+            .unwrap();
+        assert_eq!(second.copied.len(), 1);
+        assert!(second.copied[0].ends_with("shot-1.png"));
+        let third = copy_paths_to_dir_sync(&[src_img.to_string_lossy().to_string()], &target_assets)
+            .unwrap();
+        assert!(third.copied[0].ends_with("shot-2.png"));
+
+        // Dropping a file into its own parent folder or copying a folder into itself/descendant is skipped
+        let self_drop = copy_paths_to_dir_sync(
+            &[
+                target_assets.join("shot.png").to_string_lossy().to_string(),
+                target_assets.to_string_lossy().to_string(),
+            ],
+            &target_assets.join("sub"),
+        )
+        .unwrap();
+        assert_eq!(self_drop.copied.len(), 1); // shot.png copied into assets/sub
+        assert_eq!(self_drop.skipped.len(), 1); // assets skipped when copied into assets/sub
+
+        let same_parent = copy_paths_to_dir_sync(
+            &[target_assets.join("shot.png").to_string_lossy().to_string()],
+            &target_assets,
+        )
+        .unwrap();
+        assert!(same_parent.copied.is_empty());
+        assert_eq!(same_parent.skipped.len(), 1);
+    }
+
+    #[test]
+    fn it_saves_pasted_images_safely_with_unique_names_and_size_guards() {
+        let dir = TempWorkspace::new();
+        let png = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3];
+        let p1 = save_pasted_image_bytes_in_dir(
+            &dir.root,
+            &png,
+            "image/png",
+            Some("../../evil shot!.png"),
+        )
+        .unwrap();
+        let p2 = save_pasted_image_bytes_in_dir(
+            &dir.root,
+            &png,
+            "image/jpeg",
+            Some("../../evil shot!.jpg"),
+        )
+        .unwrap();
+
+        assert_ne!(p1, p2);
+        assert_eq!(p1.parent(), Some(dir.root.as_path()));
+        assert_eq!(p2.parent(), Some(dir.root.as_path()));
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert!(p1
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .starts_with("evilshot-"));
+        assert_eq!(std::fs::read(&p1).unwrap(), png);
+
+        assert!(save_pasted_image_bytes_in_dir(&dir.root, &[], "image/png", None).is_err());
+        let oversized = vec![0u8; 15 * 1024 * 1024 + 1];
+        assert!(save_pasted_image_bytes_in_dir(&dir.root, &oversized, "image/png", None).is_err());
     }
 }

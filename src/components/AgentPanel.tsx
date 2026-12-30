@@ -18,7 +18,6 @@ import {
   ExternalLink,
   FolderOpen,
   History,
-  Image as ImageIcon,
   MessageSquare,
   MinusCircle,
   Paperclip,
@@ -44,6 +43,8 @@ import {
   acpPrompt,
   acpSetModel,
   acpStart,
+  convertFileSrc,
+  deletePath,
   gitCheckpointDiff,
   gitCreateCheckpoints,
   gitRestoreCheckpoints,
@@ -52,6 +53,7 @@ import {
   openExternalUrl,
   pickFilesToAttach,
   pickWorkspaceFolder,
+  savePastedImage,
   skillsList,
   type AcpModel,
   type AcpSessionSummary,
@@ -65,8 +67,16 @@ import {
 import { FileIcon } from "./FileIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
+  ChatImageLightbox,
+  ChatImageThumb,
+  type ChatPreviewImage,
+} from "./ChatImageLightbox";
+import { extractUserMessageImages } from "../lib/chatImageUtils";
+import {
+  isImageFilePath,
   isLikelyFileRef,
   isSafeExternalUrl,
+  isSamePath,
   MOD_SYMBOL,
   pathBasename,
   pathDirname,
@@ -261,6 +271,7 @@ interface PastedImageItem {
   name: string;
   mimeType: string;
   dataBase64: string;
+  absPath?: string;
 }
 
 interface ChatAttachmentTarget {
@@ -268,6 +279,7 @@ interface ChatAttachmentTarget {
   absPath?: string;
   line?: number;
   endLine?: number;
+  imageDataUrl?: string;
 }
 
 function parseLineRangeBounds(lineRange: string): { line?: number; endLine?: number } {
@@ -748,6 +760,7 @@ interface ChatMessageRowProps {
   workspaceDir: string;
   openProjects?: string[];
   onOpenFile: (absPath: string, line?: number, endLine?: number) => void;
+  onPreviewImages: (images: ChatPreviewImage[], index: number) => void;
   isThoughtOpen: boolean;
   isCurrentStreamingBubble: boolean;
   onToggleThought: (msgId: string) => void;
@@ -903,6 +916,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     workspaceDir,
     openProjects,
     onOpenFile,
+    onPreviewImages,
     isThoughtOpen,
     isCurrentStreamingBubble,
     onToggleThought,
@@ -948,11 +962,61 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           ? msg.attachmentTargets
           : (msg.attachments || []).map((label) => ({ label }));
 
+      const imageItems: ChatPreviewImage[] = [];
+      const nonImageAttachments: ChatAttachmentTarget[] = [];
+      for (const att of attachmentItems) {
+        if (att.imageDataUrl) {
+          imageItems.push({
+            src: att.imageDataUrl,
+            label: att.label,
+            absPath: att.absPath,
+          });
+        } else if (att.absPath && isImageFilePath(att.absPath)) {
+          imageItems.push({
+            src: convertFileSrc(att.absPath),
+            label: att.label,
+            absPath: att.absPath,
+          });
+        } else {
+          nonImageAttachments.push(att);
+        }
+      }
+
+      const { cleanedText, images: textImages } = extractUserMessageImages(
+        msg.text,
+        workspaceDir,
+        openProjects
+      );
+      for (const img of textImages) {
+        if (imageItems.some((existing) => existing.absPath && isSamePath(existing.absPath, img.absPath))) {
+          continue;
+        }
+        imageItems.push({
+          src: convertFileSrc(img.absPath),
+          label: img.label,
+          absPath: img.absPath,
+        });
+      }
+
+      const copyText = cleanedText || msg.text;
+
       return (
         <div className="chat-msg user">
-          {attachmentItems.length > 0 && (
+          {imageItems.length > 0 && (
+            <div className="msg-image-strip">
+              {imageItems.map((img, idx) => (
+                <ChatImageThumb
+                  key={img.absPath || `${img.label}-${idx}`}
+                  image={img}
+                  variant="message"
+                  onPreview={() => onPreviewImages(imageItems, idx)}
+                />
+              ))}
+            </div>
+          )}
+          {nonImageAttachments.length > 0 && (
             <div className="msg-attachments">
-              {attachmentItems.map((att, idx) =>
+              {nonImageAttachments.map((att, idx) =>
                 att.absPath ? (
                   <button
                     key={idx}
@@ -972,9 +1036,11 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               )}
             </div>
           )}
-          <div className="chat-bubble user">
-            {renderUserMessageText(msg.text, workspaceDir, onOpenFile, openProjects)}
-          </div>
+          {(cleanedText.trim().length > 0 || imageItems.length === 0) && (
+            <div className="chat-bubble user">
+              {renderUserMessageText(copyText, workspaceDir, onOpenFile, openProjects)}
+            </div>
+          )}
           <div className="msg-hover-actions user">
             {msg.rolledBackAt && (
               <span className="msg-rolled-back-badge">
@@ -1177,7 +1243,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const [expandedModelGroup, setExpandedModelGroup] = useState<string | null>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [customProjectDirs, setCustomProjectDirs] = useState<string[]>([]);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement>(null);
+  const removedPastedImageIdsRef = useRef<Set<string>>(new Set());
+  const [lightboxState, setLightboxState] = useState<{
+    images: ChatPreviewImage[];
+    index: number;
+  } | null>(null);
+  const handlePreviewImages = useCallback((images: ChatPreviewImage[], index: number) => {
+    if (images.length > 0) {
+      setLightboxState({ images, index });
+    }
+  }, []);
 
   // Multi-thread concurrent state
   const [threadsById, setThreadsById] = useState<Record<string, ThreadState>>({});
@@ -1961,17 +2038,26 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     }
   };
 
-  // Native macOS Finder drag-and-drop via Tauri 2 webview event
+  // Native macOS Finder drag-and-drop via Tauri 2 webview event (scoped to AgentPanel bounds)
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    const isInsidePanel = (pos: { x: number; y: number } | undefined) => {
+      if (!pos || !panelRef.current) return false;
+      const dpr = window.devicePixelRatio || 1;
+      const x = pos.x / dpr;
+      const y = pos.y / dpr;
+      const rect = panelRef.current.getBoundingClientRect();
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    };
     getCurrentWebview()
       .onDragDropEvent((event) => {
         if (event.payload.type === "enter" || event.payload.type === "over") {
-          setIsDragOver(true);
+          setIsDragOver(isInsidePanel(event.payload.position));
         } else if (event.payload.type === "drop") {
+          const inside = isInsidePanel(event.payload.position);
           setIsDragOver(false);
-          if (event.payload.paths?.length) {
+          if (inside && event.payload.paths?.length) {
             addAttachedPaths(event.payload.paths);
             textareaRef.current?.focus();
           }
@@ -3005,6 +3091,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       return;
     }
 
+    const savedPasted = imagesToSend.filter((img) => Boolean(img.absPath));
+    const unsavedPasted = imagesToSend.filter((img) => !img.absPath);
+    const effectiveFiles = [...filesToSend];
+    for (const img of savedPasted) {
+      if (img.absPath && !effectiveFiles.includes(img.absPath)) {
+        effectiveFiles.push(img.absPath);
+      }
+    }
+
     const attachmentTargets: ChatAttachmentTarget[] = [
       ...skillsToSend.map((s) => ({
         label: `/${s.id}`,
@@ -3023,8 +3118,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         label: pathBasename(p) || p,
         absPath: p,
       })),
-      ...imagesToSend.map((img) => ({
+      ...savedPasted.map((img) => ({
         label: img.name,
+        absPath: img.absPath!,
+      })),
+      ...unsavedPasted.map((img) => ({
+        label: img.name,
+        imageDataUrl: `data:${img.mimeType};base64,${img.dataBase64}`,
       })),
     ];
 
@@ -3034,8 +3134,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       rawPrompt,
       refs: refsToSend,
-      files: filesToSend,
-      images: imagesToSend,
+      files: effectiveFiles,
+      images: unsavedPasted,
       skills: skillsToSend,
       attachmentLabels,
       attachmentTargets,
@@ -3335,6 +3435,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         const commaIdx = dataUrl.indexOf(",");
         if (commaIdx < 0) return;
         const base64 = dataUrl.slice(commaIdx + 1);
+        const imgId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const imgName = file.name || `screenshot-${pastedImages.length + queuedInPaste}.png`;
         updateSessionDraft(targetDraftKey, (cur) => {
           if (cur.pastedImages.length >= MAX_PASTED_IMAGES) return cur;
           return {
@@ -3342,14 +3444,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             pastedImages: [
               ...cur.pastedImages,
               {
-                id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                name: file.name || `screenshot-${cur.pastedImages.length + 1}.png`,
+                id: imgId,
+                name: imgName,
                 mimeType,
                 dataBase64: base64,
               },
             ],
           };
         });
+        void savePastedImage(base64, mimeType, imgName)
+          .then((savedPath) => {
+            if (removedPastedImageIdsRef.current.has(imgId)) {
+              removedPastedImageIdsRef.current.delete(imgId);
+              void deletePath(savedPath).catch(() => {});
+              return;
+            }
+            updateSessionDraft(targetDraftKey, (cur) => {
+              const idx = cur.pastedImages.findIndex((x) => x.id === imgId);
+              if (idx < 0) return cur;
+              const next = [...cur.pastedImages];
+              next[idx] = { ...next[idx], absPath: savedPath };
+              return { ...cur, pastedImages: next };
+            });
+          })
+          .catch(() => {
+            // fallback: acp_prompt persists inline_images on send
+          });
       };
       reader.readAsDataURL(file);
     };
@@ -3935,6 +4055,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
   return (
     <div
+      ref={panelRef}
       className={`agent-panel ${isDragOver ? "drag-over" : ""}`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("text/x-matchbox-path")) {
@@ -4344,6 +4465,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               workspaceDir={effectiveFocusedProject || activeThread?.workspaceDir || workspaceDir}
               openProjects={openProjects}
               onOpenFile={onOpenFile}
+              onPreviewImages={handlePreviewImages}
               isThoughtOpen={!!expandedThoughts[msg.id]}
               isCurrentStreamingBubble={
                 isStreaming && activeAssistantBySessionRef.current[currentSessionId] === msg.id
@@ -4531,100 +4653,145 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             </div>
           )}
 
-          {/* Attached Skills (/), Line Refs (Cmd+L), Files & Pasted Images Chips */}
-          {(selectedSkills.length > 0 ||
-            lineRefs.length > 0 ||
-            attachedPaths.length > 0 ||
-            pastedImages.length > 0) && (
-            <div className="composer-chips">
-              {selectedSkills.map((sk) => (
-                <span
-                  key={sk.id}
-                  className="context-chip active skill-chip"
-                  title={`${sk.name} — ${sk.path}`}
-                  onClick={() => onOpenFile(sk.path)}
-                >
-                  <Sparkles size={10} />
-                  <span>/{sk.id}</span>
-                  <button
-                    type="button"
-                    className="attached-chip-remove"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedSkills((prev) => prev.filter((x) => x.id !== sk.id));
-                    }}
-                  >
-                    <X size={10} />
-                  </button>
-                </span>
-              ))}
+          {/* Attached Images Preview Strip */}
+          {(() => {
+            const attachedImagePaths = attachedPaths.filter((p) => isImageFilePath(p));
+            const attachedNonImagePaths = attachedPaths.filter((p) => !isImageFilePath(p));
+            const composerPreviewImages: ChatPreviewImage[] = [
+              ...attachedImagePaths.map((p) => ({
+                src: convertFileSrc(p),
+                label: pathBasename(p) || p,
+                absPath: p,
+              })),
+              ...pastedImages.map((img) => ({
+                src: img.absPath
+                  ? convertFileSrc(img.absPath)
+                  : `data:${img.mimeType};base64,${img.dataBase64}`,
+                label: img.name,
+                absPath: img.absPath,
+              })),
+            ];
 
-              {lineRefs.map((ref) => {
-                const name = pathBasename(ref.path) || ref.path;
-                const bounds = parseLineRangeBounds(ref.lineRange);
-                return (
-                  <span
-                    key={ref.id}
-                    className="context-chip active"
-                    onClick={() => onOpenFile(ref.path, bounds.line, bounds.endLine)}
-                  >
-                    <AtSign size={10} />
-                    <span>
-                      {name}:{ref.lineRange}
-                    </span>
-                    <button
-                      type="button"
-                      className="attached-chip-remove"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setLineRefs((prev) => prev.filter((r) => r.id !== ref.id));
-                      }}
-                    >
-                      <X size={10} />
-                    </button>
-                  </span>
-                );
-              })}
+            return (
+              <>
+                {composerPreviewImages.length > 0 && (
+                  <div className="composer-image-strip">
+                    {attachedImagePaths.map((p, idx) => (
+                      <ChatImageThumb
+                        key={`att-${p}`}
+                        image={composerPreviewImages[idx]}
+                        variant="composer"
+                        onPreview={() => handlePreviewImages(composerPreviewImages, idx)}
+                        onRemove={() =>
+                          setAttachedPaths((prev) => prev.filter((x) => x !== p))
+                        }
+                      />
+                    ))}
+                    {pastedImages.map((img, pIdx) => {
+                      const previewIdx = attachedImagePaths.length + pIdx;
+                      return (
+                        <ChatImageThumb
+                          key={`paste-${img.id}`}
+                          image={composerPreviewImages[previewIdx]}
+                          variant="composer"
+                          onPreview={() =>
+                            handlePreviewImages(composerPreviewImages, previewIdx)
+                          }
+                          onRemove={() => {
+                            removedPastedImageIdsRef.current.add(img.id);
+                            setPastedImages((prev) => prev.filter((x) => x.id !== img.id));
+                            if (img.absPath) {
+                              void deletePath(img.absPath).catch(() => {});
+                            }
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
 
-              {attachedPaths.map((p) => {
-                const name = pathBasename(p) || p;
-                return (
-                  <span
-                    key={p}
-                    className="attached-chip clickable"
-                    onClick={() => onOpenFile(p)}
-                  >
-                    <FileIcon name={name} size={12} />
-                    <span className="attached-chip-name">{name}</span>
-                    <button
-                      type="button"
-                      className="attached-chip-remove"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setAttachedPaths((prev) => prev.filter((x) => x !== p));
-                      }}
-                    >
-                      <X size={10} />
-                    </button>
-                  </span>
-                );
-              })}
+                {/* Attached Skills (/), Line Refs (Cmd+L) & Non-Image Files Chips */}
+                {(selectedSkills.length > 0 ||
+                  lineRefs.length > 0 ||
+                  attachedNonImagePaths.length > 0) && (
+                  <div className="composer-chips">
+                    {selectedSkills.map((sk) => (
+                      <span
+                        key={sk.id}
+                        className="context-chip active skill-chip"
+                        title={`${sk.name} — ${sk.path}`}
+                        onClick={() => onOpenFile(sk.path)}
+                      >
+                        <Sparkles size={10} />
+                        <span>/{sk.id}</span>
+                        <button
+                          type="button"
+                          className="attached-chip-remove"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSkills((prev) => prev.filter((x) => x.id !== sk.id));
+                          }}
+                        >
+                          <X size={10} />
+                        </button>
+                      </span>
+                    ))}
 
-              {pastedImages.map((img) => (
-                <span key={img.id} className="attached-chip image">
-                  <ImageIcon size={11} />
-                  <span className="attached-chip-name">{img.name}</span>
-                  <button
-                    type="button"
-                    className="attached-chip-remove"
-                    onClick={() => setPastedImages((prev) => prev.filter((x) => x.id !== img.id))}
-                  >
-                    <X size={10} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
+                    {lineRefs.map((ref) => {
+                      const name = pathBasename(ref.path) || ref.path;
+                      const bounds = parseLineRangeBounds(ref.lineRange);
+                      return (
+                        <span
+                          key={ref.id}
+                          className="context-chip active"
+                          onClick={() => onOpenFile(ref.path, bounds.line, bounds.endLine)}
+                        >
+                          <AtSign size={10} />
+                          <span>
+                            {name}:{ref.lineRange}
+                          </span>
+                          <button
+                            type="button"
+                            className="attached-chip-remove"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setLineRefs((prev) => prev.filter((r) => r.id !== ref.id));
+                            }}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      );
+                    })}
+
+                    {attachedNonImagePaths.map((p) => {
+                      const name = pathBasename(p) || p;
+                      return (
+                        <span
+                          key={p}
+                          className="attached-chip clickable"
+                          onClick={() => onOpenFile(p)}
+                        >
+                          <FileIcon name={name} size={12} />
+                          <span className="attached-chip-name">{name}</span>
+                          <button
+                            type="button"
+                            className="attached-chip-remove"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAttachedPaths((prev) => prev.filter((x) => x !== p));
+                            }}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           <textarea
             ref={textareaRef}
@@ -5081,6 +5248,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             </div>
           </div>
         </div>
+      )}
+
+      {lightboxState && (
+        <ChatImageLightbox
+          images={lightboxState.images}
+          initialIndex={lightboxState.index}
+          onClose={() => setLightboxState(null)}
+          onOpenInEditor={(absPath) => {
+            setLightboxState(null);
+            onOpenFile(absPath);
+          }}
+        />
       )}
     </div>
   );

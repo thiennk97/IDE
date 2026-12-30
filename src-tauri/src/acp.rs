@@ -1217,15 +1217,6 @@ impl StreamDeltaCoalescer {
     }
 }
 
-struct TempFilesGuard(Vec<PathBuf>);
-impl Drop for TempFilesGuard {
-    fn drop(&mut self) {
-        for f in self.0.drain(..) {
-            let _ = std::fs::remove_file(f);
-        }
-    }
-}
-
 async fn run_cmd_output_timeout(
     cmd: &mut Command,
     timeout_secs: u64,
@@ -2072,6 +2063,30 @@ fn emit_acp_chunk(app: &AppHandle, session_id: &str, update: Value) {
     );
 }
 
+pub fn extract_codex_user_message_parts(content: &[Value]) -> Vec<String> {
+    let mut image_refs = Vec::new();
+    let mut text_parts = Vec::new();
+    for part in content {
+        if let Some(t) = part["text"].as_str() {
+            if !t.is_empty() {
+                text_parts.push(t.to_string());
+            }
+        } else if part["type"].as_str() == Some("localImage") {
+            if let Some(p) = part["path"].as_str() {
+                if !p.is_empty() {
+                    image_refs.push(format!("@[{}]", p));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if !image_refs.is_empty() {
+        out.push(image_refs.join(" "));
+    }
+    out.extend(text_parts);
+    out
+}
+
 fn replay_codex_turns(app: &AppHandle, session_id: &str, turns: &[Value]) {
     for turn in turns {
         let Some(items) = turn["items"].as_array() else {
@@ -2081,14 +2096,7 @@ fn replay_codex_turns(app: &AppHandle, session_id: &str, turns: &[Value]) {
             match item["type"].as_str().unwrap_or("") {
                 "userMessage" => {
                     if let Some(content) = item["content"].as_array() {
-                        let mut parts = Vec::new();
-                        for part in content {
-                            if let Some(t) = part["text"].as_str() {
-                                if !t.is_empty() {
-                                    parts.push(t.to_string());
-                                }
-                            }
-                        }
+                        let parts = extract_codex_user_message_parts(content);
                         if !parts.is_empty() {
                             emit_acp_chunk(
                                 app,
@@ -3890,18 +3898,6 @@ pub fn resolve_attachment_path(workspace_dir: &str, raw: &str) -> String {
     }
 }
 
-fn ext_for_mime(mime: &str) -> &'static str {
-    if mime.contains("jpeg") || mime.contains("jpg") {
-        "jpg"
-    } else if mime.contains("webp") {
-        "webp"
-    } else if mime.contains("gif") {
-        "gif"
-    } else {
-        "png"
-    }
-}
-
 #[tauri::command]
 pub async fn acp_prompt(
     app: AppHandle,
@@ -4054,6 +4050,17 @@ pub async fn acp_prompt(
             if let Some(imgs) = inline_images {
                 for img in imgs.into_iter().take(MAX_INLINE_IMAGES) {
                     if img.data_base64.len() <= MAX_INLINE_IMAGE_B64_LEN {
+                        let b64_for_save = img.data_base64.clone();
+                        let mime_for_save = img.mime_type.clone();
+                        if let Ok(Ok(saved_path)) = tokio::task::spawn_blocking(move || {
+                            let bytes = decode_base64(&b64_for_save)
+                                .ok_or_else(|| "Invalid base64".to_string())?;
+                            crate::fs_ops::save_pasted_image_bytes(&bytes, &mime_for_save, None)
+                        })
+                        .await
+                        {
+                            path_refs.push(format!("@[{}]", saved_path.to_string_lossy()));
+                        }
                         prompt_blocks.push(json!({
                             "type": "image",
                             "mimeType": img.mime_type,
@@ -4091,7 +4098,6 @@ pub async fn acp_prompt(
             let stdin = stdin.ok_or("Agent stdin unavailable")?;
             let mut input_items: Vec<Value> = Vec::new();
             let mut path_refs: Vec<String> = Vec::new();
-            let mut temp_files = TempFilesGuard(Vec::new());
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
@@ -4108,31 +4114,23 @@ pub async fn acp_prompt(
             }
 
             if let Some(imgs) = inline_images {
-                for (idx, img) in imgs.into_iter().take(MAX_INLINE_IMAGES).enumerate() {
+                for img in imgs.into_iter().take(MAX_INLINE_IMAGES) {
                     if img.data_base64.len() > MAX_INLINE_IMAGE_B64_LEN {
                         continue;
                     }
                     let b64 = img.data_base64;
-                    let ext = ext_for_mime(&img.mime_type);
-                    let decoded = tokio::task::spawn_blocking(move || decode_base64(&b64))
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(bytes) = decoded {
-                        let tmp = std::env::temp_dir().join(format!(
-                            "matchbox-codex-img-{}-{}-{}.{}",
-                            std::process::id(),
-                            id,
-                            idx,
-                            ext
-                        ));
-                        if tokio::fs::write(&tmp, bytes).await.is_ok() {
-                            input_items.push(json!({
-                                "type": "localImage",
-                                "path": tmp.to_string_lossy().to_string()
-                            }));
-                            temp_files.0.push(tmp);
-                        }
+                    let mime = img.mime_type;
+                    if let Ok(Ok(saved_path)) = tokio::task::spawn_blocking(move || {
+                        let bytes =
+                            decode_base64(&b64).ok_or_else(|| "Invalid base64".to_string())?;
+                        crate::fs_ops::save_pasted_image_bytes(&bytes, &mime, None)
+                    })
+                    .await
+                    {
+                        input_items.push(json!({
+                            "type": "localImage",
+                            "path": saved_path.to_string_lossy().to_string()
+                        }));
                     }
                 }
             }
@@ -4253,13 +4251,11 @@ pub async fn acp_prompt(
                 Err(_) => Err("Codex turn interrupted before completion".to_string()),
             };
             turn_guard.active = false;
-            let _ = temp_files;
             result
         }
         AgentProvider::Claude => {
             let mut path_refs: Vec<String> = Vec::new();
             let mut image_paths: Vec<String> = Vec::new();
-            let mut temp_files = TempFilesGuard(Vec::new());
 
             if let Some(paths) = attached_paths {
                 for raw_p in paths {
@@ -4273,28 +4269,20 @@ pub async fn acp_prompt(
             }
 
             if let Some(imgs) = inline_images {
-                for (idx, img) in imgs.into_iter().take(MAX_INLINE_IMAGES).enumerate() {
+                for img in imgs.into_iter().take(MAX_INLINE_IMAGES) {
                     if img.data_base64.len() > MAX_INLINE_IMAGE_B64_LEN {
                         continue;
                     }
                     let b64 = img.data_base64;
-                    let ext = ext_for_mime(&img.mime_type);
-                    let decoded = tokio::task::spawn_blocking(move || decode_base64(&b64))
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(bytes) = decoded {
-                        let tmp = std::env::temp_dir().join(format!(
-                            "matchbox-claude-img-{}-{}-{}.{}",
-                            std::process::id(),
-                            id,
-                            idx,
-                            ext
-                        ));
-                        if tokio::fs::write(&tmp, bytes).await.is_ok() {
-                            image_paths.push(tmp.to_string_lossy().to_string());
-                            temp_files.0.push(tmp);
-                        }
+                    let mime = img.mime_type;
+                    if let Ok(Ok(saved_path)) = tokio::task::spawn_blocking(move || {
+                        let bytes =
+                            decode_base64(&b64).ok_or_else(|| "Invalid base64".to_string())?;
+                        crate::fs_ops::save_pasted_image_bytes(&bytes, &mime, None)
+                    })
+                    .await
+                    {
+                        image_paths.push(saved_path.to_string_lossy().to_string());
                     }
                 }
             }
@@ -4739,8 +4727,6 @@ pub async fn acp_prompt(
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
-
-            let _ = temp_files;
 
             if let Some(err) = result_error {
                 return Err(err);

@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { detectLspTargets, inferLspLanguageId } from "../src/lib/languages";
-import { isSafeExternalUrl, splitTrailingUrlPunctuation } from "../src/lib/pathUtils";
+import { extractUserMessageImages } from "../src/lib/chatImageUtils";
+import {
+  isImageFilePath,
+  isSafeExternalUrl,
+  splitTrailingUrlPunctuation,
+} from "../src/lib/pathUtils";
 import {
   applySlashReplacement,
   BUILTIN_SLASH_COMMANDS,
@@ -237,4 +242,62 @@ test("isSafeExternalUrl and splitTrailingUrlPunctuation handle chat links safely
       trailing: ").",
     }
   );
+});
+
+test("isImageFilePath recognizes image extensions case-insensitively", () => {
+  assert.equal(isImageFilePath("/abs/shot.png"), true);
+  assert.equal(isImageFilePath("photo.JPEG"), true);
+  assert.equal(isImageFilePath("dir/banner.webp"), true);
+  assert.equal(isImageFilePath("icon.svg"), true);
+  assert.equal(isImageFilePath("pic.heic"), true);
+  assert.equal(isImageFilePath("notes.txt"), false);
+  assert.equal(isImageFilePath("doc.pdf"), false);
+  assert.equal(isImageFilePath("src/App.tsx"), false);
+});
+
+test("extractUserMessageImages handles leading Gemini/Codex refs, Claude headers, and inline refs", () => {
+  // Leading mixed image + non-image refs (Gemini/Codex format)
+  const mixed = extractUserMessageImages(
+    "@[/abs/path/a.png] @[/abs/path/app.ts]\nExplain this UI bug",
+    "/repo"
+  );
+  assert.deepEqual(mixed.images, [{ label: "a.png", absPath: "/abs/path/a.png" }]);
+  assert.equal(mixed.cleanedText, "@[/abs/path/app.ts]\nExplain this UI bug");
+
+  // Paths with spaces
+  const spaced = extractUserMessageImages(
+    "@[/Users/me/My Shot 1.png] Compare layout",
+    "/repo"
+  );
+  assert.deepEqual(spaced.images, [
+    { label: "My Shot 1.png", absPath: "/Users/me/My Shot 1.png" },
+  ]);
+  assert.equal(spaced.cleanedText, "Compare layout");
+
+  // Claude injected header block
+  const claude = extractUserMessageImages(
+    "Attached image file(s) (please use the Read tool to view them):\n- /abs/a.png\n- /abs/b.webp\n\nPrompt",
+    "/repo"
+  );
+  assert.deepEqual(claude.images, [
+    { label: "a.png", absPath: "/abs/a.png" },
+    { label: "b.webp", absPath: "/abs/b.webp" },
+  ]);
+  assert.equal(claude.cleanedText, "Prompt");
+
+  // Image-only prompt returns empty cleanedText
+  const imageOnly = extractUserMessageImages("@[/abs/only.png]", "/repo");
+  assert.deepEqual(imageOnly.images, [{ label: "only.png", absPath: "/abs/only.png" }]);
+  assert.equal(imageOnly.cleanedText, "");
+
+  // Inline image ref extracted while kept in cleanedText and deduplicated
+  const inline = extractUserMessageImages(
+    "@[/repo/assets/logo.png]\nCheck @[assets/logo.png] and @[assets/banner.jpg] here",
+    "/repo"
+  );
+  assert.deepEqual(inline.images, [
+    { label: "logo.png", absPath: "/repo/assets/logo.png" },
+    { label: "banner.jpg", absPath: "/repo/assets/banner.jpg" },
+  ]);
+  assert.equal(inline.cleanedText, "Check @[assets/logo.png] and @[assets/banner.jpg] here");
 });

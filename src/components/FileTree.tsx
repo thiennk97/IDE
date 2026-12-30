@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { listDir, type FileEntry } from "../lib/tauri";
 import { FileIcon, FolderIcon } from "./FileIcon";
-import { isSubpathOf } from "../lib/pathUtils";
+import { isSamePath, isSubpathOf, pathDirname } from "../lib/pathUtils";
 
 export type GitDecorStatus = "modified" | "staged" | "untracked" | "deleted";
 
@@ -17,6 +17,8 @@ interface FileTreeProps {
   onSelectFile: (path: string, rootPath?: string) => void;
   onContextMenuEntry: (e: React.MouseEvent, entry: FileEntry, rootPath: string) => void;
   refreshTrigger: number;
+  dropTargetDir?: string | null;
+  lastDroppedDir?: { path: string; seq: number } | null;
 }
 
 interface TreeNodeProps {
@@ -30,6 +32,8 @@ interface TreeNodeProps {
   onSelectFile: (path: string, rootPath?: string) => void;
   onContextMenuEntry: (e: React.MouseEvent, entry: FileEntry, rootPath: string) => void;
   refreshTrigger: number;
+  dropTargetDir?: string | null;
+  lastDroppedDir?: { path: string; seq: number } | null;
 }
 
 function statusLetter(st: GitDecorStatus): string {
@@ -72,6 +76,8 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
     onSelectFile,
     onContextMenuEntry,
     refreshTrigger,
+    dropTargetDir = null,
+    lastDroppedDir = null,
   }) => {
     const [expanded, setExpanded] = useState(false);
     const [children, setChildren] = useState<FileEntry[] | null>(null);
@@ -138,6 +144,20 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
       }
     }, [refreshTrigger, entry.isDir, expanded, loadChildren]);
 
+    // Auto-expand and reload folders when external files are dropped into them (or a descendant)
+    useEffect(() => {
+      if (
+        entry.isDir &&
+        lastDroppedDir &&
+        lastDroppedDir.seq > 0 &&
+        (isSamePath(entry.path, lastDroppedDir.path) ||
+          isSubpathOf(lastDroppedDir.path, entry.path))
+      ) {
+        setExpanded(true);
+        void loadChildren(true);
+      }
+    }, [lastDroppedDir, entry.isDir, entry.path, loadChildren]);
+
     const isActive = activeFilePath === entry.path;
 
     useEffect(() => {
@@ -163,6 +183,9 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
 
     const gitStatus = entry.isDir ? undefined : gitFileMap[entry.path];
     const dirHasChanges = entry.isDir && gitDirtyDirs.has(entry.path);
+    const rowDropDir = entry.isDir ? entry.path : pathDirname(entry.path) || rootPath;
+    const isDropTarget =
+      entry.isDir && Boolean(dropTargetDir) && isSamePath(entry.path, dropTargetDir!);
     const visibleChildren =
       children && !showAll && children.length > FOLDER_PAGE_SIZE
         ? children.slice(0, FOLDER_PAGE_SIZE)
@@ -172,7 +195,8 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
       <div>
         <div
           ref={rowRef}
-          className={`tree-row ${isActive ? "active" : ""} ${gitStatus ? `git-${gitStatus}` : ""} ${dirHasChanges ? "git-dir-dirty" : ""}`}
+          data-drop-dir={rowDropDir}
+          className={`tree-row ${isActive ? "active" : ""} ${gitStatus ? `git-${gitStatus}` : ""} ${dirHasChanges ? "git-dir-dirty" : ""} ${isDropTarget ? "drop-target" : ""}`}
           style={{ paddingLeft: `${8 + depth * 13}px` }}
           draggable={!entry.isDir}
           onDragStart={(e) => {
@@ -231,6 +255,8 @@ const TreeNode: React.FC<TreeNodeProps> = React.memo(
               onSelectFile={onSelectFile}
               onContextMenuEntry={onContextMenuEntry}
               refreshTrigger={refreshTrigger}
+              dropTargetDir={dropTargetDir}
+              lastDroppedDir={lastDroppedDir}
             />
           ))}
         {expanded && children && !showAll && children.length > FOLDER_PAGE_SIZE && (
@@ -266,6 +292,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(
     onSelectFile,
     onContextMenuEntry,
     refreshTrigger,
+    dropTargetDir = null,
+    lastDroppedDir = null,
   }) => {
     const [entries, setEntries] = useState<FileEntry[]>([]);
     const entriesRef = useRef<FileEntry[]>(entries);
@@ -332,6 +360,8 @@ export const FileTree: React.FC<FileTreeProps> = React.memo(
             onSelectFile={onSelectFile}
             onContextMenuEntry={onContextMenuEntry}
             refreshTrigger={refreshTrigger}
+            dropTargetDir={dropTargetDir}
+            lastDroppedDir={lastDroppedDir}
           />
         ))}
         {!showAllRoot && entries.length > FOLDER_PAGE_SIZE && (

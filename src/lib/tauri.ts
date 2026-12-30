@@ -385,7 +385,22 @@ export const getFileMtime = (path: string) => invoke<number>("get_file_mtime", {
 
 export const createFile = (path: string) => invoke<void>("create_file", { path });
 
+export interface CopyPathsResult {
+  copied: string[];
+  skipped: string[];
+}
+
 export const createDir = (path: string) => invoke<void>("create_dir", { path });
+
+export const copyPathsToDir = (sourcePaths: string[], targetDir: string) =>
+  invoke<CopyPathsResult>("copy_paths_to_dir", { sourcePaths, targetDir });
+
+export const savePastedImage = (dataBase64: string, mimeType: string, name?: string) =>
+  invoke<string>("save_pasted_image", {
+    dataBase64,
+    mimeType,
+    name: name ?? null,
+  });
 
 export const renamePath = (oldPath: string, newPath: string) =>
   invoke<void>("rename_path", { oldPath, newPath });

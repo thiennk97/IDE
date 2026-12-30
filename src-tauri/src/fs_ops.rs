@@ -15,8 +15,120 @@ use tokio::sync::Mutex;
 
 const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_PASTED_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_BINARY_FILE_BYTES: u64 = 60 * 1024 * 1024;
 const MAX_RG_LINE_BYTES: usize = 512 * 1024;
+
+static PASTED_IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn pasted_images_dir() -> PathBuf {
+    let home = crate::deps::home_dir();
+    if !home.trim().is_empty() {
+        PathBuf::from(home)
+            .join(".matchbox-ide")
+            .join("pasted-images")
+    } else {
+        std::env::temp_dir().join("matchbox-ide-pasted-images")
+    }
+}
+
+fn ext_for_image_mime(mime: &str) -> &'static str {
+    let m = mime.trim().to_ascii_lowercase();
+    if m.contains("jpeg") || m.contains("jpg") {
+        "jpg"
+    } else if m.contains("webp") {
+        "webp"
+    } else if m.contains("gif") {
+        "gif"
+    } else if m.contains("bmp") {
+        "bmp"
+    } else if m.contains("avif") {
+        "avif"
+    } else if m.contains("svg") {
+        "svg"
+    } else if m.contains("heic") {
+        "heic"
+    } else if m.contains("tiff") {
+        "tiff"
+    } else {
+        "png"
+    }
+}
+
+fn sanitize_pasted_stem(preferred_name: Option<&str>) -> String {
+    let raw = match preferred_name {
+        Some(n) if !n.trim().is_empty() => n.trim(),
+        _ => return "paste".to_string(),
+    };
+    let file_part = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = match file_part.rfind('.') {
+        Some(idx) if idx > 0 => &file_part[..idx],
+        _ => file_part,
+    };
+    let cleaned: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect();
+    let trimmed = cleaned.trim_matches(['_', '-']);
+    if trimmed.is_empty() {
+        "paste".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn save_pasted_image_bytes_in_dir(
+    dir: &Path,
+    bytes: &[u8],
+    mime_type: &str,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("Pasted image is empty".to_string());
+    }
+    if bytes.len() > MAX_PASTED_IMAGE_BYTES {
+        return Err("Pasted image exceeds 15 MB limit".to_string());
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Cannot create pasted images dir {}: {}", dir.display(), e))?;
+
+    let stem = sanitize_pasted_stem(preferred_name);
+    let ext = ext_for_image_mime(mime_type);
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PASTED_IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = dir.join(format!("{}-{}-{}.{}", stem, unix_ms, seq, ext));
+    fs::write(&dest, bytes)
+        .map_err(|e| format!("Cannot save pasted image {}: {}", dest.display(), e))?;
+    Ok(dest)
+}
+
+pub fn save_pasted_image_bytes(
+    bytes: &[u8],
+    mime_type: &str,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, String> {
+    save_pasted_image_bytes_in_dir(&pasted_images_dir(), bytes, mime_type, preferred_name)
+}
+
+#[tauri::command]
+pub async fn save_pasted_image(
+    data_base64: String,
+    mime_type: String,
+    name: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let bytes = crate::acp::decode_base64(&data_base64)
+            .ok_or_else(|| "Invalid base64 image data".to_string())?;
+        let path = save_pasted_image_bytes(&bytes, &mime_type, name.as_deref())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Save pasted image failed: {}", e))?
+}
 
 fn read_file_capped(path: &Path, max_bytes: u64, err_too_large: &str) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path)
@@ -665,6 +777,149 @@ pub fn create_dir(path: String) -> Result<(), String> {
         return Err(format!("Already exists: {}", path));
     }
     fs::create_dir_all(p).map_err(|e| format!("Cannot create folder: {}", e))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyPathsResult {
+    pub copied: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+fn unique_dest_path(target_dir: &Path, raw_name: &std::ffi::OsStr, is_dir: bool) -> PathBuf {
+    let direct = target_dir.join(raw_name);
+    if !direct.exists() {
+        return direct;
+    }
+
+    let name_str = raw_name.to_string_lossy();
+    let (stem, ext) = if is_dir {
+        (name_str.as_ref(), "")
+    } else if let Some(dot) = name_str.rfind('.') {
+        if dot > 0 {
+            (&name_str[..dot], &name_str[dot..])
+        } else {
+            (name_str.as_ref(), "")
+        }
+    } else {
+        (name_str.as_ref(), "")
+    };
+
+    for n in 1..10_000usize {
+        let candidate = target_dir.join(format!("{}-{}{}", stem, n, ext));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    direct
+}
+
+fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest)
+        .map_err(|e| format!("Cannot create folder {}: {}", dest.display(), e))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Cannot read folder {}: {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Cannot read dir entry: {}", e))?;
+        let child_src = entry.path();
+        let meta = match fs::symlink_metadata(&child_src) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let child_dest = dest.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&child_src, &child_dest)?;
+        } else if meta.is_file() {
+            fs::copy(&child_src, &child_dest).map_err(|e| {
+                format!(
+                    "Cannot copy {} to {}: {}",
+                    child_src.display(),
+                    child_dest.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn copy_paths_to_dir_sync(
+    source_paths: &[String],
+    target_dir: &Path,
+) -> Result<CopyPathsResult, String> {
+    if !target_dir.exists() || !target_dir.is_dir() {
+        return Err(format!("Target folder does not exist: {}", target_dir.display()));
+    }
+    let target_canon = target_dir
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve target folder {}: {}", target_dir.display(), e))?;
+
+    let mut copied = Vec::new();
+    let mut skipped = Vec::new();
+
+    for raw_src in source_paths {
+        let src = Path::new(raw_src);
+        let Some(file_name) = src.file_name() else {
+            skipped.push(raw_src.clone());
+            continue;
+        };
+        let meta = match fs::symlink_metadata(src) {
+            Ok(m) if !m.file_type().is_symlink() => m,
+            _ => {
+                if !src.exists() {
+                    skipped.push(raw_src.clone());
+                    continue;
+                }
+                match fs::metadata(src) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        skipped.push(raw_src.clone());
+                        continue;
+                    }
+                }
+            }
+        };
+        let Ok(src_canon) = src.canonicalize() else {
+            skipped.push(raw_src.clone());
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        if is_dir && target_canon.starts_with(&src_canon) {
+            skipped.push(raw_src.clone());
+            continue;
+        }
+        if let Some(parent) = src.parent() {
+            if parent.canonicalize().ok().as_ref() == Some(&target_canon) {
+                skipped.push(raw_src.clone());
+                continue;
+            }
+        }
+
+        let dest = unique_dest_path(&target_canon, file_name, is_dir);
+        if is_dir {
+            copy_dir_recursive(&src_canon, &dest)?;
+        } else {
+            fs::copy(&src_canon, &dest).map_err(|e| {
+                format!("Cannot copy {} to {}: {}", src.display(), dest.display(), e)
+            })?;
+        }
+        copied.push(dest.to_string_lossy().to_string());
+    }
+
+    Ok(CopyPathsResult { copied, skipped })
+}
+
+#[tauri::command]
+pub async fn copy_paths_to_dir(
+    source_paths: Vec<String>,
+    target_dir: String,
+) -> Result<CopyPathsResult, String> {
+    tokio::task::spawn_blocking(move || copy_paths_to_dir_sync(&source_paths, Path::new(&target_dir)))
+        .await
+        .map_err(|e| format!("Copy failed: {}", e))?
 }
 
 #[tauri::command]

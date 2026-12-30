@@ -154,6 +154,8 @@ pub fn run() {
             fs_ops::get_file_mtime,
             fs_ops::create_file,
             fs_ops::create_dir,
+            fs_ops::copy_paths_to_dir,
+            fs_ops::save_pasted_image,
             fs_ops::rename_path,
             fs_ops::delete_path,
             fs_ops::reveal_in_finder,

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch as relaunchApp } from "@tauri-apps/plugin-process";
@@ -45,6 +46,7 @@ import {
 } from "lucide-react";
 import {
   acpFetchQuota,
+  copyPathsToDir,
   createDir,
   createFile,
   defaultWorkspaceDir,
@@ -102,6 +104,7 @@ import {
   REVEAL_IN_OS_LABEL,
   SHIFT_SYMBOL,
   commonAncestorDir,
+  isImageFilePath,
   isMac,
   isSameOrSubpathOf,
   isSamePath,
@@ -382,11 +385,6 @@ function isMarkdownPath(p: string): boolean {
 
 function isCsvPath(p: string): boolean {
   return /\.(csv|tsv)$/i.test(p);
-}
-
-const IMAGE_FILE_REGEX = /\.(png|jpe?g|webp|gif|bmp|ico|avif|svg|tiff?|heic)$/i;
-function isImageFilePath(path: string): boolean {
-  return IMAGE_FILE_REGEX.test(path);
 }
 
 const MEDIA_OR_BINARY_REGEX =
@@ -842,6 +840,11 @@ export default function App() {
   workspaceDirRef.current = workspaceDir;
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
+  const leftSidebarRef = useRef<HTMLElement | null>(null);
+  const leftTabRef = useRef(leftTab);
+  leftTabRef.current = leftTab;
+  const [sidebarDropDir, setSidebarDropDir] = useState<string | null>(null);
+  const [lastDroppedDir, setLastDroppedDir] = useState<{ path: string; seq: number } | null>(null);
   const splitTabPathRef = useRef(splitTabPath);
   splitTabPathRef.current = splitTabPath;
   const showingFindResultsRef = useRef(showingFindResults);
@@ -929,6 +932,84 @@ export default function App() {
       gutterTimersRef.current.clear();
     };
   }, []);
+
+  // Native Finder/Explorer drag-and-drop into the left folder sidebar
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    const resolveSidebarDropDir = (pos: { x: number; y: number } | undefined): string | null => {
+      if (!pos || leftTabRef.current !== "files" || projectsRef.current.length === 0) return null;
+      const sidebar = leftSidebarRef.current;
+      if (!sidebar) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const x = pos.x / dpr;
+      const y = pos.y / dpr;
+      const rect = sidebar.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return null;
+      const hit = document.elementFromPoint(x, y)?.closest?.("[data-drop-dir]");
+      const attrDir = hit?.getAttribute("data-drop-dir");
+      if (attrDir) return attrDir;
+      return workspaceDirRef.current || projectsRef.current[0] || null;
+    };
+
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setSidebarDropDir(resolveSidebarDropDir(event.payload.position));
+        } else if (event.payload.type === "drop") {
+          const targetDir = resolveSidebarDropDir(event.payload.position);
+          setSidebarDropDir(null);
+          if (targetDir && event.payload.paths?.length) {
+            const paths = event.payload.paths;
+            void copyPathsToDir(paths, targetDir)
+              .then((res) => {
+                const ownerProj = projectsRef.current.find((p) =>
+                  isSameOrSubpathOf(targetDir, p)
+                );
+                if (ownerProj) {
+                  setCollapsedProjects((prev) =>
+                    prev[ownerProj] ? { ...prev, [ownerProj]: false } : prev
+                  );
+                }
+                setLastDroppedDir((prev) => ({
+                  path: targetDir,
+                  seq: (prev?.seq ?? 0) + 1,
+                }));
+                setTreeRefreshSeq((n) => n + 1);
+                setFilesRefreshSeq((n) => n + 1);
+                setGitRefreshSeq((n) => n + 1);
+                const folderName = pathBasename(targetDir) || targetDir;
+                if (res.copied.length > 0) {
+                  showToast(`Đã lưu ${res.copied.length} mục vào ${folderName}`);
+                } else if (res.skipped.length > 0) {
+                  showToast("File đã nằm trong thư mục này");
+                }
+              })
+              .catch((err) => {
+                showToast(`Không thể lưu file: ${String(err)}`);
+              });
+          }
+        } else {
+          setSidebarDropDir(null);
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // ignore if webview drag listener unavailable
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [showToast]);
 
   useEffect(() => {
     safeSetStorage(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
@@ -5084,7 +5165,11 @@ export default function App() {
       <main className="ide-main">
         {showLeft && (
           <>
-            <aside className="left-sidebar" style={{ width: "var(--left-sidebar-width)" }}>
+            <aside
+              ref={leftSidebarRef}
+              className={`left-sidebar${sidebarDropDir ? " drag-over-files" : ""}`}
+              style={{ width: "var(--left-sidebar-width)" }}
+            >
             <div className="sidebar-tabs">
               <button
                 className={`sidebar-tab ${leftTab === "files" ? "active" : ""}`}
@@ -5149,6 +5234,11 @@ export default function App() {
             </div>
 
             <div className="sidebar-body">
+              {leftTab === "files" && sidebarDropDir && (
+                <div className="sidebar-drop-banner">
+                  Thả để lưu vào: <strong>{pathBasename(sidebarDropDir) || sidebarDropDir}</strong>
+                </div>
+              )}
               {leftTab === "files" && (
                 <div className="projects-sidebar">
                   {projects.length === 0 ? (
@@ -5173,14 +5263,20 @@ export default function App() {
                       return (
                         <div
                           key={projDir}
+                          data-drop-dir={projDir}
                           className={`project-group${isActiveProject ? " active-project" : ""}${
                             isDragging ? " dragging" : ""
                           }${dragPos === "above" ? " drag-over-above" : ""}${
                             dragPos === "below" ? " drag-over-below" : ""
+                          }${
+                            sidebarDropDir && isSamePath(sidebarDropDir, projDir)
+                              ? " drop-target"
+                              : ""
                           }`}
                         >
                           <div
                             className="project-header"
+                            data-drop-dir={projDir}
                             draggable={projects.length > 1}
                             onDragStart={(e) => {
                               setDraggedProjectDir(projDir);
@@ -5295,6 +5391,8 @@ export default function App() {
                               onSelectFile={handleFileTreeSelectFile}
                               onContextMenuEntry={handleFileTreeContextMenu}
                               refreshTrigger={treeRefreshSeq}
+                              dropTargetDir={sidebarDropDir}
+                              lastDroppedDir={lastDroppedDir}
                             />
                           )}
                         </div>

@@ -60,6 +60,11 @@ export function isAbsolutePath(p: string): boolean {
   return /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(p);
 }
 
+export const IMAGE_FILE_REGEX = /\.(png|jpe?g|webp|gif|bmp|ico|avif|svg|tiff?|heic)$/i;
+export function isImageFilePath(path: string): boolean {
+  return IMAGE_FILE_REGEX.test(path.trim());
+}
+
 function normalizeForCompare(p: string): string {
   const unified = stripTrailingSep(p).replace(/\\/g, "/");
   return /^[a-zA-Z]:/.test(unified) ? unified.toLowerCase() : unified;
