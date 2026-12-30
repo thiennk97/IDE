@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -53,8 +54,51 @@ pub struct LspDiagnostic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LspDiagnosticsPayload {
+    #[serde(default)]
+    pub server_key: String,
     pub path: String,
     pub diagnostics: Vec<LspDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomLspConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub exclude_extensions: Vec<String>,
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    #[serde(default)]
+    pub language_id: Option<String>,
+    #[serde(default)]
+    pub initialization_options: Option<Value>,
+    #[serde(default)]
+    pub settings: Option<Value>,
+    #[serde(default = "default_true_lsp")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_path: String,
+}
+
+fn default_true_lsp() -> bool {
+    true
+}
+
+struct ResolvedLspSpec {
+    bin: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    server_name: String,
+    initialization_options: Option<Value>,
+    settings: Option<Value>,
 }
 
 struct LspServerProcess {
@@ -185,26 +229,475 @@ pub fn uri_to_path(uri: &str) -> String {
     rest
 }
 
-fn resolve_server_command(language: &str, workspace_dir: &str) -> Result<(String, Vec<String>, String), String> {
+fn normalize_lsp_ext(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "*" {
+        return Some("*".to_string());
+    }
+    if t.starts_with('.') {
+        Some(t)
+    } else {
+        Some(format!(".{}", t))
+    }
+}
+
+fn parse_single_custom_lsp(
+    raw_id: &str,
+    obj: &serde_json::Map<String, Value>,
+    source_path: &str,
+) -> Option<CustomLspConfig> {
+    let id_src = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(raw_id);
+    let id = id_src
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    let command = obj
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.clone());
+
+    let args = obj
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut env = BTreeMap::new();
+    if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env_obj {
+            if let Some(s) = v.as_str() {
+                env.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    let has_extensions_key = obj.get("extensions").is_some();
+    let has_filenames_key = obj.get("filenames").is_some();
+    let mut extensions = obj
+        .get("extensions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().and_then(normalize_lsp_ext))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let filenames = obj
+        .get("filenames")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !has_extensions_key && !has_filenames_key && extensions.is_empty() && filenames.is_empty() {
+        extensions.push("*".to_string());
+    }
+
+    let exclude_extensions = obj
+        .get("excludeExtensions")
+        .or_else(|| obj.get("exclude_extensions"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().and_then(normalize_lsp_ext))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let language_id = obj
+        .get("languageId")
+        .or_else(|| obj.get("language_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let initialization_options = obj
+        .get("initializationOptions")
+        .or_else(|| obj.get("initialization_options"))
+        .cloned();
+    let settings = obj.get("settings").cloned();
+    let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    Some(CustomLspConfig {
+        id,
+        name,
+        command,
+        args,
+        env,
+        extensions,
+        exclude_extensions,
+        filenames,
+        language_id,
+        initialization_options,
+        settings,
+        enabled,
+        source_path: source_path.to_string(),
+    })
+}
+
+pub fn parse_custom_lsp_json(raw: &str, fallback_id: &str, source_path: &str) -> Vec<CustomLspConfig> {
+    let clean = crate::packages::strip_jsonc(raw);
+    let Ok(val) = serde_json::from_str::<Value>(&clean) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match val {
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    let fb = format!("{}-{}", fallback_id, idx + 1);
+                    if let Some(cfg) = parse_single_custom_lsp(&fb, obj, source_path) {
+                        out.push(cfg);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            let map_container = map
+                .get("lspServers")
+                .or_else(|| map.get("servers"))
+                .and_then(|v| v.as_object());
+            if let Some(servers_map) = map_container {
+                for (raw_id, item) in servers_map {
+                    if let Some(obj) = item.as_object() {
+                        if let Some(cfg) = parse_single_custom_lsp(raw_id, obj, source_path) {
+                            out.push(cfg);
+                        }
+                    }
+                }
+            } else if let Some(cfg) = parse_single_custom_lsp(fallback_id, &map, source_path) {
+                out.push(cfg);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn load_custom_lsp_configs_from_dirs(
+    lsp_dirs: &[PathBuf],
+    plugin_lsp_files: &[PathBuf],
+) -> Vec<CustomLspConfig> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let mut ingest_file = |path: &Path| {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let fallback_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-lsp");
+        let src = path.to_string_lossy().to_string();
+        for cfg in parse_custom_lsp_json(&raw, fallback_id, &src) {
+            if seen_ids.insert(cfg.id.clone()) {
+                out.push(cfg);
+            }
+        }
+    };
+
+    for dir in lsp_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("json"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            ingest_file(&f);
+        }
+    }
+
+    for f in plugin_lsp_files {
+        ingest_file(f);
+    }
+
+    out
+}
+
+pub fn collect_enabled_plugin_lsp_files(
+    plugins_dir: &Path,
+    overrides: &BTreeMap<String, bool>,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for pdir in dirs {
+        let Some(plugin_id) = pdir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !overrides.get(plugin_id).copied().unwrap_or(true) {
+            continue;
+        }
+        let candidate = pdir.join("lsp.json");
+        if candidate.is_file() {
+            out.push(candidate);
+        }
+    }
+}
+
+pub fn collect_custom_lsp_configs(workspace_dir: Option<&str>) -> Vec<CustomLspConfig> {
+    let overrides = crate::mcp_config::read_plugin_overrides();
+    let mut lsp_dirs = Vec::new();
+    let mut plugin_files = Vec::new();
+
+    if let Some(ws) = workspace_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_path = Path::new(ws);
+        lsp_dirs.push(ws_path.join(".matchbox").join("lsp"));
+        collect_enabled_plugin_lsp_files(
+            &ws_path.join(".agents").join("plugins"),
+            &overrides,
+            &mut plugin_files,
+        );
+        collect_enabled_plugin_lsp_files(
+            &ws_path.join(".agent").join("plugins"),
+            &overrides,
+            &mut plugin_files,
+        );
+    }
+
+    let home = crate::deps::home_dir();
+    if !home.is_empty() {
+        let pkg_root = PathBuf::from(&home).join(".matchbox-ide").join("packages");
+        lsp_dirs.push(pkg_root.join("lsp"));
+        collect_enabled_plugin_lsp_files(&pkg_root.join("plugins"), &overrides, &mut plugin_files);
+    }
+
+    load_custom_lsp_configs_from_dirs(&lsp_dirs, &plugin_files)
+}
+
+fn is_exec_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_local_bin(dir: &Path, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let has_ext = Path::new(name).extension().is_some();
+        if has_ext {
+            let exact = dir.join(name);
+            if is_exec_file(&exact) {
+                return Some(exact.to_string_lossy().to_string());
+            }
+        }
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            let p = dir.join(format!("{}{}", name, ext));
+            if is_exec_file(&p) {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let p = dir.join(name);
+        if is_exec_file(&p) {
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn resolve_custom_lsp_binary(command: &str, workspace_dir: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = crate::deps::home_dir();
+        if !home.is_empty() {
+            PathBuf::from(home).join(rest).to_string_lossy().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    if expanded.contains('/') || expanded.contains('\\') {
+        let p = Path::new(&expanded);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(workspace_dir).join(p)
+        };
+        if is_exec_file(&candidate) {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+        return None;
+    }
+
+    if !workspace_dir.trim().is_empty() {
+        let ws = Path::new(workspace_dir);
+        for rel in [
+            Path::new("node_modules").join(".bin"),
+            Path::new("frontend").join("node_modules").join(".bin"),
+        ] {
+            if let Some(found) = find_local_bin(&ws.join(rel), &expanded) {
+                return Some(found);
+            }
+        }
+        let vendor_ruby = ws.join("vendor").join("bundle").join("ruby");
+        if let Ok(entries) = fs::read_dir(&vendor_ruby) {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                if let Some(found) = find_local_bin(&d.join("bin"), &expanded) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    crate::deps::find_executable(&expanded)
+}
+
+#[tauri::command]
+pub async fn lsp_list_configs(workspace_dir: Option<String>) -> Result<Vec<CustomLspConfig>, String> {
+    tokio::task::spawn_blocking(move || collect_custom_lsp_configs(workspace_dir.as_deref()))
+        .await
+        .map_err(|e| format!("lsp_list_configs failed: {}", e))
+}
+
+fn resolve_server_spec_from_configs(
+    language: &str,
+    workspace_dir: &str,
+    custom_configs: Vec<CustomLspConfig>,
+) -> Result<ResolvedLspSpec, String> {
+    if let Some(cfg) = custom_configs.into_iter().find(|c| c.id == language) {
+        if !cfg.enabled {
+            return Err(format!("LSP '{}' đang bị tắt trong cấu hình JSON", cfg.name));
+        }
+        let bin = resolve_custom_lsp_binary(&cfg.command, workspace_dir).ok_or_else(|| {
+            format!(
+                "Không tìm thấy lệnh '{}' cho {} (hãy cài binary vào PATH)",
+                cfg.command, cfg.name
+            )
+        })?;
+        return Ok(ResolvedLspSpec {
+            bin,
+            args: cfg.args,
+            env: cfg.env,
+            server_name: cfg.name,
+            initialization_options: cfg.initialization_options,
+            settings: cfg.settings,
+        });
+    }
+
     match language {
         "ruby" => {
             if let Some(bin) = crate::deps::resolve_ruby_lsp(Some(workspace_dir)) {
-                return Ok((bin, Vec::new(), "ruby-lsp".to_string()));
+                return Ok(ResolvedLspSpec {
+                    bin,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    server_name: "ruby-lsp".to_string(),
+                    initialization_options: None,
+                    settings: None,
+                });
             }
             Err("ruby-lsp chưa được cài (mở Setup để tự động cài)".to_string())
         }
         "typescript" | "javascript" => {
             if let Some(bin) = crate::deps::resolve_ts_lsp(Some(workspace_dir)) {
-                return Ok((
+                return Ok(ResolvedLspSpec {
                     bin,
-                    vec!["--stdio".to_string()],
-                    "typescript-language-server".to_string(),
-                ));
+                    args: vec!["--stdio".to_string()],
+                    env: BTreeMap::new(),
+                    server_name: "typescript-language-server".to_string(),
+                    initialization_options: None,
+                    settings: None,
+                });
             }
             Err("typescript-language-server chưa được cài (mở Setup để tự động cài)".to_string())
         }
         _ => Err(format!("No LSP configured for language '{}'", language)),
     }
+}
+
+fn resolve_server_spec(language: &str, workspace_dir: &str) -> Result<ResolvedLspSpec, String> {
+    resolve_server_spec_from_configs(
+        language,
+        workspace_dir,
+        collect_custom_lsp_configs(Some(workspace_dir)),
+    )
 }
 
 async fn write_lsp_frame(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) -> Result<(), String> {
@@ -335,15 +828,23 @@ pub fn parse_diagnostics(params: &Value) -> Option<LspDiagnosticsPayload> {
         })
         .collect();
 
-    Some(LspDiagnosticsPayload { path, diagnostics })
+    Some(LspDiagnosticsPayload {
+        server_key: String::new(),
+        path,
+        diagnostics,
+    })
 }
 
-#[tauri::command]
-pub async fn lsp_start(
-    app: AppHandle,
-    state: State<'_, LspState>,
+pub type LspDiagSink = Arc<dyn Fn(LspDiagnosticsPayload) + Send + Sync>;
+pub type LspStoppedSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub async fn lsp_start_with_configs(
+    state: &LspState,
     workspace_dir: String,
     language: String,
+    custom_configs_override: Option<Vec<CustomLspConfig>>,
+    diag_sink: Option<LspDiagSink>,
+    stopped_sink: Option<LspStoppedSink>,
 ) -> Result<LspStatus, String> {
     let mut old_to_kill: Option<LspServerProcess> = None;
     {
@@ -367,19 +868,24 @@ pub async fn lsp_start(
 
     let lang_for_resolve = language.clone();
     let ws_for_resolve = workspace_dir.clone();
-    let ((bin, args, server_name), enriched_path) = tokio::task::spawn_blocking(move || {
-        let resolved = resolve_server_command(&lang_for_resolve, &ws_for_resolve)?;
+    let (spec, enriched_path) = tokio::task::spawn_blocking(move || {
+        let resolved = match custom_configs_override {
+            Some(cfgs) => resolve_server_spec_from_configs(&lang_for_resolve, &ws_for_resolve, cfgs)?,
+            None => resolve_server_spec(&lang_for_resolve, &ws_for_resolve)?,
+        };
         let path = build_enriched_path();
         Ok::<_, String>((resolved, path))
     })
     .await
     .map_err(|e| format!("Failed resolving LSP: {}", e))??;
 
-    let mut cmd = Command::new(&bin);
+    let server_name = spec.server_name.clone();
+    let mut cmd = Command::new(&spec.bin);
     crate::deps::configure_tokio_command(&mut cmd);
-    cmd.args(&args)
+    cmd.args(&spec.args)
         .current_dir(&workspace_dir)
         .env("PATH", enriched_path)
+        .envs(&spec.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -387,7 +893,7 @@ pub async fn lsp_start(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed starting {} ({}): {}", server_name, bin, e))?;
+        .map_err(|e| format!("Failed starting {} ({}): {}", server_name, spec.bin, e))?;
 
     let child_pid = child.id();
     if let Some(pid) = child_pid {
@@ -406,8 +912,9 @@ pub async fn lsp_start(
     let reader_pending = Arc::clone(&pending);
     let reader_stdin = Arc::clone(&stdin);
     let reader_servers = Arc::clone(&state.servers);
-    let reader_app = app.clone();
     let lang_for_task = language.clone();
+    let server_name_for_task = server_name.clone();
+    let settings_for_task = spec.settings.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut header_buf = Vec::with_capacity(256);
@@ -475,8 +982,16 @@ pub async fn lsp_start(
                 }
                 (Some("textDocument/publishDiagnostics"), _) => {
                     if let Some(params) = msg.get("params") {
-                        if let Some(payload) = parse_diagnostics(params) {
-                            let _ = reader_app.emit("lsp-diagnostics", payload);
+                        if let Some(mut payload) = parse_diagnostics(params) {
+                            payload.server_key = lang_for_task.clone();
+                            for d in &mut payload.diagnostics {
+                                if d.source.is_none() {
+                                    d.source = Some(server_name_for_task.clone());
+                                }
+                            }
+                            if let Some(ref sink) = diag_sink {
+                                sink(payload);
+                            }
                         }
                     }
                 }
@@ -486,7 +1001,8 @@ pub async fn lsp_start(
                             .as_array()
                             .map(|a| a.len().min(64))
                             .unwrap_or(1);
-                        Value::Array(vec![json!({}); count])
+                        let item_val = settings_for_task.clone().unwrap_or_else(|| json!({}));
+                        Value::Array(vec![item_val; count])
                     } else {
                         Value::Null
                     };
@@ -527,33 +1043,32 @@ pub async fn lsp_start(
         } else if let Some(pid) = child_pid {
             crate::deps::unregister_managed_pid(pid);
         }
-        let _ = reader_app.emit("lsp-stopped", json!({ "language": lang_for_task }));
+        if let Some(ref sink) = stopped_sink {
+            sink(&lang_for_task);
+        }
     });
 
     let root_uri = path_to_uri(&workspace_dir);
-    let init_res = send_lsp_request(
-        &stdin,
-        &pending,
-        1,
-        "initialize",
-        json!({
-            "processId": std::process::id(),
-            "rootUri": root_uri,
-            "workspaceFolders": [{ "uri": root_uri, "name": Path::new(&workspace_dir).file_name().and_then(|n| n.to_str()).unwrap_or("workspace") }],
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": { "didSave": true },
-                    "completion": {
-                        "completionItem": { "snippetSupport": false }
-                    },
-                    "hover": { "contentFormat": ["markdown", "plaintext"] },
-                    "definition": { "linkSupport": true },
-                    "publishDiagnostics": {}
-                }
+    let mut init_params = json!({
+        "processId": std::process::id(),
+        "rootUri": root_uri,
+        "workspaceFolders": [{ "uri": root_uri, "name": Path::new(&workspace_dir).file_name().and_then(|n| n.to_str()).unwrap_or("workspace") }],
+        "capabilities": {
+            "textDocument": {
+                "synchronization": { "didSave": true },
+                "completion": {
+                    "completionItem": { "snippetSupport": false }
+                },
+                "hover": { "contentFormat": ["markdown", "plaintext"] },
+                "definition": { "linkSupport": true },
+                "publishDiagnostics": {}
             }
-        }),
-    )
-    .await;
+        }
+    });
+    if let Some(opts) = spec.initialization_options {
+        init_params["initializationOptions"] = opts;
+    }
+    let init_res = send_lsp_request(&stdin, &pending, 1, "initialize", init_params).await;
 
     if let Err(err) = init_res {
         if let Some(pid) = child_pid {
@@ -603,8 +1118,31 @@ pub async fn lsp_start(
 }
 
 #[tauri::command]
-pub async fn lsp_did_open(
+pub async fn lsp_start(
+    app: AppHandle,
     state: State<'_, LspState>,
+    workspace_dir: String,
+    language: String,
+) -> Result<LspStatus, String> {
+    let app_diag = app.clone();
+    let app_stop = app.clone();
+    lsp_start_with_configs(
+        &state,
+        workspace_dir,
+        language,
+        None,
+        Some(Arc::new(move |payload| {
+            let _ = app_diag.emit("lsp-diagnostics", payload);
+        })),
+        Some(Arc::new(move |lang| {
+            let _ = app_stop.emit("lsp-stopped", json!({ "language": lang }));
+        })),
+    )
+    .await
+}
+
+pub async fn lsp_did_open_with_state(
+    state: &LspState,
     language: String,
     path: String,
     language_id: String,
@@ -635,8 +1173,19 @@ pub async fn lsp_did_open(
 }
 
 #[tauri::command]
-pub async fn lsp_did_change(
+pub async fn lsp_did_open(
     state: State<'_, LspState>,
+    language: String,
+    path: String,
+    language_id: String,
+    text: String,
+    version: i64,
+) -> Result<(), String> {
+    lsp_did_open_with_state(&state, language, path, language_id, text, version).await
+}
+
+pub async fn lsp_did_change_with_state(
+    state: &LspState,
     language: String,
     path: String,
     text: String,
@@ -665,8 +1214,18 @@ pub async fn lsp_did_change(
 }
 
 #[tauri::command]
-pub async fn lsp_did_save(
+pub async fn lsp_did_change(
     state: State<'_, LspState>,
+    language: String,
+    path: String,
+    text: String,
+    version: i64,
+) -> Result<(), String> {
+    lsp_did_change_with_state(&state, language, path, text, version).await
+}
+
+pub async fn lsp_did_save_with_state(
+    state: &LspState,
     language: String,
     path: String,
 ) -> Result<(), String> {
@@ -689,8 +1248,16 @@ pub async fn lsp_did_save(
 }
 
 #[tauri::command]
-pub async fn lsp_hover(
+pub async fn lsp_did_save(
     state: State<'_, LspState>,
+    language: String,
+    path: String,
+) -> Result<(), String> {
+    lsp_did_save_with_state(&state, language, path).await
+}
+
+pub async fn lsp_hover_with_state(
+    state: &LspState,
     language: String,
     path: String,
     line: usize,
@@ -755,6 +1322,17 @@ pub async fn lsp_hover(
     Ok(if trimmed.is_empty() { None } else { Some(trimmed) })
 }
 
+#[tauri::command]
+pub async fn lsp_hover(
+    state: State<'_, LspState>,
+    language: String,
+    path: String,
+    line: usize,
+    character: usize,
+) -> Result<Option<String>, String> {
+    lsp_hover_with_state(&state, language, path, line, character).await
+}
+
 pub fn parse_lsp_location(loc: &Value) -> Option<LspLocation> {
     // Supports both Location ({uri, range}) and LocationLink ({targetUri, targetSelectionRange})
     let uri = loc
@@ -776,9 +1354,8 @@ pub fn parse_lsp_location(loc: &Value) -> Option<LspLocation> {
     })
 }
 
-#[tauri::command]
-pub async fn lsp_definition(
-    state: State<'_, LspState>,
+pub async fn lsp_definition_with_state(
+    state: &LspState,
     language: String,
     path: String,
     line: usize,
@@ -837,6 +1414,17 @@ pub async fn lsp_definition(
     Ok(locations)
 }
 
+#[tauri::command]
+pub async fn lsp_definition(
+    state: State<'_, LspState>,
+    language: String,
+    path: String,
+    line: usize,
+    character: usize,
+) -> Result<Vec<LspLocation>, String> {
+    lsp_definition_with_state(&state, language, path, line, character).await
+}
+
 pub fn completion_kind_name(kind: u64) -> &'static str {
     match kind {
         2 | 3 => "function",
@@ -850,9 +1438,8 @@ pub fn completion_kind_name(kind: u64) -> &'static str {
     }
 }
 
-#[tauri::command]
-pub async fn lsp_completion(
-    state: State<'_, LspState>,
+pub async fn lsp_completion_with_state(
+    state: &LspState,
     language: String,
     path: String,
     line: usize,
@@ -919,6 +1506,17 @@ pub async fn lsp_completion(
     Ok(parsed)
 }
 
+#[tauri::command]
+pub async fn lsp_completion(
+    state: State<'_, LspState>,
+    language: String,
+    path: String,
+    line: usize,
+    character: usize,
+) -> Result<Vec<LspCompletionItem>, String> {
+    lsp_completion_with_state(&state, language, path, line, character).await
+}
+
 impl LspState {
     pub fn kill_all_sync(&self) {
         if let Ok(mut servers) = self.servers.try_lock() {
@@ -929,8 +1527,7 @@ impl LspState {
     }
 }
 
-#[tauri::command]
-pub async fn lsp_stop_all(state: State<'_, LspState>) -> Result<(), String> {
+pub async fn lsp_stop_all_with_state(state: &LspState) -> Result<(), String> {
     let drained: Vec<LspServerProcess> = {
         let mut servers = state.servers.lock().await;
         servers.drain().map(|(_, p)| p).collect()
@@ -939,4 +1536,9 @@ pub async fn lsp_stop_all(state: State<'_, LspState>) -> Result<(), String> {
         proc.kill_and_reap().await;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn lsp_stop_all(state: State<'_, LspState>) -> Result<(), String> {
+    lsp_stop_all_with_state(&state).await
 }

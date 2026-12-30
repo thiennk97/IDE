@@ -2,6 +2,7 @@ import { type Extension } from "@codemirror/state";
 import { HighlightStyle, StreamLanguage, syntaxHighlighting, type StreamParser } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
 import type { ParsedCustomTheme } from "./customThemes";
+import type { CustomLspConfig } from "./tauri";
 import { EditorView } from "@codemirror/view";
 
 export type BuiltinThemeName =
@@ -72,8 +73,13 @@ export function isEditorThemeName(value: string | null): value is EditorThemeNam
 }
 
 export interface LspLanguageInfo {
-  serverKey: "ruby" | "typescript";
+  serverKey: string;
   languageId: string;
+}
+
+export interface LspTarget extends LspLanguageInfo {
+  serverName: string;
+  isWildcard?: boolean;
 }
 
 export function detectLspLanguage(filePath: string): LspLanguageInfo | null {
@@ -99,6 +105,123 @@ export function detectLspLanguage(filePath: string): LspLanguageInfo | null {
     return { serverKey: "typescript", languageId: "javascript" };
   }
   return null;
+}
+
+export function inferLspLanguageId(filePath: string): string {
+  const builtin = detectLspLanguage(filePath);
+  if (builtin) return builtin.languageId;
+  const lower = filePath.toLowerCase();
+  const name = lower.split(/[\\/]/).pop() || "";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".vue")) return "vue";
+  if (lower.endsWith(".erb")) return "erb";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html";
+  if (lower.endsWith(".css")) return "css";
+  if (lower.endsWith(".scss")) return "scss";
+  if (lower.endsWith(".sass")) return "sass";
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return "json";
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return "markdown";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "yaml";
+  if (lower.endsWith(".toml")) return "toml";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".swift")) return "swift";
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".kt") || lower.endsWith(".kts")) return "kotlin";
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return "c";
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".hpp")) return "cpp";
+  if (lower.endsWith(".cs")) return "csharp";
+  if (lower.endsWith(".php")) return "php";
+  if (lower.endsWith(".xml") || lower.endsWith(".svg")) return "xml";
+  if (lower.endsWith(".lua")) return "lua";
+  if (lower.endsWith(".pl") || lower.endsWith(".pm")) return "perl";
+  if (
+    lower.endsWith(".sh") ||
+    lower.endsWith(".zsh") ||
+    lower.endsWith(".bash") ||
+    name === ".env" ||
+    name.startsWith(".env.")
+  ) {
+    return "shellscript";
+  }
+  if (name === "dockerfile" || lower.endsWith(".dockerfile")) return "dockerfile";
+  return "plaintext";
+}
+
+const DEFAULT_WILDCARD_EXCLUDES = [".min.js", ".min.css", ".map"];
+
+export function detectLspTargets(
+  filePath: string,
+  customConfigs: CustomLspConfig[] = []
+): LspTarget[] {
+  if (!filePath || filePath.startsWith("untitled://")) {
+    return [];
+  }
+  const lower = filePath.toLowerCase();
+  const name = lower.split(/[\\/]/).pop() || "";
+
+  const specific: LspTarget[] = [];
+  const wildcard: LspTarget[] = [];
+  const seenKeys = new Set<string>();
+  const customById = new Map<string, CustomLspConfig>();
+  for (const cfg of customConfigs) {
+    customById.set(cfg.id, cfg);
+  }
+
+  const builtin = detectLspLanguage(filePath);
+  if (builtin) {
+    const override = customById.get(builtin.serverKey);
+    if (!override) {
+      specific.push({
+        serverKey: builtin.serverKey,
+        serverName:
+          builtin.serverKey === "ruby" ? "ruby-lsp" : "typescript-language-server",
+        languageId: builtin.languageId,
+      });
+      seenKeys.add(builtin.serverKey);
+    }
+  }
+
+  const baseLangId = inferLspLanguageId(filePath);
+  for (const cfg of customConfigs) {
+    if (!cfg.enabled || seenKeys.has(cfg.id)) continue;
+
+    const exts = (cfg.extensions || []).map((e) => e.toLowerCase());
+    const excludes = (cfg.excludeExtensions || []).map((e) => e.toLowerCase());
+    const names = (cfg.filenames || []).map((f) => f.toLowerCase());
+
+    if (excludes.some((ext) => ext !== "*" && lower.endsWith(ext))) {
+      continue;
+    }
+
+    const matchesName = names.length > 0 && names.includes(name);
+    const matchesSpecificExt = exts.some((ext) => ext !== "*" && lower.endsWith(ext));
+    const isWildcard = exts.includes("*");
+
+    if (matchesName || matchesSpecificExt) {
+      specific.push({
+        serverKey: cfg.id,
+        serverName: cfg.name || cfg.id,
+        languageId: cfg.languageId || baseLangId,
+        isWildcard: false,
+      });
+      seenKeys.add(cfg.id);
+    } else if (isWildcard) {
+      if (DEFAULT_WILDCARD_EXCLUDES.some((ext) => lower.endsWith(ext))) {
+        continue;
+      }
+      wildcard.push({
+        serverKey: cfg.id,
+        serverName: cfg.name || cfg.id,
+        languageId: cfg.languageId || baseLangId,
+        isWildcard: true,
+      });
+      seenKeys.add(cfg.id);
+    }
+  }
+
+  return [...specific, ...wildcard];
 }
 
 function createErbStreamParser(rubyMode: StreamParser<unknown>) {

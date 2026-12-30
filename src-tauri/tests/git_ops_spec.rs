@@ -198,4 +198,30 @@ mod describe_git_checkpoints_and_selective_rollback {
         assert_eq!(res2.restored_count, 1);
         assert_eq!(repo.read("file_b.ts"), "export const b = 1;\n");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn it_restores_selective_checkpoint_paths_through_symlinked_workspace() {
+        let repo = TempGitRepo::new();
+        repo.commit_file("file_a.ts", "export const a = 1;\n", "init a");
+        repo.commit_file("file_b.ts", "export const b = 1;\n", "init b");
+
+        let link_ws = support::TempWorkspace::new();
+        let symlink_path = link_ws.path("linked-repo");
+        std::os::unix::fs::symlink(repo.root(), &symlink_path).expect("symlink failed");
+
+        let cps = git_create_checkpoints(vec![repo.root_str()])
+            .await
+            .unwrap();
+        repo.write("file_a.ts", "export const a = 999;\n");
+        repo.write("file_b.ts", "export const b = 999;\n");
+
+        let symlink_file_a = symlink_path.join("file_a.ts").to_string_lossy().to_string();
+        let res = git_restore_checkpoints(cps, Some(vec![symlink_file_a]))
+            .await
+            .unwrap();
+        assert_eq!(res.restored_count, 1);
+        assert_eq!(repo.read("file_a.ts"), "export const a = 1;\n");
+        assert_eq!(repo.read("file_b.ts"), "export const b = 999;\n");
+    }
 }

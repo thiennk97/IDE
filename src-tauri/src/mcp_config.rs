@@ -119,13 +119,24 @@ pub struct PluginInfo {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub scope: String, // "global" | "workspace"
+    pub scope: String, // "global" | "workspace" | "packages"
     pub path: String,
     pub enabled: bool,
     pub has_mcp: bool,
     pub has_hooks: bool,
     pub has_rules: bool,
     pub skills_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub scope: String, // "workspace" | "packages" | "plugin" | "global"
+    pub path: String,
+    pub source_label: String,
 }
 
 fn home_path() -> PathBuf {
@@ -927,7 +938,7 @@ pub async fn mcp_save_and_sync(servers: Vec<UnifiedMcpServer>) -> Result<McpSync
     .map_err(|e| format!("mcp_save_and_sync failed: {}", e))?
 }
 
-fn read_plugin_overrides() -> BTreeMap<String, bool> {
+pub fn read_plugin_overrides() -> BTreeMap<String, bool> {
     let root = read_json_object(&antigravity_config_path());
     let mut map = BTreeMap::new();
     if let Some(plugins_obj) = root.get("plugins").and_then(|v| v.as_object()) {
@@ -1183,4 +1194,355 @@ pub async fn plugin_install(
     } else {
         format!("Đã cài plugin '{}'", src)
     })
+}
+
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        return t[1..t.len() - 1].trim().to_string();
+    }
+    t.to_string()
+}
+
+fn sanitize_skill_id(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_whitespace() || ch == '.' {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn parse_skill_markdown(raw: &str, fallback_name: &str) -> (String, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut body_start_idx = 0usize;
+
+    let all_lines: Vec<&str> = normalized.lines().collect();
+    if all_lines
+        .first()
+        .map(|l| l.trim() == "---")
+        .unwrap_or(false)
+    {
+        let mut closing_idx: Option<usize> = None;
+        for (idx, line) in all_lines.iter().enumerate().skip(1) {
+            if line.trim() == "---" {
+                closing_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(end_idx) = closing_idx {
+            body_start_idx = end_idx + 1;
+            let mut i = 1usize;
+            while i < end_idx {
+                let line = all_lines[i];
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("name:") {
+                    let val = unquote_yaml_scalar(rest);
+                    if !val.is_empty() {
+                        name = val;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("description:") {
+                    let val_trim = rest.trim();
+                    if matches!(val_trim, ">-" | ">" | "|-" | "|") {
+                        let mut parts: Vec<String> = Vec::new();
+                        i += 1;
+                        while i < end_idx {
+                            let cont = all_lines[i];
+                            if cont.starts_with(' ') || cont.starts_with('\t') {
+                                let piece = cont.trim();
+                                if !piece.is_empty() {
+                                    parts.push(piece.to_string());
+                                }
+                                i += 1;
+                            } else if cont.trim().is_empty() {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if !parts.is_empty() {
+                            description = parts.join(" ");
+                        }
+                        continue;
+                    } else {
+                        let val = unquote_yaml_scalar(rest);
+                        if !val.is_empty() {
+                            description = val;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if description.is_empty() {
+        for line in all_lines.iter().skip(body_start_idx) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" {
+                continue;
+            }
+            description = trimmed.to_string();
+            break;
+        }
+    }
+
+    let collapsed_desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let final_desc = if collapsed_desc.chars().count() > 180 {
+        let mut s: String = collapsed_desc.chars().take(177).collect();
+        s.push_str("...");
+        s
+    } else {
+        collapsed_desc
+    };
+
+    let final_name = if name.trim().is_empty() {
+        fallback_name.to_string()
+    } else {
+        name.trim().to_string()
+    };
+    (final_name, final_desc)
+}
+
+fn read_skill_file_bounded(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_SKILL_FILE_BYTES {
+        use std::io::Read;
+        let mut file = fs::File::open(path).ok()?;
+        let mut buf = vec![0u8; MAX_SKILL_FILE_BYTES as usize];
+        let n = file.read(&mut buf).ok()?;
+        buf.truncate(n);
+        return Some(String::from_utf8_lossy(&buf).into_owned());
+    }
+    fs::read_to_string(path).ok()
+}
+
+pub fn collect_skills_from_roots(roots: &[(PathBuf, String, String, bool)]) -> Vec<AgentSkillInfo> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for (dir, scope, source_label, is_flat_md) in roots {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        paths.sort();
+
+        if *is_flat_md {
+            for file_path in paths {
+                if !file_path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !file_name.to_ascii_lowercase().ends_with(".md")
+                    || file_name.eq_ignore_ascii_case("README.md")
+                {
+                    continue;
+                }
+                let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let id = sanitize_skill_id(stem);
+                if id.is_empty() || !seen_ids.insert(id.to_ascii_lowercase()) {
+                    continue;
+                }
+                let Some(raw) = read_skill_file_bounded(&file_path) else {
+                    continue;
+                };
+                let (name, description) = parse_skill_markdown(&raw, &id);
+                out.push(AgentSkillInfo {
+                    id,
+                    name,
+                    description,
+                    scope: scope.clone(),
+                    path: file_path.to_string_lossy().to_string(),
+                    source_label: source_label.clone(),
+                });
+            }
+        } else {
+            for subdir in paths {
+                if !subdir.is_dir() {
+                    continue;
+                }
+                let skill_file = subdir.join("SKILL.md");
+                if !skill_file.is_file() {
+                    continue;
+                }
+                let Some(folder_name) = subdir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let id = sanitize_skill_id(folder_name);
+                if id.is_empty() || !seen_ids.insert(id.to_ascii_lowercase()) {
+                    continue;
+                }
+                let Some(raw) = read_skill_file_bounded(&skill_file) else {
+                    continue;
+                };
+                let (name, description) = parse_skill_markdown(&raw, &id);
+                out.push(AgentSkillInfo {
+                    id,
+                    name,
+                    description,
+                    scope: scope.clone(),
+                    path: skill_file.to_string_lossy().to_string(),
+                    source_label: source_label.clone(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+pub fn push_enabled_plugin_skill_roots(
+    plugins_dir: &Path,
+    overrides: &BTreeMap<String, bool>,
+    roots: &mut Vec<(PathBuf, String, String, bool)>,
+) {
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for pdir in dirs {
+        let Some(plugin_id) = pdir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !overrides.get(plugin_id).copied().unwrap_or(true) {
+            continue;
+        }
+        let skills_dir = pdir.join("skills");
+        if skills_dir.is_dir() {
+            roots.push((
+                skills_dir,
+                "plugin".to_string(),
+                plugin_id.to_string(),
+                false,
+            ));
+        }
+    }
+}
+
+pub fn collect_skills(
+    workspace_dir: Option<&str>,
+    extra_dirs: Option<&[String]>,
+) -> Vec<AgentSkillInfo> {
+    let overrides = read_plugin_overrides();
+    let mut roots: Vec<(PathBuf, String, String, bool)> = Vec::new();
+    let mut seen_ws = HashSet::new();
+
+    let mut ws_candidates: Vec<&str> = Vec::new();
+    if let Some(ws) = workspace_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        ws_candidates.push(ws);
+    }
+    if let Some(extras) = extra_dirs {
+        for d in extras {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() {
+                ws_candidates.push(trimmed);
+            }
+        }
+    }
+
+    for ws in ws_candidates {
+        let key = ws.trim_end_matches(&['/', '\\'][..]).to_string();
+        if !seen_ws.insert(key) {
+            continue;
+        }
+        let ws_path = Path::new(ws);
+        for rel in [".agents/skills", ".agent/skills", ".claude/skills"] {
+            roots.push((
+                ws_path.join(rel),
+                "workspace".to_string(),
+                "Workspace".to_string(),
+                false,
+            ));
+        }
+        roots.push((
+            ws_path.join(".claude").join("commands"),
+            "workspace".to_string(),
+            "Claude Cmd".to_string(),
+            true,
+        ));
+        for rel in [".agents/plugins", ".agent/plugins"] {
+            push_enabled_plugin_skill_roots(&ws_path.join(rel), &overrides, &mut roots);
+        }
+    }
+
+    let pkg_root = home_path().join(".matchbox-ide").join("packages");
+    roots.push((
+        pkg_root.join("skills"),
+        "packages".to_string(),
+        "Packages".to_string(),
+        false,
+    ));
+    push_enabled_plugin_skill_roots(&pkg_root.join("plugins"), &overrides, &mut roots);
+
+    let home = home_path();
+    roots.push((
+        home.join(".gemini").join("antigravity").join("skills"),
+        "global".to_string(),
+        "Antigravity".to_string(),
+        false,
+    ));
+    roots.push((
+        home.join(".gemini").join("skills"),
+        "global".to_string(),
+        "Gemini".to_string(),
+        false,
+    ));
+    push_enabled_plugin_skill_roots(&antigravity_plugins_dir(), &overrides, &mut roots);
+    roots.push((
+        home.join(".claude").join("skills"),
+        "global".to_string(),
+        "Claude".to_string(),
+        false,
+    ));
+    roots.push((
+        home.join(".claude").join("commands"),
+        "global".to_string(),
+        "Claude Cmd".to_string(),
+        true,
+    ));
+    roots.push((
+        home.join(".codex").join("skills"),
+        "global".to_string(),
+        "Codex".to_string(),
+        false,
+    ));
+
+    collect_skills_from_roots(&roots)
+}
+
+#[tauri::command]
+pub async fn skills_list(
+    workspace_dir: Option<String>,
+    extra_dirs: Option<Vec<String>>,
+) -> Result<Vec<AgentSkillInfo>, String> {
+    tokio::task::spawn_blocking(move || collect_skills(workspace_dir.as_deref(), extra_dirs.as_deref()))
+        .await
+        .map_err(|e| format!("skills_list failed: {}", e))
 }

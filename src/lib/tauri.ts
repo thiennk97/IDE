@@ -169,8 +169,34 @@ export interface LspDiagnostic {
 }
 
 export interface LspDiagnosticsPayload {
+  serverKey?: string;
   path: string;
   diagnostics: LspDiagnostic[];
+}
+
+export interface CustomLspConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  extensions: string[];
+  excludeExtensions: string[];
+  filenames: string[];
+  languageId?: string | null;
+  initializationOptions?: unknown;
+  settings?: unknown;
+  enabled: boolean;
+  sourcePath: string;
+}
+
+export interface AgentSkillInfo {
+  id: string;
+  name: string;
+  description: string;
+  scope: "workspace" | "packages" | "plugin" | "global";
+  path: string;
+  sourceLabel: string;
 }
 
 export interface QuotaBucket {
@@ -346,6 +372,9 @@ export const getFileMeta = (path: string) =>
 export const readFileBinaryBase64 = (path: string) =>
   invoke<BinaryFileContent>("read_file_binary_base64", { path });
 
+export const openExternalUrl = (url: string) =>
+  invoke<void>("open_external_url", { url });
+
 export const openWithDefaultApp = (path: string) =>
   invoke<void>("open_with_default_app", { path });
 
@@ -444,6 +473,9 @@ export const gitRestoreCheckpoints = (
   });
 
 // LSP Operations
+export const lspListConfigs = (workspaceDir?: string) =>
+  invoke<CustomLspConfig[]>("lsp_list_configs", { workspaceDir: workspaceDir || null });
+
 export const lspStart = (workspaceDir: string, language: string) =>
   invoke<LspStatus>("lsp_start", { workspaceDir, language });
 
@@ -667,7 +699,13 @@ export const mcpSaveAndSync = (servers: UnifiedMcpServer[]) =>
 export const pluginsList = (workspaceDir?: string) =>
   invoke<PluginInfo[]>("plugins_list", { workspaceDir: workspaceDir || null });
 
-// Sublime-style Packages (Custom Themes, Icon Packs, User CSS)
+export const skillsList = (workspaceDir?: string, extraDirs?: string[]) =>
+  invoke<AgentSkillInfo[]>("skills_list", {
+    workspaceDir: workspaceDir || null,
+    extraDirs: extraDirs && extraDirs.length > 0 ? extraDirs : null,
+  });
+
+// Sublime-style Packages (Custom Themes, Icon Packs, Custom LSPs, User CSS)
 export interface CustomPackageFile {
   id: string;
   fileName: string;
@@ -679,9 +717,11 @@ export interface PackagesBundle {
   packagesDir: string;
   themesDir: string;
   iconsDir: string;
+  lspDir: string;
   userCssPath: string;
   themes: CustomPackageFile[];
   iconPacks: CustomPackageFile[];
+  lspConfigs: CustomPackageFile[];
   userCss: string;
 }
 
@@ -698,13 +738,19 @@ export const packagesImportTheme = (sourcePath: string) =>
 export const packagesImportIconPack = (sourcePath: string) =>
   invoke<PackagesBundle>("packages_import_icon_pack", { sourcePath });
 
+export const packagesImportLsp = (sourcePath: string) =>
+  invoke<PackagesBundle>("packages_import_lsp", { sourcePath });
+
 export const packagesCreateSampleTheme = () =>
   invoke<string>("packages_create_sample_theme");
 
 export const packagesCreateSampleIconPack = () =>
   invoke<string>("packages_create_sample_icon_pack");
 
-export const packagesDelete = (kind: "theme" | "icon_pack", fileName: string) =>
+export const packagesCreateSampleLsp = (preset?: string) =>
+  invoke<string>("packages_create_sample_lsp", { preset: preset || null });
+
+export const packagesDelete = (kind: "theme" | "icon_pack" | "lsp", fileName: string) =>
   invoke<PackagesBundle>("packages_delete", { kind, fileName });
 
 export const packagesOpenDir = () => invoke<string>("packages_open_dir");

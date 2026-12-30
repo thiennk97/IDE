@@ -24,24 +24,28 @@ mod describe_thread_title_and_workspace_filtering {
 
     #[test]
     fn it_matches_open_projects_and_rejects_home_umbrella_leakage() {
+        let home = matchbox_ide_lib::deps::home_dir();
+        let home_path = std::path::Path::new(&home);
+        let proj_herbal = home_path.join("Desktop").join("HerbalVideoTool");
+        let proj_ide = home_path.join("Documents").join("IDE");
         let projects = vec![
-            r"C:\Users\admin\Desktop\HerbalVideoTool".to_string(),
-            r"C:\Users\admin\Documents\IDE".to_string(),
+            proj_herbal.to_string_lossy().to_string(),
+            proj_ide.to_string_lossy().to_string(),
         ];
 
         assert!(session_matches_workspace(
-            r"C:\Users\admin\Documents\IDE",
-            Some(r"C:\Users\admin"),
+            &proj_ide.to_string_lossy(),
+            Some(&home),
             &projects
         ));
         assert!(session_matches_workspace(
-            r"C:\Users\admin\Desktop\HerbalVideoTool\sub",
-            Some(r"C:\Users\admin"),
+            &proj_herbal.join("sub").to_string_lossy(),
+            Some(&home),
             &projects
         ));
         assert!(!session_matches_workspace(
-            r"C:\Users\admin\Downloads\UnrelatedRepo",
-            Some(r"C:\Users\admin"),
+            &home_path.join("Downloads").join("UnrelatedRepo").to_string_lossy(),
+            Some(&home),
             &projects
         ));
     }

@@ -180,3 +180,42 @@ export function resolveFileRefPath(
   }
   return workspaceDir ? joinPath(workspaceDir, rawPath) : rawPath;
 }
+
+export function isSafeExternalUrl(href: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  return /^(?:https?:\/\/|mailto:).+/i.test(trimmed);
+}
+
+const TRAILING_URL_PUNCT = new Set([".", ",", ";", ":", "!", "?", "]", ">", '"', "'"]);
+
+export function splitTrailingUrlPunctuation(rawUrl: string): {
+  url: string;
+  trailing: string;
+} {
+  let url = rawUrl;
+  let trailing = "";
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if (TRAILING_URL_PUNCT.has(last)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      let openCount = 0;
+      let closeCount = 0;
+      for (let i = 0; i < url.length; i++) {
+        if (url[i] === "(") openCount++;
+        else if (url[i] === ")") closeCount++;
+      }
+      if (closeCount > openCount) {
+        trailing = last + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trailing };
+}

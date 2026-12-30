@@ -4,7 +4,7 @@ use matchbox_ide_lib::fs_ops::{
     byte_offset_to_utf16, create_dir, create_file, delete_path, find_symbol_definitions,
     get_file_meta, get_file_mtime, list_dir, list_workspace_files, passes_strict_whole_word,
     read_file_binary_base64, read_file_image, read_file_text, rename_path,
-    search_workspace_with_state, write_file_text, SearchState,
+    search_workspace_with_state, validate_external_url, write_file_text, SearchState,
 };
 use support::TempWorkspace;
 
@@ -169,5 +169,27 @@ mod describe_search_and_symbol_definitions {
             "Expected real source file first, got: {:?}",
             defs
         );
+    }
+
+    #[test]
+    fn it_validates_external_url_schemes_and_rejects_unsafe_inputs() {
+        assert_eq!(
+            validate_external_url("https://github.com/thiennk97/IDE?a=1&b=2#readme").unwrap(),
+            "https://github.com/thiennk97/IDE?a=1&b=2#readme"
+        );
+        assert_eq!(
+            validate_external_url("  http://localhost:1420/docs  ").unwrap(),
+            "http://localhost:1420/docs"
+        );
+        assert_eq!(
+            validate_external_url("mailto:dev@example.com").unwrap(),
+            "mailto:dev@example.com"
+        );
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("-a Calculator").is_err());
+        assert!(validate_external_url("https://example.com/\nfoo").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("").is_err());
     }
 }

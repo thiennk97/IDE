@@ -15,6 +15,7 @@ import {
   Copy,
   CornerDownLeft,
   Eraser,
+  ExternalLink,
   FolderOpen,
   History,
   Image as ImageIcon,
@@ -48,12 +49,15 @@ import {
   gitRestoreCheckpoints,
   onAcpDisconnected,
   onAcpUpdate,
+  openExternalUrl,
   pickFilesToAttach,
   pickWorkspaceFolder,
+  skillsList,
   type AcpModel,
   type AcpSessionSummary,
   type AcpUpdatePayload,
   type AgentProvider,
+  type AgentSkillInfo,
   type GitCheckpoint,
   type GitCheckpointChange,
   type InlineImageAttachment,
@@ -62,11 +66,20 @@ import { FileIcon } from "./FileIcon";
 import { ChatMarkdown } from "./ChatMarkdown";
 import {
   isLikelyFileRef,
+  isSafeExternalUrl,
   MOD_SYMBOL,
   pathBasename,
   pathDirname,
   resolveFileRefPath,
+  splitTrailingUrlPunctuation,
 } from "../lib/pathUtils";
+import {
+  applySlashReplacement,
+  BUILTIN_SLASH_COMMANDS,
+  filterSlashMenuItems,
+  matchSlashTrigger,
+  type SlashMenuItem,
+} from "../lib/slashSkillUtils";
 
 interface ToolCallItem {
   id: string;
@@ -274,47 +287,78 @@ function renderUserMessageText(
   onOpenFile: (absPath: string, line?: number, endLine?: number) => void,
   openProjects?: string[]
 ): React.ReactNode {
-  if (!text.includes("@[")) return text;
-  const re = /@\[([^\]]+)\]/g;
+  if (!text.includes("@[") && !text.includes("http://") && !text.includes("https://")) {
+    return text;
+  }
+  const re = /@\[([^\]]+)\]|https?:\/\/[^\s<>"`]+/g;
   const nodes: React.ReactNode[] = [];
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let key = 0;
 
   while ((match = re.exec(text)) !== null) {
-    const inner = match[1];
-    const colonMatch = inner.match(/^(.+?):L(\d+)(?:-L?(\d+))?$/i);
-    const rawPath = colonMatch ? colonMatch[1] : inner;
-    if (!isLikelyFileRef(rawPath, Boolean(colonMatch))) {
-      continue;
-    }
-    if (match.index > lastIdx) {
-      nodes.push(<React.Fragment key={key++}>{text.slice(lastIdx, match.index)}</React.Fragment>);
-    }
-    const line = colonMatch ? parseInt(colonMatch[2], 10) : undefined;
-    const endLine = colonMatch && colonMatch[3] ? parseInt(colonMatch[3], 10) : undefined;
-    const lineLabel =
-      line !== undefined
-        ? endLine !== undefined && endLine > line
-          ? `L${line}-L${endLine}`
-          : `L${line}`
-        : undefined;
-    const absPath = resolveFileRefPath(rawPath, workspaceDir, openProjects);
-    const base = pathBasename(absPath) || rawPath;
+    if (match[1] !== undefined) {
+      const inner = match[1];
+      const colonMatch = inner.match(/^(.+?):L(\d+)(?:-L?(\d+))?$/i);
+      const rawPath = colonMatch ? colonMatch[1] : inner;
+      if (!isLikelyFileRef(rawPath, Boolean(colonMatch))) {
+        continue;
+      }
+      if (match.index > lastIdx) {
+        nodes.push(<React.Fragment key={key++}>{text.slice(lastIdx, match.index)}</React.Fragment>);
+      }
+      const line = colonMatch ? parseInt(colonMatch[2], 10) : undefined;
+      const endLine = colonMatch && colonMatch[3] ? parseInt(colonMatch[3], 10) : undefined;
+      const lineLabel =
+        line !== undefined
+          ? endLine !== undefined && endLine > line
+            ? `L${line}-L${endLine}`
+            : `L${line}`
+          : undefined;
+      const absPath = resolveFileRefPath(rawPath, workspaceDir, openProjects);
+      const base = pathBasename(absPath) || rawPath;
 
-    nodes.push(
-      <button
-        key={key++}
-        type="button"
-        className="md-file-pill user-ref-pill"
-        onClick={() => onOpenFile(absPath, line, endLine)}
-      >
-        <FileIcon name={base} size={12} />
-        <span className="md-file-pill-name">{base}</span>
-        {lineLabel && <span className="md-file-pill-line">{lineLabel}</span>}
-      </button>
-    );
-    lastIdx = match.index + match[0].length;
+      nodes.push(
+        <button
+          key={key++}
+          type="button"
+          className="md-file-pill user-ref-pill"
+          onClick={() => onOpenFile(absPath, line, endLine)}
+        >
+          <FileIcon name={base} size={12} />
+          <span className="md-file-pill-name">{base}</span>
+          {lineLabel && <span className="md-file-pill-line">{lineLabel}</span>}
+        </button>
+      );
+      lastIdx = match.index + match[0].length;
+    } else {
+      const { url, trailing } = splitTrailingUrlPunctuation(match[0]);
+      if (!isSafeExternalUrl(url)) {
+        continue;
+      }
+      if (match.index > lastIdx) {
+        nodes.push(<React.Fragment key={key++}>{text.slice(lastIdx, match.index)}</React.Fragment>);
+      }
+      nodes.push(
+        <a
+          key={key++}
+          href={url}
+          className="md-ext-link"
+          title={url}
+          onClick={(e) => {
+            e.preventDefault();
+            void openExternalUrl(url).catch(() => {});
+          }}
+        >
+          <span>{url}</span>
+          <ExternalLink size={10} />
+        </a>
+      );
+      if (trailing) {
+        nodes.push(<React.Fragment key={key++}>{trailing}</React.Fragment>);
+      }
+      lastIdx = match.index + match[0].length;
+    }
   }
 
   if (lastIdx < text.length) {
@@ -336,12 +380,20 @@ interface ChatMessage {
   rolledBackAt?: number;
 }
 
+interface SelectedSkillRef {
+  id: string;
+  name: string;
+  path: string;
+  scope: string;
+}
+
 interface QueuedPromptItem {
   id: string;
   rawPrompt: string;
   refs: LineContextRef[];
   files: string[];
   images: PastedImageItem[];
+  skills: SelectedSkillRef[];
   attachmentLabels: string[];
   attachmentTargets: ChatAttachmentTarget[];
   createdAt: number;
@@ -352,6 +404,7 @@ interface ThreadComposerDraft {
   lineRefs: LineContextRef[];
   attachedPaths: string[];
   pastedImages: PastedImageItem[];
+  selectedSkills: SelectedSkillRef[];
 }
 
 const EMPTY_COMPOSER_DRAFT: ThreadComposerDraft = {
@@ -359,6 +412,7 @@ const EMPTY_COMPOSER_DRAFT: ThreadComposerDraft = {
   lineRefs: [],
   attachedPaths: [],
   pastedImages: [],
+  selectedSkills: [],
 };
 
 interface ThreadState {
@@ -1206,6 +1260,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const lineRefs = activeDraft.lineRefs;
   const attachedPaths = activeDraft.attachedPaths;
   const pastedImages = activeDraft.pastedImages;
+  const selectedSkills = activeDraft.selectedSkills;
+
+  // Slash (`/`) skill & command picker state
+  const [availableSkills, setAvailableSkills] = useState<AgentSkillInfo[]>([]);
+  const lastSkillsFetchAtRef = useRef(0);
+  const [composerCaret, setComposerCaret] = useState<number>(0);
+  const [slashSelectedIndex, setSlashSelectedIndex] = useState<number>(0);
+  const [dismissedSlashToken, setDismissedSlashToken] = useState<string | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement>(null);
 
   const updateSessionDraft = useCallback(
     (
@@ -1221,7 +1284,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           !next.input &&
           next.lineRefs.length === 0 &&
           next.attachedPaths.length === 0 &&
-          next.pastedImages.length === 0;
+          next.pastedImages.length === 0 &&
+          next.selectedSkills.length === 0;
         if (isEmpty) {
           if (!(key in prev)) return prev;
           const copy = { ...prev };
@@ -1275,6 +1339,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         const nextVal =
           typeof valueOrFn === "function" ? valueOrFn(cur.pastedImages) : valueOrFn;
         return nextVal === cur.pastedImages ? cur : { ...cur, pastedImages: nextVal };
+      });
+    },
+    [updateSessionDraft]
+  );
+
+  const setSelectedSkills = useCallback(
+    (valueOrFn: React.SetStateAction<SelectedSkillRef[]>) => {
+      const key = activeSessionIdRef.current || "__default__";
+      updateSessionDraft(key, (cur) => {
+        const nextVal =
+          typeof valueOrFn === "function" ? valueOrFn(cur.selectedSkills) : valueOrFn;
+        return nextVal === cur.selectedSkills ? cur : { ...cur, selectedSkills: nextVal };
       });
     },
     [updateSessionDraft]
@@ -1672,6 +1748,91 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     if (activeProjectDir) return activeProjectDir;
     return openProjects[0] || "";
   }, [activeThread, openProjects, activeProjectDir]);
+
+  const refreshAvailableSkills = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastSkillsFetchAtRef.current < 5000) return;
+    lastSkillsFetchAtRef.current = now;
+    try {
+      const focusDir = effectiveFocusedProject || workspaceDirRef.current || undefined;
+      const list = await skillsList(focusDir, openProjectsRef.current);
+      setAvailableSkills(list);
+    } catch {
+      // ignore discovery errors
+    }
+  }, [effectiveFocusedProject]);
+
+  useEffect(() => {
+    void refreshAvailableSkills(true);
+  }, [workspaceDir, effectiveFocusedProject, openProjects.length, refreshAvailableSkills]);
+
+  const slashMatch = useMemo(() => {
+    if (status !== "ready") return null;
+    return matchSlashTrigger(input, composerCaret);
+  }, [input, composerCaret, status]);
+
+  const slashItems = useMemo<SlashMenuItem[]>(() => {
+    if (!slashMatch) return [];
+    return filterSlashMenuItems(slashMatch.query, availableSkills, BUILTIN_SLASH_COMMANDS);
+  }, [slashMatch, availableSkills]);
+
+  const slashMenuVisible = Boolean(
+    slashMatch &&
+      dismissedSlashToken !== slashMatch.tokenKey &&
+      slashItems.length > 0
+  );
+
+  useEffect(() => {
+    setSlashSelectedIndex(0);
+    if (slashMatch) {
+      void refreshAvailableSkills(false);
+    }
+  }, [slashMatch?.query, refreshAvailableSkills]);
+
+  useEffect(() => {
+    if (!slashMenuVisible || !slashMenuRef.current) return;
+    const activeEl = slashMenuRef.current.querySelector<HTMLElement>(".slash-skill-item.active");
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [slashSelectedIndex, slashMenuVisible]);
+
+  const handleSelectSlashItem = (item: SlashMenuItem) => {
+    if (!slashMatch) return;
+    const { nextInput, nextCaret } = applySlashReplacement(
+      input,
+      slashMatch.tokenStart,
+      slashMatch.tokenEnd
+    );
+    setInput(nextInput);
+    setComposerCaret(nextCaret);
+    setDismissedSlashToken(null);
+
+    if (item.kind === "builtin") {
+      if (item.id === "clear") {
+        void handleClearCurrentSession();
+      } else if (item.id === "new") {
+        void handleNewSession();
+      }
+      return;
+    }
+
+    if (item.skill) {
+      const picked = item.skill;
+      setSelectedSkills((prev) => {
+        if (prev.some((s) => s.id === picked.id)) return prev;
+        return [
+          ...prev,
+          { id: picked.id, name: picked.name, path: picked.path, scope: picked.scope },
+        ];
+      });
+    }
+
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
 
   const effectiveFocusedProjectLabel = useMemo(() => {
     if (!effectiveFocusedProject) {
@@ -2617,7 +2778,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     if (!sessionId) return;
 
     const refPrefixes = item.refs.map((r) => `@[${r.path}:${r.lineRange}]`);
-    const baseText = item.rawPrompt.trim() || "Please inspect the attached file(s).";
+    const skillIds = (item.skills || []).map((s) => `/${s.id}`);
+    const baseText =
+      item.rawPrompt.trim() ||
+      (skillIds.length > 0
+        ? `Apply skill ${skillIds.join(", ")}.`
+        : "Please inspect the attached file(s).");
     const existingThread = threadsByIdRef.current[sessionId];
     const priorUserCount = existingThread
       ? existingThread.messages.filter((m) => m.role === "user").length
@@ -2636,6 +2802,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           existingThread.lastSentFocusDir !== focusDir));
 
     const contextLines: string[] = [];
+    for (const sk of item.skills || []) {
+      contextLines.push(
+        `[Active Skill /${sk.id}: Read and follow instructions in @[${sk.path}]]`
+      );
+    }
     if (refPrefixes.length > 0) {
       contextLines.push(refPrefixes.join(" "));
     }
@@ -2660,7 +2831,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         : baseText;
 
     const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-    const userDisplayText = item.rawPrompt.trim() || "(Attached files)";
+    const userDisplayText =
+      item.rawPrompt.trim() ||
+      (skillIds.length > 0 ? skillIds.join(" ") : "(Attached files)");
     const shortTitle = item.rawPrompt.trim() ? deriveShortTitle(item.rawPrompt) : "";
     if (isFirstUserTurn && shortTitle && !isPlaceholderThreadTitle(shortTitle)) {
       saveThreadTitle(sessionId, shortTitle);
@@ -2800,13 +2973,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     rawPrompt: string,
     refsToSend: LineContextRef[] = [],
     filesToSend: string[] = [],
-    imagesToSend: PastedImageItem[] = []
+    imagesToSend: PastedImageItem[] = [],
+    skillsToSend: SelectedSkillRef[] = []
   ) => {
     if (
       (!rawPrompt.trim() &&
         refsToSend.length === 0 &&
         filesToSend.length === 0 &&
-        imagesToSend.length === 0) ||
+        imagesToSend.length === 0 &&
+        skillsToSend.length === 0) ||
       status !== "ready" ||
       !sessionId
     ) {
@@ -2817,13 +2992,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     if (pendingInit) {
       void pendingInit.then((realSid) => {
         if (realSid) {
-          enqueueOrSendPrompt(realSid, rawPrompt, refsToSend, filesToSend, imagesToSend);
+          enqueueOrSendPrompt(
+            realSid,
+            rawPrompt,
+            refsToSend,
+            filesToSend,
+            imagesToSend,
+            skillsToSend
+          );
         }
       });
       return;
     }
 
     const attachmentTargets: ChatAttachmentTarget[] = [
+      ...skillsToSend.map((s) => ({
+        label: `/${s.id}`,
+        absPath: s.path,
+      })),
       ...refsToSend.map((r) => {
         const bounds = parseLineRangeBounds(r.lineRange);
         return {
@@ -2850,6 +3036,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       refs: refsToSend,
       files: filesToSend,
       images: imagesToSend,
+      skills: skillsToSend,
       attachmentLabels,
       attachmentTargets,
       createdAt: Date.now(),
@@ -2986,7 +3173,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       !input.trim() &&
       lineRefs.length === 0 &&
       attachedPaths.length === 0 &&
-      pastedImages.length === 0
+      pastedImages.length === 0 &&
+      selectedSkills.length === 0
     ) {
       return;
     }
@@ -2994,8 +3182,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     const refsSnapshot = [...lineRefs];
     const filesSnapshot = [...attachedPaths];
     const imgsSnapshot = [...pastedImages];
+    const skillsSnapshot = [...selectedSkills];
     clearSessionDraft(currentSessionId);
-    enqueueOrSendPrompt(currentSessionId, text, refsSnapshot, filesSnapshot, imgsSnapshot);
+    setComposerCaret(0);
+    setDismissedSlashToken(null);
+    enqueueOrSendPrompt(
+      currentSessionId,
+      text,
+      refsSnapshot,
+      filesSnapshot,
+      imgsSnapshot,
+      skillsSnapshot
+    );
   };
 
   const drainQueueIfIdle = (sessionId: string) => {
@@ -3730,7 +3928,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     !!input.trim() ||
     lineRefs.length > 0 ||
     attachedPaths.length > 0 ||
-    pastedImages.length > 0;
+    pastedImages.length > 0 ||
+    selectedSkills.length > 0;
 
   const showThreadTabs = openThreadIds.length > 1 || runningSessionIds.length > 0;
 
@@ -4287,9 +4486,79 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       {/* Antigravity-style unified Composer Card */}
       <form className="agent-composer" onSubmit={handleSubmit}>
         <div className="composer-card">
-          {/* Attached Line Refs (from Cmd+L), Files & Pasted Images Chips */}
-          {(lineRefs.length > 0 || attachedPaths.length > 0 || pastedImages.length > 0) && (
+          {slashMenuVisible && (
+            <div className="slash-skill-popover" ref={slashMenuRef} role="listbox">
+              <div className="slash-skill-header">
+                <span>Skills & Commands</span>
+                <span className="slash-skill-hint">↑↓ chọn · Enter/Tab chèn · Esc đóng</span>
+              </div>
+              <div className="slash-skill-list">
+                {slashItems.map((item, idx) => {
+                  const isActive = idx === slashSelectedIndex;
+                  return (
+                    <button
+                      key={`${item.kind}-${item.id}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className={`slash-skill-item ${isActive ? "active" : ""}`}
+                      onMouseEnter={() => setSlashSelectedIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectSlashItem(item);
+                      }}
+                    >
+                      <span className="slash-skill-main">
+                        <span className="slash-skill-title-row">
+                          {item.kind === "skill" ? (
+                            <Sparkles size={11} className="accent-icon" />
+                          ) : (
+                            <Terminal size={11} className="slash-cmd-icon" />
+                          )}
+                          <span className="slash-skill-name">{item.label}</span>
+                          <span className={`slash-skill-badge ${item.kind}`}>
+                            {item.badge}
+                          </span>
+                        </span>
+                        {item.description && (
+                          <span className="slash-skill-desc">{item.description}</span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Attached Skills (/), Line Refs (Cmd+L), Files & Pasted Images Chips */}
+          {(selectedSkills.length > 0 ||
+            lineRefs.length > 0 ||
+            attachedPaths.length > 0 ||
+            pastedImages.length > 0) && (
             <div className="composer-chips">
+              {selectedSkills.map((sk) => (
+                <span
+                  key={sk.id}
+                  className="context-chip active skill-chip"
+                  title={`${sk.name} — ${sk.path}`}
+                  onClick={() => onOpenFile(sk.path)}
+                >
+                  <Sparkles size={10} />
+                  <span>/{sk.id}</span>
+                  <button
+                    type="button"
+                    className="attached-chip-remove"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedSkills((prev) => prev.filter((x) => x.id !== sk.id));
+                    }}
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+
               {lineRefs.map((ref) => {
                 const name = pathBasename(ref.path) || ref.path;
                 const bounds = parseLineRangeBounds(ref.lineRange);
@@ -4366,9 +4635,43 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             autoCapitalize="off"
             spellCheck={false}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setComposerCaret(e.target.selectionStart ?? e.target.value.length);
+              setDismissedSlashToken(null);
+            }}
+            onClick={(e) => {
+              setComposerCaret(e.currentTarget.selectionStart ?? 0);
+            }}
+            onKeyUp={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+                setComposerCaret(e.currentTarget.selectionStart ?? 0);
+              }
+            }}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              if (slashMenuVisible && slashItems.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSlashSelectedIndex((i) => (i + 1) % slashItems.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSlashSelectedIndex((i) => (i - 1 + slashItems.length) % slashItems.length);
+                  return;
+                }
+                if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                  e.preventDefault();
+                  handleSelectSlashItem(slashItems[slashSelectedIndex] || slashItems[0]);
+                  return;
+                }
+                if (e.key === "Escape" && slashMatch) {
+                  e.preventDefault();
+                  setDismissedSlashToken(slashMatch.tokenKey);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 handleSubmit();
@@ -4378,7 +4681,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               status === "ready"
                 ? isStreaming
                   ? "Agent đang chạy — gõ để xếp hàng chờ (Enter), hoặc bấm + mở thread song song..."
-                  : `Ask ${providerLabel}... (${MOD_SYMBOL}L gắn dòng đang chọn, kéo thả file/PDF, ${MOD_SYMBOL}V dán ảnh)`
+                  : `Ask ${providerLabel}... (gõ / chọn Skill, ${MOD_SYMBOL}L gắn dòng, ${MOD_SYMBOL}V dán ảnh)`
                 : workspaceDir
                   ? `Connecting to ${
                       provider === "codex"

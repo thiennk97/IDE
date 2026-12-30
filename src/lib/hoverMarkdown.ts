@@ -1,3 +1,6 @@
+import { isSafeExternalUrl, splitTrailingUrlPunctuation } from "./pathUtils";
+import { openExternalUrl } from "./tauri";
+
 function decodeHtmlEntities(text: string): string {
   return text
     .replace(/&nbsp;/gi, " ")
@@ -43,7 +46,7 @@ function appendInlineMarkdown(
     .replace(/<\/?(?:p|div|span|small|sup|sub|b|i|em|strong|ul|ol|li)\b[^>]*>/gi, "");
 
   const tokenRegex =
-    /(`{1,3})([^`\n]+?)\1|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*/g;
+    /(`{1,3})([^`\n]+?)\1|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|https?:\/\/[^\s<>"`]+/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -84,13 +87,17 @@ function appendInlineMarkdown(
           onNavigate(fileLoc.path, fileLoc.line);
         });
         parent.appendChild(btn);
-      } else if (/^https?:\/\//i.test(href)) {
+      } else if (isSafeExternalUrl(href)) {
         const a = document.createElement("a");
         a.className = "cm-hover-link";
         a.href = href;
-        a.target = "_blank";
-        a.rel = "noreferrer";
+        a.title = href;
         a.textContent = label;
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void openExternalUrl(href).catch(() => {});
+        });
         parent.appendChild(a);
       } else {
         const span = document.createElement("span");
@@ -106,6 +113,26 @@ function appendInlineMarkdown(
       const em = document.createElement("em");
       appendInlineMarkdown(em, match[7], onNavigate);
       parent.appendChild(em);
+    } else if (/^https?:\/\//i.test(match[0])) {
+      const { url, trailing } = splitTrailingUrlPunctuation(match[0]);
+      if (isSafeExternalUrl(url)) {
+        const a = document.createElement("a");
+        a.className = "cm-hover-link";
+        a.href = url;
+        a.title = url;
+        a.textContent = url;
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void openExternalUrl(url).catch(() => {});
+        });
+        parent.appendChild(a);
+      } else {
+        appendPlain(url);
+      }
+      if (trailing) {
+        appendPlain(trailing);
+      }
     }
 
     lastIndex = tokenRegex.lastIndex;

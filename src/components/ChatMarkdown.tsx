@@ -3,9 +3,12 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { FileIcon } from "./FileIcon";
 import {
   isLikelyFileRef,
+  isSafeExternalUrl,
   pathBasename,
   resolveFileRefPath,
+  splitTrailingUrlPunctuation,
 } from "../lib/pathUtils";
+import { openExternalUrl } from "../lib/tauri";
 
 interface ChatMarkdownProps {
   text: string;
@@ -26,7 +29,7 @@ const CODE_TOKEN_REGEX =
   /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|:[a-zA-Z_]\w*|\b(?:def|end|class|module|return|if|elsif|else|unless|do|while|for|in|const|let|var|function|async|await|import|export|from|type|interface|pub|fn|struct|impl|match|use|true|false|nil|null|undefined|self|this)\b|\b\d+(?:_\d+)*(?:\.\d+)?\b|#.*$|\/\/.*$)/g;
 
 const INLINE_MD_SOURCE =
-  "(\\[[^\\]]+\\]\\([^)]+\\)|`[^`]+`|\\*\\*[^*]+\\*\\*|~~[^~]+~~|\\*[^*\\n]+\\*|@\\[[^\\]]+\\])";
+  "(\\[[^\\]]+\\]\\((?:[^()\\s]|\\([^()\\s]*\\))+\\)|`[^`]+`|\\*\\*[^*]+\\*\\*|~~[^~]+~~|\\*[^*\\n]+\\*|@\\[[^\\]]+\\]|https?:\\/\\/[^\\s<>\"`]+)";
 
 // Hoisted per-recursion-depth RegExp instances so renderInline never allocates a new RegExp per line.
 const INLINE_MD_REGEX_BY_DEPTH = [
@@ -215,7 +218,7 @@ function renderInline(
     const tok = match[0];
 
     if (tok.startsWith("[")) {
-      const m = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      const m = tok.match(/^\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/);
       if (m) {
         const label = m[1];
         const href = m[2];
@@ -236,20 +239,49 @@ function renderInline(
               )}
             </button>
           );
-        } else {
+        } else if (isSafeExternalUrl(href)) {
           nodes.push(
             <a
               key={key++}
               href={href}
-              target="_blank"
-              rel="noreferrer"
               className="md-ext-link"
+              title={href}
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalUrl(href).catch(() => {});
+              }}
             >
               <span>{label}</span>
               <ExternalLink size={10} />
             </a>
           );
+        } else {
+          nodes.push(<span key={key++}>{label}</span>);
         }
+      }
+    } else if (/^https?:\/\//i.test(tok)) {
+      const { url, trailing } = splitTrailingUrlPunctuation(tok);
+      if (isSafeExternalUrl(url)) {
+        nodes.push(
+          <a
+            key={key++}
+            href={url}
+            className="md-ext-link"
+            title={url}
+            onClick={(e) => {
+              e.preventDefault();
+              void openExternalUrl(url).catch(() => {});
+            }}
+          >
+            <span>{url}</span>
+            <ExternalLink size={10} />
+          </a>
+        );
+      } else {
+        nodes.push(<React.Fragment key={key++}>{url}</React.Fragment>);
+      }
+      if (trailing) {
+        nodes.push(<React.Fragment key={key++}>{trailing}</React.Fragment>);
       }
     } else if (tok.startsWith("@[")) {
       const inner = tok.slice(2, -1);

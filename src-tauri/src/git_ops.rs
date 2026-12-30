@@ -700,6 +700,29 @@ fn normalize_abs_key(p: &str) -> String {
     }
 }
 
+fn canonical_abs_key(p: &str) -> String {
+    let trimmed = p.trim();
+    #[cfg(unix)]
+    let resolved = {
+        let path_obj = Path::new(trimmed);
+        if let Ok(canon) = fs::canonicalize(path_obj) {
+            canon.to_string_lossy().into_owned()
+        } else if let (Some(parent), Some(name)) = (path_obj.parent(), path_obj.file_name()) {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                canon_parent.join(name).to_string_lossy().into_owned()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    };
+    #[cfg(not(unix))]
+    let resolved = trimmed.to_string();
+
+    normalize_abs_key(&resolved)
+}
+
 fn resolve_rel_to_toplevel(toplevel: &Path, root: &Path, rel_path: &str) -> String {
     let clean = rel_path.trim().replace('\\', "/");
     let clean_norm = clean.trim_start_matches("./");
@@ -1608,7 +1631,7 @@ pub async fn git_restore_checkpoints(
         let filter_set: Option<HashSet<String>> = only_abs_paths
             .map(|list| {
                 list.into_iter()
-                    .map(|p| normalize_abs_key(&p))
+                    .map(|p| canonical_abs_key(&p))
                     .filter(|s| !s.is_empty())
                     .collect()
             })
@@ -1622,7 +1645,7 @@ pub async fn git_restore_checkpoints(
         for cp in checkpoints {
             let mut changes = diff_tree_to_working_tree(&cp.root, &cp.tree_sha)?;
             if let Some(ref allowed) = filter_set {
-                changes.retain(|ch| allowed.contains(&normalize_abs_key(&ch.abs_path)));
+                changes.retain(|ch| allowed.contains(&canonical_abs_key(&ch.abs_path)));
             }
             if changes.is_empty() {
                 continue;

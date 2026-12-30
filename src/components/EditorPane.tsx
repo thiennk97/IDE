@@ -907,6 +907,7 @@ interface EditorPaneProps {
   gitHunks: GitLineHunk[];
   diagnostics: LspDiagnostic[];
   lspReady: boolean;
+  lspServerKeys?: string[];
   onChange: (value: string, targetFilePath?: string) => void;
   onSave: () => void;
   onBlurSave: () => void;
@@ -966,6 +967,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   gitHunks,
   diagnostics,
   lspReady,
+  lspServerKeys,
   onChange,
   onSave,
   onBlurSave,
@@ -998,6 +1000,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const searchHighlightRef = useRef<SearchHighlightSpec | null>(searchHighlight);
   const workspaceDirRef = useRef(workspaceDir);
   const lspReadyRef = useRef(lspReady);
+  const lspServerKeysRef = useRef<string[] | undefined>(lspServerKeys);
   const themeNameRef = useRef(themeName);
   const themeRevisionRef = useRef(themeRevision);
   const fontSizeRef = useRef(fontSize);
@@ -1053,6 +1056,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   searchHighlightRef.current = searchHighlight;
   workspaceDirRef.current = workspaceDir;
   lspReadyRef.current = lspReady;
+  lspServerKeysRef.current = lspServerKeys;
   themeNameRef.current = themeName;
   themeRevisionRef.current = themeRevision;
   fontSizeRef.current = fontSize;
@@ -1125,6 +1129,12 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const triggerDefinitionAtPos = async (view: EditorView, pos: number) => {
     const activePath = latestFilePathRef.current;
     const lspLang = detectLspLanguage(activePath);
+    const activeLspKeys =
+      lspServerKeysRef.current !== undefined
+        ? lspServerKeysRef.current
+        : lspLang && lspReadyRef.current
+          ? [lspLang.serverKey]
+          : [];
     const safePos = Math.max(0, Math.min(pos, view.state.doc.length));
     const lineObj = view.state.doc.lineAt(safePos);
     const wordRange = getWordRangeAtPos(view, safePos, activePath);
@@ -1132,8 +1142,8 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     const wordStartCol = wordRange.from - lineObj.from + 1;
     const wordEndCol = wordRange.to - lineObj.from + 1;
 
-    // 1. Try LSP Go to Definition first when server is ready
-    if (lspLang && lspReadyRef.current) {
+    // 1. Try LSP Go to Definition first across all ready LSP servers (ignoring -32601 from spellcheckers)
+    if (activeLspKeys.length > 0) {
       try {
         // Flush any buffered/debounced edits to the LSP server so line numbers are 100% up-to-date
         flushPendingEditorChange(view);
@@ -1142,13 +1152,27 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         }
         if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
 
-        const locs = await lspDefinition(
-          lspLang.serverKey,
-          activePath,
-          lineObj.number - 1,
-          safePos - lineObj.from
+        const settled = await Promise.allSettled(
+          activeLspKeys.map((key) =>
+            lspDefinition(key, activePath, lineObj.number - 1, safePos - lineObj.from)
+          )
         );
         if (viewRef.current !== view || latestFilePathRef.current !== activePath) return;
+
+        const locs: Array<{ path: string; line: number; col: number }> = [];
+        for (const res of settled) {
+          if (res.status !== "fulfilled" || !res.value?.length) continue;
+          for (const loc of res.value) {
+            if (
+              !locs.some(
+                (x) =>
+                  isSamePath(x.path, loc.path) && x.line === loc.line && x.col === loc.col
+              )
+            ) {
+              locs.push(loc);
+            }
+          }
+        }
 
         // Ignore self-hits (e.g. tsserver resolving cursor on an import specifier to the exact same token),
         // while still allowing definitions earlier/later on the same line (e.g. `(x) => x + 1`).
@@ -1323,12 +1347,17 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       }
     }
 
-    const lspLang = detectLspLanguage(filePath);
+    const getActiveLspKeys = (targetFilePath: string): string[] => {
+      if (lspServerKeysRef.current !== undefined) return lspServerKeysRef.current;
+      const fallback = detectLspLanguage(targetFilePath);
+      return fallback && lspReadyRef.current ? [fallback.serverKey] : [];
+    };
 
     const lspCompletionSource = async (
       context: CompletionContext
     ): Promise<CompletionResult | null> => {
-      if (!lspLang || !lspReadyRef.current || context.aborted) return null;
+      const keys = getActiveLspKeys(filePath);
+      if (keys.length === 0 || context.aborted) return null;
       const word = context.matchBefore(/[\w!?@$:]+/);
       if (!word && !context.explicit) return null;
 
@@ -1346,27 +1375,46 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
               { onDocChange: true }
             );
           });
-          if (context.aborted || !lspReadyRef.current) return null;
+          if (context.aborted) return null;
         }
       }
 
+      const activeKeys = getActiveLspKeys(filePath);
+      if (activeKeys.length === 0 || context.aborted) return null;
+
       const lineObj = context.state.doc.lineAt(context.pos);
       try {
-        const items = await lspCompletion(
-          lspLang.serverKey,
-          filePath,
-          lineObj.number - 1,
-          context.pos - lineObj.from
+        const settled = await Promise.allSettled(
+          activeKeys.map((key) =>
+            lspCompletion(key, filePath, lineObj.number - 1, context.pos - lineObj.from)
+          )
         );
-        if (context.aborted || !items.length) return null;
+        if (context.aborted) return null;
+        const options: Array<{
+          label: string;
+          detail?: string;
+          type?: string;
+          apply: string;
+        }> = [];
+        const seenLabels = new Set<string>();
+        for (const res of settled) {
+          if (res.status !== "fulfilled" || !res.value?.length) continue;
+          for (const item of res.value) {
+            const dedupeKey = `${item.label}::${item.kind || ""}`;
+            if (seenLabels.has(dedupeKey)) continue;
+            seenLabels.add(dedupeKey);
+            options.push({
+              label: item.label,
+              detail: item.detail,
+              type: item.kind,
+              apply: item.insertText || item.label,
+            });
+          }
+        }
+        if (!options.length) return null;
         return {
           from: word ? word.from : context.pos,
-          options: items.map((item) => ({
-            label: item.label,
-            detail: item.detail,
-            type: item.kind,
-            apply: item.insertText || item.label,
-          })),
+          options,
         };
       } catch {
         return null;
@@ -1375,20 +1423,28 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
 
     const lspHoverExtension = hoverTooltip(
       async (hoverView, pos) => {
-        if (!lspLang || !lspReadyRef.current) return null;
+        const keys = getActiveLspKeys(filePath);
+        if (keys.length === 0) return null;
         const safePos = Math.max(0, Math.min(pos, hoverView.state.doc.length));
         const lineObj = hoverView.state.doc.lineAt(safePos);
         const wordRange = getWordRangeAtPos(hoverView, safePos, filePath);
         try {
-          const text = await lspHover(
-            lspLang.serverKey,
-            filePath,
-            lineObj.number - 1,
-            safePos - lineObj.from
+          const settled = await Promise.allSettled(
+            keys.map((key) =>
+              lspHover(key, filePath, lineObj.number - 1, safePos - lineObj.from)
+            )
           );
-          if (viewRef.current !== hoverView || latestFilePathRef.current !== filePath || !text) {
+          if (viewRef.current !== hoverView || latestFilePathRef.current !== filePath) {
             return null;
           }
+          const sections: string[] = [];
+          for (const res of settled) {
+            if (res.status === "fulfilled" && res.value && res.value.trim()) {
+              sections.push(res.value.trim());
+            }
+          }
+          const text = sections.join("\n\n---\n\n");
+          if (!text) return null;
           const dom = renderLspHoverDom(text, (targetPath, targetLine) => {
             onNavigateRef.current(targetPath, targetLine);
           });
@@ -1767,7 +1823,9 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       }
     });
 
-    lspCompletionOverrideRef.current = lspLang ? [lspCompletionSource] : undefined;
+    // Always register LSP completion source so custom LSPs (Python, Rust, Go, etc.) work without rebuilding.
+    // Returns null immediately when no LSP servers are ready for this file.
+    lspCompletionOverrideRef.current = [lspCompletionSource];
 
     const initialAutocompleteExt = autoCompleteRef.current
       ? autocompletion({

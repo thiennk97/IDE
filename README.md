@@ -10,6 +10,7 @@ IDE desktop siêu nhẹ lấy cảm hứng từ Sublime Text (Tauri 2 + CodeMirr
 ```bash
 npm install
 npm run tauri:dev   # Chạy app ở chế độ dev local
+npm run test:fe     # Chạy toàn bộ bộ test Frontend (Node + esbuild)
 npm run test:be     # Chạy toàn bộ bộ test Backend (Rust)
 ```
 

@@ -541,6 +541,54 @@ pub async fn read_file_binary_base64(path: String) -> Result<BinaryFileContent, 
     .map_err(|e| format!("Read binary file failed: {}", e))?
 }
 
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("Invalid URL".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid URL characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let valid_prefix = if lower.starts_with("https://") {
+        Some("https://".len())
+    } else if lower.starts_with("http://") {
+        Some("http://".len())
+    } else if lower.starts_with("mailto:") {
+        Some("mailto:".len())
+    } else {
+        None
+    };
+    match valid_prefix {
+        Some(len) if trimmed.len() > len => Ok(trimmed.to_string()),
+        _ => Err("Unsupported URL scheme".to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_url(&url)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        cmd.arg(&safe_url);
+        spawn_and_reap(cmd, "Failed opening URL")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("rundll32.exe");
+        crate::deps::configure_std_command(&mut cmd);
+        cmd.args(["url.dll,FileProtocolHandler", &safe_url]);
+        spawn_and_reap(cmd, "Failed opening URL")
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&safe_url);
+        spawn_and_reap(cmd, "Failed opening URL")
+    }
+}
+
 #[tauri::command]
 pub fn open_with_default_app(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]

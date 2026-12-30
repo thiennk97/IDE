@@ -16,7 +16,7 @@ interface TerminalPanelProps {
   uiStyle?: UiStyle;
   themeName?: string;
   onClose: () => void;
-  onStartResize: () => void;
+  onStartResize: (e: React.MouseEvent) => void;
 }
 
 interface TermTab {
@@ -469,14 +469,31 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
   useEffect(() => {
     if (!open) return;
     let rafId = 0;
-    const scheduleFit = () => {
+    let throttleTimer: number | null = null;
+    const scheduleImmediateFit = () => {
+      if (throttleTimer !== null) {
+        window.clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
       if (rafId) window.cancelAnimationFrame(rafId);
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
         if (activeIdRef.current) fitAndSync(activeIdRef.current);
       });
     };
+    const scheduleFit = () => {
+      if (document.body.classList.contains("pane-resizing")) {
+        if (throttleTimer !== null) return;
+        throttleTimer = window.setTimeout(() => {
+          throttleTimer = null;
+          if (activeIdRef.current) fitAndSync(activeIdRef.current);
+        }, 90);
+        return;
+      }
+      scheduleImmediateFit();
+    };
     window.addEventListener("resize", scheduleFit);
+    window.addEventListener("matchbox-pane-resize-end", scheduleImmediateFit);
     let ro: ResizeObserver | null = null;
     if (stageRef.current && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(scheduleFit);
@@ -484,8 +501,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
     }
     return () => {
       window.removeEventListener("resize", scheduleFit);
+      window.removeEventListener("matchbox-pane-resize-end", scheduleImmediateFit);
       ro?.disconnect();
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (throttleTimer !== null) window.clearTimeout(throttleTimer);
     };
   }, [open]);
 
@@ -523,7 +542,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
     <div
       className="terminal-drawer"
       style={{
-        height: open ? `${height}px` : "0px",
+        height: open ? `var(--terminal-drawer-height, ${height}px)` : "0px",
         display: open ? "flex" : "none",
       }}
     >

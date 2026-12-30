@@ -63,6 +63,7 @@ import {
   lspDidChange,
   lspDidOpen,
   lspDidSave,
+  lspListConfigs,
   lspStart,
   lspStopAll,
   onDepsInstallLog,
@@ -80,6 +81,7 @@ import {
   watchWorkspaceDirs,
   writeFileText,
   type AccountQuotaResponse,
+  type CustomLspConfig,
   type PackagesBundle,
   type AgentProvider,
   type DepStatus,
@@ -113,7 +115,7 @@ import {
 } from "./lib/pathUtils";
 import {
   detectLanguageLabel,
-  detectLspLanguage,
+  detectLspTargets,
   getAllEditorThemes,
   getCustomThemeById,
   isEditorThemeName,
@@ -598,6 +600,8 @@ export default function App() {
   });
   const [showTerminal, setShowTerminal] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState<number>(240);
+  const terminalHeightRef = useRef(terminalHeight);
+  terminalHeightRef.current = terminalHeight;
   const [splitTabPath, setSplitTabPath] = useState<string | null>(null);
   const [previewModeByPath, setPreviewModeByPath] = useState<Record<string, boolean>>({});
   const previewModeByPathRef = useRef(previewModeByPath);
@@ -812,11 +816,15 @@ export default function App() {
   // Per-path Git gutter cache (supports both Primary and Split panes with 0ms tab switch)
   const [gitHunksByPath, setGitHunksByPath] = useState<Record<string, GitLineHunk[]>>({});
 
-  // LSP state
+  // LSP state (multi-server concurrent support + custom JSON LSP configs)
+  const [customLspConfigs, setCustomLspConfigs] = useState<CustomLspConfig[]>([]);
+  const customLspConfigsRef = useRef<CustomLspConfig[]>([]);
+  customLspConfigsRef.current = customLspConfigs;
   const [lspServers, setLspServers] = useState<
     Record<string, { name: string; status: "starting" | "ready" | "error"; error?: string }>
   >({});
   const [diagnosticsMap, setDiagnosticsMap] = useState<Record<string, LspDiagnostic[]>>({});
+  const diagnosticsByServerRef = useRef<Map<string, Record<string, LspDiagnostic[]>>>(new Map());
   const lspOpenedRef = useRef<Set<string>>(new Set());
   const lspStartingRef = useRef<Set<string>>(new Set());
   const docVersionsRef = useRef<Map<string, number>>(new Map());
@@ -976,43 +984,95 @@ export default function App() {
     setAccountQuota(null);
   }, [agentProvider]);
 
-  // Smooth drag resize for left sidebar, right Agent chat panel, and bottom Terminal drawer
+  const startPaneResize = useCallback(
+    (side: "left" | "right" | "terminal", e: React.MouseEvent) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      window.getSelection()?.removeAllRanges();
+      document.body.classList.add(
+        "pane-resizing",
+        side === "terminal" ? "pane-resizing-row" : "pane-resizing-col"
+      );
+      setResizingSide(side);
+    },
+    []
+  );
+
+  // Smooth zero-rerender drag resize for left sidebar, right Agent chat panel, and bottom Terminal drawer
   useEffect(() => {
     if (!resizingSide) return;
-    const onMouseMove = (e: MouseEvent) => {
+    const shell = ideShellRef.current;
+    let rafId = 0;
+    let hasMoved = false;
+    let latestX = 0;
+    let latestY = 0;
+
+    const applyFrame = () => {
+      rafId = 0;
+      if (!shell) return;
       if (resizingSide === "left") {
-        const next = Math.max(180, Math.min(520, e.clientX));
+        const next = Math.max(180, Math.min(520, latestX));
         leftWidthRef.current = next;
-        setLeftWidth(next);
+        shell.style.setProperty("--left-sidebar-width", `${next}px`);
       } else if (resizingSide === "right") {
-        const next = Math.max(280, Math.min(window.innerWidth - 360, window.innerWidth - e.clientX));
+        const maxRight = Math.max(280, window.innerWidth - 360);
+        const next = Math.max(280, Math.min(maxRight, window.innerWidth - latestX));
         rightWidthRef.current = next;
-        setRightWidth(next);
+        shell.style.setProperty("--right-sidebar-width", `${next}px`);
       } else if (resizingSide === "terminal") {
-        const next = Math.max(
-          130,
-          Math.min(Math.floor(window.innerHeight * 0.65), window.innerHeight - e.clientY - 24)
-        );
-        setTerminalHeight(next);
+        const maxTerm = Math.max(130, Math.floor(window.innerHeight * 0.65));
+        const next = Math.max(130, Math.min(maxTerm, window.innerHeight - latestY - 24));
+        terminalHeightRef.current = next;
+        shell.style.setProperty("--terminal-drawer-height", `${next}px`);
       }
     };
-    const onMouseUp = () => {
+
+    const onMouseMove = (e: MouseEvent) => {
+      e.preventDefault();
+      hasMoved = true;
+      latestX = e.clientX;
+      latestY = e.clientY;
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(applyFrame);
+      }
+    };
+
+    const finishResize = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (hasMoved) {
+        applyFrame();
+      }
+      document.body.classList.remove("pane-resizing", "pane-resizing-col", "pane-resizing-row");
       if (resizingSide === "left") {
+        setLeftWidth(leftWidthRef.current);
         safeSetStorage(LEFT_WIDTH_KEY, String(leftWidthRef.current));
       } else if (resizingSide === "right") {
+        setRightWidth(rightWidthRef.current);
         safeSetStorage(RIGHT_WIDTH_KEY, String(rightWidthRef.current));
+      } else if (resizingSide === "terminal") {
+        setTerminalHeight(terminalHeightRef.current);
       }
       setResizingSide(null);
+      window.dispatchEvent(new Event("matchbox-pane-resize-end"));
     };
-    document.body.style.cursor = resizingSide === "terminal" ? "row-resize" : "col-resize";
-    document.body.style.userSelect = "none";
+
+    document.body.classList.add(
+      "pane-resizing",
+      resizingSide === "terminal" ? "pane-resizing-row" : "pane-resizing-col"
+    );
     window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("mouseup", finishResize);
+    window.addEventListener("blur", finishResize);
     return () => {
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
+      if (rafId) window.cancelAnimationFrame(rafId);
+      document.body.classList.remove("pane-resizing", "pane-resizing-col", "pane-resizing-row");
       window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("mouseup", finishResize);
+      window.removeEventListener("blur", finishResize);
     };
   }, [resizingSide]);
 
@@ -1249,16 +1309,79 @@ export default function App() {
     [mergedGitFileMap, mergedGitFileMapLower]
   );
 
-  // Listen to LSP publishDiagnostics events
+  const refreshCustomLspConfigs = useCallback(async (dir?: string) => {
+    try {
+      const targetDir = dir !== undefined ? dir : workspaceDirRef.current;
+      const list = await lspListConfigs(targetDir || undefined);
+      setCustomLspConfigs(list);
+      customLspConfigsRef.current = list;
+      return list;
+    } catch {
+      return customLspConfigsRef.current;
+    }
+  }, []);
+
+  const restartAllLspServers = useCallback(
+    async (silent = false) => {
+      lspEpochRef.current += 1;
+      lspOpenedRef.current.clear();
+      lspStartingRef.current.clear();
+      diagnosticsByServerRef.current.clear();
+      for (const timerId of lspChangeTimersRef.current.values()) {
+        window.clearTimeout(timerId);
+      }
+      lspChangeTimersRef.current.clear();
+      setDiagnosticsMap({});
+      setLspServers({});
+      await lspStopAll().catch(() => {});
+      await refreshCustomLspConfigs();
+      if (!silent) {
+        showToast("Đã khởi động lại LSP");
+      }
+    },
+    [refreshCustomLspConfigs, showToast]
+  );
+
+  useEffect(() => {
+    void refreshCustomLspConfigs(workspaceDir);
+  }, [workspaceDir, refreshCustomLspConfigs]);
+
+  // Listen to LSP publishDiagnostics events (merge per serverKey so spellcheck + TS/Ruby coexist cleanly)
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     onLspDiagnostics((payload) => {
       if (disposed) return;
-      setDiagnosticsMap((prev) => ({
-        ...prev,
-        [payload.path]: payload.diagnostics,
-      }));
+      const serverKey = payload.serverKey || "__default__";
+      let perFile = diagnosticsByServerRef.current.get(payload.path);
+      if (!perFile) {
+        perFile = {};
+        diagnosticsByServerRef.current.set(payload.path, perFile);
+      }
+      if (payload.diagnostics.length === 0) {
+        delete perFile[serverKey];
+      } else {
+        perFile[serverKey] = payload.diagnostics;
+      }
+      const merged: LspDiagnostic[] = [];
+      for (const arr of Object.values(perFile)) {
+        for (const d of arr) merged.push(d);
+      }
+      if (Object.keys(perFile).length === 0) {
+        diagnosticsByServerRef.current.delete(payload.path);
+      }
+      setDiagnosticsMap((prev) => {
+        if (merged.length === 0 && !(payload.path in prev)) return prev;
+        if (merged.length === 0) {
+          const next = { ...prev };
+          delete next[payload.path];
+          return next;
+        }
+        return {
+          ...prev,
+          [payload.path]: merged,
+        };
+      });
     })
       .then((fn) => {
         if (disposed) {
@@ -1275,6 +1398,9 @@ export default function App() {
   }, []);
 
   const prunePaths = useCallback((predicate: (p: string) => boolean) => {
+    for (const p of Array.from(diagnosticsByServerRef.current.keys())) {
+      if (predicate(p)) diagnosticsByServerRef.current.delete(p);
+    }
     setDiagnosticsMap((prev) => {
       let changed = false;
       const next: Record<string, LspDiagnostic[]> = {};
@@ -1299,16 +1425,20 @@ export default function App() {
       }
       return changed ? next : prev;
     });
-    for (const p of Array.from(lspOpenedRef.current)) {
-      if (predicate(p)) lspOpenedRef.current.delete(p);
+    for (const entryKey of Array.from(lspOpenedRef.current)) {
+      const sepIdx = entryKey.indexOf("::");
+      const p = sepIdx >= 0 ? entryKey.slice(sepIdx + 2) : entryKey;
+      if (predicate(p)) lspOpenedRef.current.delete(entryKey);
     }
     for (const p of Array.from(docVersionsRef.current.keys())) {
       if (predicate(p)) docVersionsRef.current.delete(p);
     }
-    for (const [p, timerId] of Array.from(lspChangeTimersRef.current.entries())) {
+    for (const [entryKey, timerId] of Array.from(lspChangeTimersRef.current.entries())) {
+      const sepIdx = entryKey.indexOf("::");
+      const p = sepIdx >= 0 ? entryKey.slice(sepIdx + 2) : entryKey;
       if (predicate(p)) {
         window.clearTimeout(timerId);
-        lspChangeTimersRef.current.delete(p);
+        lspChangeTimersRef.current.delete(entryKey);
       }
     }
     for (const [p, timerId] of Array.from(gutterTimersRef.current.entries())) {
@@ -1345,98 +1475,110 @@ export default function App() {
       const dir =
         projectsRef.current.find((p) => isSubpathOf(filePath, p)) || workspaceDirRef.current;
       if (!dir) return;
-      const lspLang = detectLspLanguage(filePath);
-      if (!lspLang) return;
+      const targets = detectLspTargets(filePath, customLspConfigsRef.current);
+      if (targets.length === 0) return;
 
-      const key = lspLang.serverKey;
-      const current = lspServersRef.current[key];
+      await Promise.all(
+        targets.map(async (target) => {
+          const key = target.serverKey;
+          const openedKey = `${key}::${filePath}`;
+          const current = lspServersRef.current[key];
 
-      if (!current && !lspStartingRef.current.has(key)) {
-        const epoch = lspEpochRef.current;
-        lspStartingRef.current.add(key);
-        setLspServers((prev) => ({
-          ...prev,
-          [key]: { name: key === "ruby" ? "ruby-lsp" : "ts-lsp", status: "starting" },
-        }));
-        try {
-          const st = await lspStart(dir, key);
-          if (
-            epoch !== lspEpochRef.current ||
-            (workspaceDirRef.current !== dir &&
-              !projectsRef.current.some((p) => isSamePath(p, dir)))
-          ) {
+          if (!current && !lspStartingRef.current.has(key)) {
+            const epoch = lspEpochRef.current;
+            lspStartingRef.current.add(key);
+            setLspServers((prev) => ({
+              ...prev,
+              [key]: { name: target.serverName, status: "starting" },
+            }));
+            try {
+              const st = await lspStart(dir, key);
+              if (
+                epoch !== lspEpochRef.current ||
+                (workspaceDirRef.current !== dir &&
+                  !projectsRef.current.some((p) => isSamePath(p, dir)))
+              ) {
+                return;
+              }
+              setLspServers((prev) => ({
+                ...prev,
+                [key]: { name: st.serverName, status: "ready" },
+              }));
+              if (!lspOpenedRef.current.has(openedKey)) {
+                lspOpenedRef.current.add(openedKey);
+                const liveText = tabBuffersRef.current.get(filePath) ?? content;
+                const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
+                await lspDidOpen(key, filePath, target.languageId, liveText, liveVer);
+              }
+            } catch (err) {
+              if (epoch !== lspEpochRef.current) return;
+              setLspServers((prev) => ({
+                ...prev,
+                [key]: { name: target.serverName, status: "error", error: String(err) },
+              }));
+            } finally {
+              lspStartingRef.current.delete(key);
+            }
             return;
           }
-          setLspServers((prev) => ({
-            ...prev,
-            [key]: { name: st.serverName, status: "ready" },
-          }));
-          if (!lspOpenedRef.current.has(filePath)) {
-            lspOpenedRef.current.add(filePath);
+
+          if (current?.status === "ready" && !lspOpenedRef.current.has(openedKey)) {
+            const pendingTimer = lspChangeTimersRef.current.get(openedKey);
+            if (pendingTimer !== undefined) {
+              window.clearTimeout(pendingTimer);
+              lspChangeTimersRef.current.delete(openedKey);
+            }
+            lspOpenedRef.current.add(openedKey);
             const liveText = tabBuffersRef.current.get(filePath) ?? content;
             const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
-            await lspDidOpen(key, filePath, lspLang.languageId, liveText, liveVer);
+            try {
+              await lspDidOpen(key, filePath, target.languageId, liveText, liveVer);
+            } catch {
+              // ignore
+            }
           }
-        } catch (err) {
-          if (epoch !== lspEpochRef.current) return;
-          setLspServers((prev) => ({
-            ...prev,
-            [key]: { name: key, status: "error", error: String(err) },
-          }));
-        } finally {
-          lspStartingRef.current.delete(key);
-        }
-        return;
-      }
-
-      if (current?.status === "ready" && !lspOpenedRef.current.has(filePath)) {
-        const pendingTimer = lspChangeTimersRef.current.get(filePath);
-        if (pendingTimer !== undefined) {
-          window.clearTimeout(pendingTimer);
-          lspChangeTimersRef.current.delete(filePath);
-        }
-        lspOpenedRef.current.add(filePath);
-        const liveText = tabBuffersRef.current.get(filePath) ?? content;
-        const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
-        try {
-          await lspDidOpen(key, filePath, lspLang.languageId, liveText, liveVer);
-        } catch {
-          // ignore
-        }
-      }
+        })
+      );
     },
     []
   );
 
   const flushLspForFile = useCallback(
     async (targetPath: string, liveContent: string) => {
-      const lspLang = detectLspLanguage(targetPath);
-      if (!lspLang || lspServersRef.current[lspLang.serverKey]?.status !== "ready") return;
-      const key = lspLang.serverKey;
-      const pendingTimer = lspChangeTimersRef.current.get(targetPath);
-      if (pendingTimer !== undefined) {
-        window.clearTimeout(pendingTimer);
-        lspChangeTimersRef.current.delete(targetPath);
-      }
-      if (!lspOpenedRef.current.has(targetPath)) {
-        const ver = docVersionsRef.current.get(targetPath) ?? 1;
-        lspOpenedRef.current.add(targetPath);
-        try {
-          await lspDidOpen(key, targetPath, lspLang.languageId, liveContent, ver);
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      if (pendingTimer !== undefined) {
-        const nextVer = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
-        docVersionsRef.current.set(targetPath, nextVer);
-        try {
-          await lspDidChange(key, targetPath, liveContent, nextVer);
-        } catch {
-          // ignore
-        }
-      }
+      const targets = detectLspTargets(targetPath, customLspConfigsRef.current);
+      if (targets.length === 0) return;
+
+      await Promise.all(
+        targets.map(async (target) => {
+          const key = target.serverKey;
+          if (lspServersRef.current[key]?.status !== "ready") return;
+          const openedKey = `${key}::${targetPath}`;
+          const pendingTimer = lspChangeTimersRef.current.get(openedKey);
+          if (pendingTimer !== undefined) {
+            window.clearTimeout(pendingTimer);
+            lspChangeTimersRef.current.delete(openedKey);
+          }
+          if (!lspOpenedRef.current.has(openedKey)) {
+            const ver = docVersionsRef.current.get(targetPath) ?? 1;
+            lspOpenedRef.current.add(openedKey);
+            try {
+              await lspDidOpen(key, targetPath, target.languageId, liveContent, ver);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (pendingTimer !== undefined) {
+            const nextVer = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
+            docVersionsRef.current.set(targetPath, nextVer);
+            try {
+              await lspDidChange(key, targetPath, liveContent, nextVer);
+            } catch {
+              // ignore
+            }
+          }
+        })
+      );
     },
     []
   );
@@ -1448,6 +1590,7 @@ export default function App() {
     lspOpenedRef.current.clear();
     lspStartingRef.current.clear();
     docVersionsRef.current.clear();
+    diagnosticsByServerRef.current.clear();
     for (const timerId of lspChangeTimersRef.current.values()) {
       window.clearTimeout(timerId);
     }
@@ -2413,7 +2556,15 @@ export default function App() {
   useEffect(() => {
     if (!activeTab || activeTab.isImageTab || activeTab.isMediaTab) return;
     void ensureLspForFile(activeTab.path, getTabLiveContent(activeTab), activeTab.docVersion);
-  }, [activeTab?.path, activeTab?.isImageTab, activeTab?.isMediaTab, lspServers, ensureLspForFile, getTabLiveContent]);
+  }, [
+    activeTab?.path,
+    activeTab?.isImageTab,
+    activeTab?.isMediaTab,
+    lspServers,
+    customLspConfigs,
+    ensureLspForFile,
+    getTabLiveContent,
+  ]);
 
   // Persist open tabs, active tab, and split tab so reopening the IDE restores the exact session
   useEffect(() => {
@@ -2918,22 +3069,30 @@ export default function App() {
         }
         if (!silent) showToast(`Saved ${tab.name}`);
         setGitRefreshSeq((n) => n + 1);
-        if (packagesDirRef.current && isSubpathOf(tab.path, packagesDirRef.current)) {
+        const normSavedPath = tab.path.replace(/\\/g, "/");
+        if (normSavedPath.includes("/packages/lsp/") || normSavedPath.includes("/.matchbox/lsp/")) {
+          if (packagesDirRef.current && isSubpathOf(tab.path, packagesDirRef.current)) {
+            void reloadPackages();
+          }
+          void restartAllLspServers(true);
+        } else if (packagesDirRef.current && isSubpathOf(tab.path, packagesDirRef.current)) {
           void reloadPackages();
+          void refreshCustomLspConfigs();
         }
         if (settingsFilePathRef.current && isSamePath(tab.path, settingsFilePathRef.current)) {
           void reloadUserSettingsFile(true);
         }
 
-        const lspLang = detectLspLanguage(tab.path);
-        if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
-          void lspDidSave(lspLang.serverKey, tab.path);
+        for (const target of detectLspTargets(tab.path, customLspConfigsRef.current)) {
+          if (lspServersRef.current[target.serverKey]?.status === "ready") {
+            void lspDidSave(target.serverKey, tab.path);
+          }
         }
       } catch (err) {
         if (!silent) showToast(String(err));
       }
     },
-    [showToast, reloadUserSettingsFile, getTabLiveContent]
+    [showToast, reloadUserSettingsFile, getTabLiveContent, restartAllLspServers, refreshCustomLspConfigs]
   );
 
   const saveActiveFile = useCallback(async () => {
@@ -2999,26 +3158,28 @@ export default function App() {
         scheduleFileGutterRefresh(targetPath, nextContent);
       }
 
-      const lspLang = detectLspLanguage(targetPath);
-      if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
-        const prevTimer = lspChangeTimersRef.current.get(targetPath);
+      const targets = detectLspTargets(targetPath, customLspConfigsRef.current);
+      for (const target of targets) {
+        const serverKey = target.serverKey;
+        if (lspServersRef.current[serverKey]?.status !== "ready") continue;
+        const openedKey = `${serverKey}::${targetPath}`;
+        const prevTimer = lspChangeTimersRef.current.get(openedKey);
         if (prevTimer !== undefined) {
           window.clearTimeout(prevTimer);
         }
         const pathSnapshot = targetPath;
         const verSnapshot = nextDocVersion;
-        const serverKey = lspLang.serverKey;
-        const languageId = lspLang.languageId;
+        const languageId = target.languageId;
         const timerId = window.setTimeout(() => {
-          lspChangeTimersRef.current.delete(pathSnapshot);
-          if (!lspOpenedRef.current.has(pathSnapshot)) {
-            lspOpenedRef.current.add(pathSnapshot);
+          lspChangeTimersRef.current.delete(openedKey);
+          if (!lspOpenedRef.current.has(openedKey)) {
+            lspOpenedRef.current.add(openedKey);
             void lspDidOpen(serverKey, pathSnapshot, languageId, nextContent, verSnapshot);
           } else {
             void lspDidChange(serverKey, pathSnapshot, nextContent, verSnapshot);
           }
         }, 220);
-        lspChangeTimersRef.current.set(pathSnapshot, timerId);
+        lspChangeTimersRef.current.set(openedKey, timerId);
       }
     },
     [scheduleFileGutterRefresh]
@@ -3137,9 +3298,12 @@ export default function App() {
     setShowTerminal(false);
   }, []);
 
-  const handleStartTerminalResize = useCallback(() => {
-    setResizingSide("terminal");
-  }, []);
+  const handleStartTerminalResize = useCallback(
+    (e: React.MouseEvent) => {
+      startPaneResize("terminal", e);
+    },
+    [startPaneResize]
+  );
 
   const handleEditorShowFileDiff = useCallback(
     async (absPath: string) => {
@@ -3526,13 +3690,14 @@ export default function App() {
                 }
                 return;
               }
-              const lspLang = detectLspLanguage(tab.path);
-              if (lspLang && lspServersRef.current[lspLang.serverKey]?.status === "ready") {
-                lspNotifications.push({
-                  serverKey: lspLang.serverKey,
-                  path: tab.path,
-                  content: normalizedFresh,
-                });
+              for (const target of detectLspTargets(tab.path, customLspConfigsRef.current)) {
+                if (lspServersRef.current[target.serverKey]?.status === "ready") {
+                  lspNotifications.push({
+                    serverKey: target.serverKey,
+                    path: tab.path,
+                    content: normalizedFresh,
+                  });
+                }
               }
               updates.set(tab.path, {
                 content: normalizedFresh,
@@ -4128,29 +4293,34 @@ export default function App() {
     };
   }, [closeTab, createUntitledTab, saveActiveFile]);
 
-  const applyPackagesBundle = useCallback((bundle: PackagesBundle) => {
-    packagesDirRef.current = bundle.packagesDir;
-    setPackagesBundle(bundle);
-    const parsedThemes: ParsedCustomTheme[] = [];
-    for (const pkg of bundle.themes) {
-      const parsed = parseCustomThemePackage(pkg);
-      if (parsed) parsedThemes.push(parsed);
-    }
-    registerCustomThemes(parsedThemes);
-    registerCustomIconPacks(bundle.iconPacks);
-    applyUserCustomCss(bundle.userCss);
-    setPackagesRevision((n) => n + 1);
-  }, []);
+  const applyPackagesBundle = useCallback(
+    (bundle: PackagesBundle) => {
+      packagesDirRef.current = bundle.packagesDir;
+      setPackagesBundle(bundle);
+      const parsedThemes: ParsedCustomTheme[] = [];
+      for (const pkg of bundle.themes) {
+        const parsed = parseCustomThemePackage(pkg);
+        if (parsed) parsedThemes.push(parsed);
+      }
+      registerCustomThemes(parsedThemes);
+      registerCustomIconPacks(bundle.iconPacks);
+      applyUserCustomCss(bundle.userCss);
+      setPackagesRevision((n) => n + 1);
+      void refreshCustomLspConfigs();
+    },
+    [refreshCustomLspConfigs]
+  );
 
   const reloadPackages = useCallback(async () => {
     try {
       const bundle = await packagesList();
       applyPackagesBundle(bundle);
+      void refreshCustomLspConfigs();
       return bundle;
     } catch {
       return null;
     }
-  }, [applyPackagesBundle]);
+  }, [applyPackagesBundle, refreshCustomLspConfigs]);
 
   useEffect(() => {
     void reloadPackages();
@@ -4266,7 +4436,15 @@ export default function App() {
   useEffect(() => {
     if (!splitTab || splitTab.isImageTab || splitTab.isMediaTab) return;
     void ensureLspForFile(splitTab.path, getTabLiveContent(splitTab), splitTab.docVersion);
-  }, [splitTab?.path, splitTab?.isImageTab, splitTab?.isMediaTab, lspServers, ensureLspForFile, getTabLiveContent]);
+  }, [
+    splitTab?.path,
+    splitTab?.isImageTab,
+    splitTab?.isMediaTab,
+    lspServers,
+    customLspConfigs,
+    ensureLspForFile,
+    getTabLiveContent,
+  ]);
 
   const openTabPaths = useMemo(() => tabs.map((t) => t.path), [tabs]);
 
@@ -4526,14 +4704,7 @@ export default function App() {
         category: "Tools",
         label: "Restart LSP Language Servers",
         action: () => {
-          lspOpenedRef.current.clear();
-          lspStartingRef.current.clear();
-          void lspStopAll()
-            .then(() => {
-              setLspServers({});
-              showToast("Đã khởi động lại LSP");
-            })
-            .catch(() => {});
+          void restartAllLspServers(false);
         },
       },
       {
@@ -4618,8 +4789,55 @@ export default function App() {
   const workspaceName = pathBasename(workspaceDir) || "No Project";
   const agentWorkspaceDir = useMemo(() => commonAncestorDir(projects), [projects]);
   const activeDiagnostics = activeTabPath ? diagnosticsMap[activeTabPath] || EMPTY_DIAGNOSTICS : EMPTY_DIAGNOSTICS;
-  const activeLspLang = activeTabPath ? detectLspLanguage(activeTabPath) : null;
-  const activeLspState = activeLspLang ? lspServers[activeLspLang.serverKey] : null;
+  const activeLspTargets = useMemo(
+    () => (activeTabPath && !activeIsBinary ? detectLspTargets(activeTabPath, customLspConfigs) : []),
+    [activeTabPath, activeIsBinary, customLspConfigs]
+  );
+  const activeLspReadyKeys = useMemo(
+    () =>
+      activeLspTargets
+        .filter((t) => lspServers[t.serverKey]?.status === "ready")
+        .map((t) => t.serverKey),
+    [activeLspTargets, lspServers]
+  );
+  const activeLspStates = activeLspTargets
+    .map((t) => ({ key: t.serverKey, ...lspServers[t.serverKey] }))
+    .filter(
+      (
+        x
+      ): x is {
+        key: string;
+        name: string;
+        status: "starting" | "ready" | "error";
+        error?: string;
+      } => Boolean(x.name && x.status)
+    );
+  const activeLspSummary = useMemo(() => {
+    if (activeLspStates.length === 0) return null;
+    const anyReady = activeLspStates.some((s) => s.status === "ready");
+    const anyStarting = activeLspStates.some((s) => s.status === "starting");
+    const status: "starting" | "ready" | "error" = anyReady
+      ? "ready"
+      : anyStarting
+        ? "starting"
+        : "error";
+    const label = activeLspStates
+      .map(
+        (s) =>
+          `${s.name}${s.status === "starting" ? "..." : s.status === "error" ? " (off)" : ""}`
+      )
+      .join(" + ");
+    const tooltip = activeLspStates
+      .map((s) => (s.error ? `${s.name}: ${s.error}` : `${s.name}: ${s.status}`))
+      .join("\n");
+    return { status, label, tooltip };
+  }, [activeLspStates]);
+  const splitLspReadyKeys = useMemo(() => {
+    if (!splitTab || splitTab.isImageTab || splitTab.isMediaTab) return [];
+    return detectLspTargets(splitTab.path, customLspConfigs)
+      .filter((t) => lspServers[t.serverKey]?.status === "ready")
+      .map((t) => t.serverKey);
+  }, [splitTab?.path, splitTab?.isImageTab, splitTab?.isMediaTab, customLspConfigs, lspServers]);
   const errorCount = activeDiagnostics.filter((d) => d.severity === "error").length;
   const warnCount = activeDiagnostics.filter((d) => d.severity === "warning").length;
 
@@ -4634,6 +4852,9 @@ export default function App() {
           "--chat-font-size": `${extraSettings.chatFontSize}px`,
           "--sidebar-font-size": `${extraSettings.sidebarFontSize}px`,
           "--sidebar-row-height": `${Math.round(extraSettings.sidebarFontSize * 1.85 + 2)}px`,
+          "--left-sidebar-width": `${leftWidth}px`,
+          "--right-sidebar-width": `${rightWidth}px`,
+          "--terminal-drawer-height": `${terminalHeight}px`,
         } as React.CSSProperties
       }
     >
@@ -4863,7 +5084,7 @@ export default function App() {
       <main className="ide-main">
         {showLeft && (
           <>
-            <aside className="left-sidebar" style={{ width: `${leftWidth}px` }}>
+            <aside className="left-sidebar" style={{ width: "var(--left-sidebar-width)" }}>
             <div className="sidebar-tabs">
               <button
                 className={`sidebar-tab ${leftTab === "files" ? "active" : ""}`}
@@ -5106,7 +5327,7 @@ export default function App() {
             </aside>
             <div
               className={`pane-resizer ${resizingSide === "left" ? "dragging" : ""}`}
-              onMouseDown={() => setResizingSide("left")}
+              onMouseDown={(e) => startPaneResize("left", e)}
               onDoubleClick={() => {
                 leftWidthRef.current = 252;
                 setLeftWidth(252);
@@ -5393,7 +5614,8 @@ export default function App() {
                       searchHighlight={activeSearchHighlight}
                       gitHunks={gitHunksByPath[activeTab.path] || EMPTY_HUNKS}
                       diagnostics={activeDiagnostics}
-                      lspReady={activeLspState?.status === "ready"}
+                      lspReady={activeLspReadyKeys.length > 0}
+                      lspServerKeys={activeLspReadyKeys}
                       onChange={handleEditorChange}
                       onSave={saveActiveFile}
                       onBlurSave={autoSaveActiveFile}
@@ -5467,12 +5689,8 @@ export default function App() {
                           searchHighlight={activeSearchHighlight}
                           gitHunks={gitHunksByPath[splitTab.path] || EMPTY_HUNKS}
                           diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
-                          lspReady={Boolean(
-                            (() => {
-                              const sl = detectLspLanguage(splitTab.path);
-                              return sl && lspServers[sl.serverKey]?.status === "ready";
-                            })()
-                          )}
+                          lspReady={splitLspReadyKeys.length > 0}
+                          lspServerKeys={splitLspReadyKeys}
                           onChange={handleSplitEditorChange}
                           onSave={handleSplitEditorSave}
                           onBlurSave={handleSplitEditorBlurSave}
@@ -5537,7 +5755,7 @@ export default function App() {
         <div
           className={`pane-resizer ${resizingSide === "right" ? "dragging" : ""}`}
           style={{ display: showRight ? undefined : "none" }}
-          onMouseDown={() => setResizingSide("right")}
+          onMouseDown={(e) => startPaneResize("right", e)}
           onDoubleClick={() => {
             rightWidthRef.current = 430;
             setRightWidth(430);
@@ -5547,7 +5765,7 @@ export default function App() {
         />
         <aside
           className="right-sidebar"
-          style={{ width: `${rightWidth}px`, display: showRight ? undefined : "none" }}
+          style={{ width: "var(--right-sidebar-width)", display: showRight ? undefined : "none" }}
         >
           <ErrorBoundary name="Agent">
             <AgentPanel
@@ -5746,16 +5964,13 @@ export default function App() {
               </div>
             );
           })()}
-          {activeLspState && (
+          {activeLspSummary && (
             <span
-              className={`status-item lsp-status ${activeLspState.status}`}
-              title={activeLspState.error || `LSP: ${activeLspState.name} (${activeLspState.status})`}
+              className={`status-item lsp-status ${activeLspSummary.status}`}
+              title={activeLspSummary.tooltip}
             >
               <Cpu size={11} />
-              <span>
-                {activeLspState.name}
-                {activeLspState.status === "starting" ? "..." : activeLspState.status === "error" ? " (off)" : ""}
-              </span>
+              <span>{activeLspSummary.label}</span>
             </span>
           )}
           {(errorCount > 0 || warnCount > 0) && (
@@ -5896,6 +6111,7 @@ export default function App() {
             onSetupInstallIds={(ids) => void runDepsInstall(ids)}
             onPackagesUpdated={applyPackagesBundle}
             onReloadPackages={reloadPackages}
+            onLspPackagesChanged={() => void restartAllLspServers(true)}
             onOpenFile={(p) => {
               setSettingsModalOpen(false);
               void openFile(p);

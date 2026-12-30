@@ -37,9 +37,11 @@ import {
   mcpListServers,
   mcpSaveAndSync,
   packagesCreateSampleIconPack,
+  packagesCreateSampleLsp,
   packagesCreateSampleTheme,
   packagesDelete,
   packagesImportIconPack,
+  packagesImportLsp,
   packagesImportTheme,
   packagesOpenDir,
   pickPackageFile,
@@ -312,6 +314,7 @@ interface SettingsModalProps {
   onSetupInstallIds?: (ids: string[]) => void;
   onPackagesUpdated?: (bundle: PackagesBundle) => void;
   onReloadPackages?: () => Promise<PackagesBundle | null>;
+  onLspPackagesChanged?: () => void;
   onOpenFile?: (absPath: string) => void;
   onChange: (next: IdeSettings) => void;
   onReset: () => void;
@@ -337,6 +340,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSetupInstallIds,
   onPackagesUpdated,
   onReloadPackages,
+  onLspPackagesChanged,
   onOpenFile,
   onChange,
   onReset,
@@ -704,7 +708,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleDeletePackage = async (kind: "theme" | "icon_pack", id: string, fileName?: string) => {
+  const handleImportLsp = async () => {
+    setPkgError(null);
+    setPkgMsg(null);
+    try {
+      const picked = await pickPackageFile("Chọn file cấu hình LSP (.json)", ["json"]);
+      if (!picked) return;
+      setPkgBusy(true);
+      const updated = await packagesImportLsp(picked);
+      onPackagesUpdated?.(updated);
+      onLspPackagesChanged?.();
+      setPkgMsg("Đã import cấu hình LSP thành công!");
+      onNotify?.("Đã import LSP mới");
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleCreateSampleLsp = async () => {
+    setPkgError(null);
+    setPkgMsg(null);
+    setPkgBusy(true);
+    try {
+      const filePath = await packagesCreateSampleLsp("typos-lsp");
+      await onReloadPackages?.();
+      onLspPackagesChanged?.();
+      setPkgMsg(
+        "Đã tạo mẫu typos-lsp.json! Cài binary bằng `brew install typos-lsp` (hoặc `cargo install typos-lsp`) là tự động gạch chân chính tả."
+      );
+      onNotify?.("Đã tạo cấu hình typos-lsp.json");
+      onOpenFile?.(filePath);
+    } catch (err) {
+      setPkgError(String(err));
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const handleDeletePackage = async (
+    kind: "theme" | "icon_pack" | "lsp",
+    id: string,
+    fileName?: string
+  ) => {
     if (!fileName) return;
     if (!window.confirm(`Xóa file package "${fileName}"?`)) return;
     setPkgError(null);
@@ -718,6 +765,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       if (kind === "icon_pack" && settings.iconPackId === id) {
         patch("iconPackId", DEFAULT_ICON_PACK_ID);
+      }
+      if (kind === "lsp") {
+        onLspPackagesChanged?.();
       }
       setPkgMsg(`Đã xóa ${fileName}`);
     } catch (err) {
@@ -1491,6 +1541,161 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     );
                   })}
                 </div>
+              </section>
+
+              <section className="settings-section">
+                <div className="pkg-section-head">
+                  <div className="settings-section-title" style={{ marginBottom: 0 }}>
+                    Custom LSP Servers ({packagesBundle?.lspConfigs?.length ?? 0})
+                  </div>
+                  <div className="pkg-toolbar-actions">
+                    <button
+                      type="button"
+                      className="mcp-btn secondary"
+                      disabled={pkgBusy}
+                      onClick={() => void handleCreateSampleLsp()}
+                    >
+                      <Sparkles size={12} />
+                      <span>Tạo mẫu typos-lsp</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mcp-btn primary"
+                      disabled={pkgBusy}
+                      onClick={() => void handleImportLsp()}
+                    >
+                      <Upload size={12} />
+                      <span>Import LSP (.json)</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="settings-desc" style={{ marginBottom: 8 }}>
+                  Thả file JSON vào <code>packages/lsp/*.json</code> (hoặc <code>.matchbox/lsp/</code> theo project)
+                  để chạy song song nhiều LSP trên cùng 1 file — vd <code>typos-lsp</code> (check chính tả),{" "}
+                  <code>cspell-lsp</code>, <code>pyright</code>, <code>rust-analyzer</code>, <code>gopls</code>.
+                </div>
+
+                {!packagesBundle?.lspConfigs?.length ? (
+                  <div className="mcp-empty">
+                    Chưa có custom LSP nào. Bấm <strong>Tạo mẫu typos-lsp</strong> để bật check chính tả qua JSON.
+                  </div>
+                ) : (
+                  <div className="mcp-server-list">
+                    {packagesBundle.lspConfigs.map((cfg) => {
+                      let displayName = cfg.fileName;
+                      let cmdSummary = "";
+                      let extSummary = "";
+                      let enabled = true;
+                      try {
+                        const parsed = JSON.parse(cfg.rawJson) as unknown;
+                        const entries: Array<{ id?: string; obj: Record<string, unknown> }> = [];
+                        if (Array.isArray(parsed)) {
+                          for (const item of parsed) {
+                            if (item && typeof item === "object" && !Array.isArray(item)) {
+                              entries.push({ obj: item as Record<string, unknown> });
+                            }
+                          }
+                        } else if (parsed && typeof parsed === "object") {
+                          const root = parsed as Record<string, unknown>;
+                          const mapContainer = (root.lspServers || root.servers) as
+                            | Record<string, unknown>
+                            | undefined;
+                          if (
+                            mapContainer &&
+                            typeof mapContainer === "object" &&
+                            !Array.isArray(mapContainer)
+                          ) {
+                            for (const [k, v] of Object.entries(mapContainer)) {
+                              if (v && typeof v === "object" && !Array.isArray(v)) {
+                                entries.push({ id: k, obj: v as Record<string, unknown> });
+                              }
+                            }
+                          } else {
+                            entries.push({ obj: root });
+                          }
+                        }
+                        if (entries.length === 1) {
+                          const { id: entryId, obj } = entries[0];
+                          if (typeof obj.name === "string" && obj.name.trim()) {
+                            displayName = obj.name.trim();
+                          } else if (entryId) {
+                            displayName = entryId;
+                          }
+                          if (typeof obj.command === "string") {
+                            const args = Array.isArray(obj.args)
+                              ? obj.args.filter((x): x is string => typeof x === "string")
+                              : [];
+                            cmdSummary = `${obj.command} ${args.join(" ")}`.trim();
+                          }
+                          if (Array.isArray(obj.extensions)) {
+                            extSummary = obj.extensions.join(", ");
+                          }
+                          if (obj.enabled === false) {
+                            enabled = false;
+                          }
+                        } else if (entries.length > 1) {
+                          displayName = `${cfg.fileName} (${entries.length} servers)`;
+                          const names = entries.map((e) => {
+                            if (typeof e.obj.name === "string" && e.obj.name.trim()) {
+                              return e.obj.name.trim();
+                            }
+                            if (typeof e.obj.id === "string" && e.obj.id.trim()) {
+                              return e.obj.id.trim();
+                            }
+                            if (e.id) return e.id;
+                            return typeof e.obj.command === "string" ? e.obj.command : "server";
+                          });
+                          cmdSummary = names.join(" · ");
+                          enabled = entries.some((e) => e.obj.enabled !== false);
+                        }
+                      } catch {
+                        // ignore parse preview error
+                      }
+                      return (
+                        <div
+                          key={cfg.fileName}
+                          className={`mcp-server-card ${enabled ? "" : "disabled"}`}
+                        >
+                          <div className="mcp-server-head">
+                            <div className="mcp-server-title-row">
+                              <span className="mcp-server-id">{displayName}</span>
+                              <span className="mcp-transport-pill">
+                                {enabled ? "LSP JSON" : "Tắt"}
+                              </span>
+                            </div>
+                            <div className="pkg-toolbar-actions">
+                              <button
+                                type="button"
+                                className="mcp-btn secondary"
+                                onClick={() => onOpenFile?.(cfg.path)}
+                                title="Mở file JSON để chỉnh sửa"
+                              >
+                                <Edit3 size={11} />
+                                <span>Sửa</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="mcp-btn danger"
+                                onClick={() =>
+                                  void handleDeletePackage("lsp", cfg.id, cfg.fileName)
+                                }
+                                title="Xóa cấu hình LSP này"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          </div>
+                          {(cmdSummary || extSummary) && (
+                            <div className="mcp-server-cmd" title={cfg.path}>
+                              {cmdSummary || cfg.fileName}
+                              {extSummary ? `  ·  ${extSummary}` : ""}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
             </div>
           )}

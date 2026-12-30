@@ -20,9 +20,11 @@ pub struct PackagesBundle {
     pub packages_dir: String,
     pub themes_dir: String,
     pub icons_dir: String,
+    pub lsp_dir: String,
     pub user_css_path: String,
     pub themes: Vec<CustomPackageFile>,
     pub icon_packs: Vec<CustomPackageFile>,
+    pub lsp_configs: Vec<CustomPackageFile>,
     pub user_css: String,
 }
 
@@ -115,13 +117,14 @@ pub fn settings_save_to_dir(dir: &Path, settings: Value) -> Result<String, Strin
     Ok(file_path.to_string_lossy().to_string())
 }
 
-fn ensure_packages_dirs() -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let root = packages_root_dir()?;
+pub fn ensure_packages_dirs_in(root: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let themes = root.join("themes");
     let icons = root.join("icons");
+    let lsp = root.join("lsp");
+    let skills = root.join("skills");
     let mcp = root.join("mcp");
     let plugins = root.join("plugins");
-    for d in [&themes, &icons, &mcp, &plugins] {
+    for d in [&themes, &icons, &lsp, &skills, &mcp, &plugins] {
         fs::create_dir_all(d)
             .map_err(|e| format!("Cannot create package dir {}: {}", d.display(), e))?;
     }
@@ -130,18 +133,25 @@ fn ensure_packages_dirs() -> Result<(PathBuf, PathBuf, PathBuf), String> {
         let guide = r#"# MatchBoxIDE Packages (Sublime-style Extensions)
 
 Drop JSON packages or plugin folders here — no IDE rebuild required!
-Editing and saving any file inside this folder auto-reloads Themes & Icon Packs live.
+Editing and saving any file inside this folder auto-reloads Themes, Icon Packs & Custom LSP configs live.
 
 ## Folder Structure
 - `themes/*.json` or `*.sublime-color-scheme` — Color themes (MatchBox JSON, VS Code Theme JSON, or Sublime Color Scheme).
 - `icons/*.json` — File & Folder Icon Packs (folder colors, filename/extension badges, inline SVGs).
+- `lsp/*.json` — Custom LSP servers & spellcheckers (e.g. `typos-lsp`, `cspell-lsp`, `pyright`, `rust-analyzer`, `gopls`).
+- `skills/<skill-name>/SKILL.md` — Reusable Agent Skills available via `/` in Agent Chat.
 - `mcp/*.json` — Drop-in MCP server configs (`{ "mcpServers": { ... } }` or single `{ "id", "command", "args", "env" }`). Open Settings -> MCP Servers -> Lưu & Đồng bộ to sync to Antigravity/Claude/Codex.
-- `plugins/<plugin-name>/` — Agent plugins (with `plugin.json` / `skills/` / `rules/` / `mcp.json`).
+- `plugins/<plugin-name>/` — Agent plugins (with `plugin.json` / `skills/` / `rules/` / `lsp.json` / `mcp.json`).
 - `user.css` — Optional custom CSS overrides for the IDE UI.
 "#;
         let _ = fs::write(&readme, guide.as_bytes());
     }
-    Ok((root, themes, icons))
+    Ok((root.to_path_buf(), themes, icons, lsp))
+}
+
+fn ensure_packages_dirs() -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+    let root = packages_root_dir()?;
+    ensure_packages_dirs_in(&root)
 }
 
 /// Strip JSONC `//` and `/* */` comments and trailing commas so VS Code themes &
@@ -314,8 +324,8 @@ pub fn read_package_dir(dir: &Path, allowed_exts: &[&str]) -> Vec<CustomPackageF
     items
 }
 
-fn load_bundle_sync() -> Result<PackagesBundle, String> {
-    let (root, themes_dir, icons_dir) = ensure_packages_dirs()?;
+pub fn load_bundle_from_root(root_path: &Path) -> Result<PackagesBundle, String> {
+    let (root, themes_dir, icons_dir, lsp_dir) = ensure_packages_dirs_in(root_path)?;
     let user_css_path = root.join("user.css");
     let user_css = if user_css_path.is_file() {
         fs::metadata(&user_css_path)
@@ -329,16 +339,24 @@ fn load_bundle_sync() -> Result<PackagesBundle, String> {
 
     let themes = read_package_dir(&themes_dir, &[".json", ".sublime-color-scheme"]);
     let icon_packs = read_package_dir(&icons_dir, &[".json"]);
+    let lsp_configs = read_package_dir(&lsp_dir, &[".json"]);
 
     Ok(PackagesBundle {
         packages_dir: root.to_string_lossy().to_string(),
         themes_dir: themes_dir.to_string_lossy().to_string(),
         icons_dir: icons_dir.to_string_lossy().to_string(),
+        lsp_dir: lsp_dir.to_string_lossy().to_string(),
         user_css_path: user_css_path.to_string_lossy().to_string(),
         themes,
         icon_packs,
+        lsp_configs,
         user_css,
     })
+}
+
+fn load_bundle_sync() -> Result<PackagesBundle, String> {
+    let root = packages_root_dir()?;
+    load_bundle_from_root(&root)
 }
 
 pub fn import_package_file(source_path: &str, target_dir: &Path, default_ext: &str) -> Result<String, String> {
@@ -380,7 +398,7 @@ pub async fn packages_list() -> Result<PackagesBundle, String> {
 #[tauri::command]
 pub async fn packages_import_theme(source_path: String) -> Result<PackagesBundle, String> {
     tokio::task::spawn_blocking(move || {
-        let (_, themes_dir, _) = ensure_packages_dirs()?;
+        let (_, themes_dir, _, _) = ensure_packages_dirs()?;
         let ext = if source_path.to_ascii_lowercase().ends_with(".sublime-color-scheme") {
             ".sublime-color-scheme"
         } else {
@@ -396,7 +414,7 @@ pub async fn packages_import_theme(source_path: String) -> Result<PackagesBundle
 #[tauri::command]
 pub async fn packages_import_icon_pack(source_path: String) -> Result<PackagesBundle, String> {
     tokio::task::spawn_blocking(move || {
-        let (_, _, icons_dir) = ensure_packages_dirs()?;
+        let (_, _, icons_dir, _) = ensure_packages_dirs()?;
         import_package_file(&source_path, &icons_dir, ".json")?;
         load_bundle_sync()
     })
@@ -405,9 +423,62 @@ pub async fn packages_import_icon_pack(source_path: String) -> Result<PackagesBu
 }
 
 #[tauri::command]
+pub async fn packages_import_lsp(source_path: String) -> Result<PackagesBundle, String> {
+    tokio::task::spawn_blocking(move || {
+        let (_, _, _, lsp_dir) = ensure_packages_dirs()?;
+        import_package_file(&source_path, &lsp_dir, ".json")?;
+        load_bundle_sync()
+    })
+    .await
+    .map_err(|e| format!("packages_import_lsp failed: {}", e))?
+}
+
+pub fn create_sample_lsp_in_dir(lsp_dir: &Path) -> Result<String, String> {
+    fs::create_dir_all(lsp_dir)
+        .map_err(|e| format!("Cannot create LSP dir {}: {}", lsp_dir.display(), e))?;
+    let dest = lsp_dir.join("typos-lsp.json");
+    if !dest.exists() {
+        let sample = r##"{
+  // Check chính tả realtime trên mọi file code & markdown (không gạch đỏ nhầm camelCase/snake_case).
+  // Cài binary 1 lần:
+  //   macOS:   brew install typos-lsp
+  //   Cargo:   cargo install typos-lsp
+  //   Windows: scoop install typos-lsp   (hoặc tải từ github.com/tekumara/typos-lsp/releases)
+  //
+  // Ví dụ cấu hình LSP khác (tạo thêm file .json tương tự trong thư mục lsp/):
+  //   Python: { "id": "pyright", "name": "Pyright", "command": "pyright-langserver", "args": ["--stdio"], "extensions": [".py"] }
+  //   Rust:   { "id": "rust-analyzer", "name": "rust-analyzer", "command": "rust-analyzer", "args": [], "extensions": [".rs"] }
+  //   Go:     { "id": "gopls", "name": "gopls", "command": "gopls", "args": [], "extensions": [".go"] }
+  "id": "typos-lsp",
+  "name": "Typos Spellcheck",
+  "command": "typos-lsp",
+  "args": [],
+  "extensions": ["*"],
+  "excludeExtensions": [".lock", ".svg", ".min.js", ".min.css", ".map"],
+  "enabled": true
+}
+"##;
+        fs::write(&dest, sample.as_bytes())
+            .map_err(|e| format!("Cannot create sample LSP config: {}", e))?;
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn packages_create_sample_lsp(preset: Option<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let (_, _, _, lsp_dir) = ensure_packages_dirs()?;
+        let _preset = preset.unwrap_or_else(|| "typos-lsp".to_string());
+        create_sample_lsp_in_dir(&lsp_dir)
+    })
+    .await
+    .map_err(|e| format!("packages_create_sample_lsp failed: {}", e))?
+}
+
+#[tauri::command]
 pub async fn packages_create_sample_theme() -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let (_, themes_dir, _) = ensure_packages_dirs()?;
+        let (_, themes_dir, _, _) = ensure_packages_dirs()?;
         let dest = themes_dir.join("catppuccin-mocha.json");
         if !dest.exists() {
             let sample = r##"{
@@ -479,7 +550,7 @@ pub async fn packages_create_sample_theme() -> Result<String, String> {
 #[tauri::command]
 pub async fn packages_create_sample_icon_pack() -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let (_, _, icons_dir) = ensure_packages_dirs()?;
+        let (_, _, icons_dir, _) = ensure_packages_dirs()?;
         let dest = icons_dir.join("sublime-custom-icons.json");
         if !dest.exists() {
             let sample = r##"{
@@ -515,28 +586,38 @@ pub async fn packages_create_sample_icon_pack() -> Result<String, String> {
     .map_err(|e| format!("packages_create_sample_icon_pack failed: {}", e))?
 }
 
+pub fn delete_package_in_root(
+    root: &Path,
+    kind: &str,
+    file_name: &str,
+) -> Result<PackagesBundle, String> {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return Err("Invalid package file name".to_string());
+    }
+    let (_, themes_dir, icons_dir, lsp_dir) = ensure_packages_dirs_in(root)?;
+    let base = match kind {
+        "theme" => themes_dir,
+        "icon_pack" => icons_dir,
+        "lsp" => lsp_dir,
+        _ => return Err("Invalid package kind".to_string()),
+    };
+    let target = base.join(file_name);
+    if target.is_file() {
+        fs::remove_file(&target)
+            .map_err(|e| format!("Cannot delete {}: {}", target.display(), e))?;
+    }
+    load_bundle_from_root(root)
+}
+
 #[tauri::command]
 pub async fn packages_delete(kind: String, file_name: String) -> Result<PackagesBundle, String> {
     tokio::task::spawn_blocking(move || {
-        if file_name.is_empty()
-            || file_name.contains('/')
-            || file_name.contains('\\')
-            || file_name.contains("..")
-        {
-            return Err("Invalid package file name".to_string());
-        }
-        let (_, themes_dir, icons_dir) = ensure_packages_dirs()?;
-        let base = match kind.as_str() {
-            "theme" => themes_dir,
-            "icon_pack" => icons_dir,
-            _ => return Err("Invalid package kind".to_string()),
-        };
-        let target = base.join(&file_name);
-        if target.is_file() {
-            fs::remove_file(&target)
-                .map_err(|e| format!("Cannot delete {}: {}", target.display(), e))?;
-        }
-        load_bundle_sync()
+        let root = packages_root_dir()?;
+        delete_package_in_root(&root, &kind, &file_name)
     })
     .await
     .map_err(|e| format!("packages_delete failed: {}", e))?
@@ -545,7 +626,7 @@ pub async fn packages_delete(kind: String, file_name: String) -> Result<Packages
 #[tauri::command]
 pub async fn packages_open_dir() -> Result<String, String> {
     let root = tokio::task::spawn_blocking(|| {
-        let (root, _, _) = ensure_packages_dirs()?;
+        let (root, _, _, _) = ensure_packages_dirs()?;
         Ok::<String, String>(root.to_string_lossy().to_string())
     })
     .await
