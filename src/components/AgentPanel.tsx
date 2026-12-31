@@ -844,14 +844,106 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     return found ? found.label : pathBasename(effectiveFocusedProject) || effectiveFocusedProject;
   }, [effectiveFocusedProject, projectOptions, workspaceDir]);
 
+  const applyThreadProjectSelection = (dir: string) => {
+    const oldSessionId = activeSessionIdRef.current;
+    if (!oldSessionId || isStreaming || isInitializing) return;
+    const curThread = threadsByIdRef.current[oldSessionId];
+    if (!curThread) return;
+
+    const isEmptyThread = curThread.messages.every((m) => m.role !== "user");
+    const nextSessionDir = dir || workspaceDir;
+    const shouldRebindCwd =
+      isEmptyThread &&
+      status === "ready" &&
+      Boolean(nextSessionDir) &&
+      nextSessionDir !== curThread.workspaceDir &&
+      !oldSessionId.startsWith("new-") &&
+      !oldSessionId.startsWith("clearing-");
+
+    if (!shouldRebindCwd) {
+      updateThread(oldSessionId, (t) => ({
+        ...t,
+        focusedProjectDir: dir,
+        focusDirty: true,
+      }));
+      return;
+    }
+
+    const ctxKey = activeContextKeyRef.current;
+    const targetProvider = providerRef.current;
+    const preferredModel =
+      curThread.modelId || defaultModelIdRef.current || getSavedModelId(targetProvider) || "";
+
+    updateThread(oldSessionId, (t) => ({
+      ...t,
+      workspaceDir: nextSessionDir,
+      focusedProjectDir: dir,
+      focusDirty: false,
+      isInitializing: true,
+    }));
+
+    void (async () => {
+      try {
+        const started = await acpStart(
+          nextSessionDir,
+          autoApprove,
+          targetProvider,
+          false,
+          preferredModel || null
+        );
+        if (activeContextKeyRef.current !== ctxKey) return;
+        const info =
+          started.sessionId !== oldSessionId && !threadsByIdRef.current[started.sessionId]
+            ? started
+            : await acpNewSession(nextSessionDir, preferredModel || null);
+        if (activeContextKeyRef.current !== ctxKey) return;
+
+        if (info.models.length > 0) setModels(info.models);
+        const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
+
+        if (oldSessionId !== info.sessionId) {
+          void acpCloseSession(oldSessionId).catch(() => {});
+        }
+
+        setThreadsById((prev) => {
+          const cur = prev[oldSessionId];
+          if (!cur) return prev;
+          const next = { ...prev };
+          delete next[oldSessionId];
+          next[info.sessionId] = {
+            ...cur,
+            sessionId: info.sessionId,
+            workspaceDir: nextSessionDir,
+            focusedProjectDir: dir,
+            focusDirty: false,
+            modelId: nextModel,
+            isInitializing: false,
+          };
+          return next;
+        });
+        setOpenThreadIds((prev) =>
+          prev.map((id) => (id === oldSessionId ? info.sessionId : id))
+        );
+        if (activeSessionIdRef.current === oldSessionId) {
+          setCurrentSessionId(info.sessionId);
+          activeSessionIdRef.current = info.sessionId;
+        }
+        migrateSessionDraft(oldSessionId, info.sessionId);
+      } catch {
+        updateThread(oldSessionId, (t) => ({
+          ...t,
+          workspaceDir: curThread.workspaceDir,
+          focusedProjectDir: dir,
+          focusDirty: true,
+          isInitializing: false,
+        }));
+      }
+    })();
+  };
+
   const handleSelectThreadProject = (dir: string) => {
     setProjectMenuOpen(false);
-    if (!currentSessionId || isStreaming || isInitializing) return;
-    updateThread(currentSessionId, (t) => ({
-      ...t,
-      focusedProjectDir: dir,
-      focusDirty: true,
-    }));
+    applyThreadProjectSelection(dir);
   };
 
   const handleBrowseThreadProject = async () => {
@@ -861,13 +953,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       const picked = await pickWorkspaceFolder(effectiveFocusedProject || workspaceDir || undefined);
       if (!picked) return;
       setCustomProjectDirs((prev) => (prev.includes(picked) ? prev : [...prev, picked]));
-      if (currentSessionId) {
-        updateThread(currentSessionId, (t) => ({
-          ...t,
-          focusedProjectDir: picked,
-          focusDirty: true,
-        }));
-      }
+      applyThreadProjectSelection(picked);
     } catch {
       // ignore cancelled dialog
     }
@@ -1258,12 +1344,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       setIsAuthenticated(info.authenticated);
       setStatus("ready");
 
+      const initFocusDir = openProjectsRef.current.includes(dir)
+        ? dir
+        : activeProjectDirRef.current || openProjectsRef.current[0] || undefined;
       const initThread = createEmptyThread(
         info.sessionId,
         initModelId,
         "New thread",
         `${info.agentName} ${info.agentVersion} • ${pathBasename(dir)}`.trim(),
-        dir
+        dir,
+        initFocusDir
       );
       initThread.usage = {
         used: 0,
@@ -1299,7 +1389,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       const list = await fetchSessions(dir, ctxKey);
       if (activeContextKeyRef.current !== ctxKey) return;
       // Auto-restore the user's last active thread if WebView reloaded or reconnected
-      const savedSid = getSavedThreadId(dir, targetProvider);
+      const savedSid =
+        getSavedThreadId(dir, targetProvider) ||
+        (workspaceDir && workspaceDir !== dir
+          ? getSavedThreadId(workspaceDir, targetProvider)
+          : null);
       if (savedSid && savedSid !== info.sessionId) {
         const match = list.find((s) => s.sessionId === savedSid);
         if (match && providerRef.current === targetProvider) {
@@ -1343,10 +1437,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     const activeThreadDir = activeSessionIdRef.current
       ? threadsByIdRef.current[activeSessionIdRef.current]?.workspaceDir
       : "";
+    const preferredProjectDir =
+      activeProjectDirRef.current || openProjectsRef.current[0] || "";
     const targetDir =
       isReconnect || isApproveChanged
-        ? activeThreadDir || workspaceDir
-        : workspaceDir || activeThreadDir;
+        ? activeThreadDir || preferredProjectDir || workspaceDir
+        : preferredProjectDir || workspaceDir || activeThreadDir;
     void connectAcp(targetDir, provider, isReconnect || isApproveChanged);
   }, [workspaceDir, reconnectTrigger, provider, autoApprove]);
 
