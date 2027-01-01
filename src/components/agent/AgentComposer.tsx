@@ -75,7 +75,6 @@ interface AgentComposerProps {
   effectiveFocusedProject: string;
   effectiveFocusedProjectLabel: string;
   onSelectThreadProject: (dir: string) => void;
-  onBrowseThreadProject: () => void;
   modelMenuRef: React.RefObject<HTMLDivElement | null>;
   modelMenuOpen: boolean;
   setModelMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -130,7 +129,6 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   effectiveFocusedProject,
   effectiveFocusedProjectLabel,
   onSelectThreadProject,
-  onBrowseThreadProject,
   modelMenuRef,
   modelMenuOpen,
   setModelMenuOpen,
@@ -454,17 +452,6 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                         </button>
                       );
                     })}
-                    <div className="project-popover-sep" />
-                    <button
-                      type="button"
-                      className="model-option project-browse-opt"
-                      onClick={onBrowseThreadProject}
-                    >
-                      <span className="model-option-left">
-                        <FolderOpen size={12} className="accent-icon" />
-                        <span className="model-option-name">Chọn thư mục khác...</span>
-                      </span>
-                    </button>
                   </div>
                 </div>
               )}
@@ -618,7 +605,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     : "Send"
               }
             >
-              {isInitializing ? <LogoLoading size={13} /> : <ArrowUp size={14} />}
+              {isInitializing ? <LogoLoading size={16} /> : <ArrowUp size={14} />}
             </button>
           </div>
         </div>

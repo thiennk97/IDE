@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, FileCode2, X } from "lucide-react";
+import { parseUnifiedDiff } from "../lib/diffUtils";
 
 interface DiffViewerProps {
   relPath: string;
@@ -14,7 +15,7 @@ interface DiffViewerProps {
 }
 
 const MAX_DIFF_LINES = 20000;
-const DIFF_LINE_HEIGHT = 20;
+const DIFF_LINE_HEIGHT = 21;
 const DIFF_OVERSCAN = 30;
 
 export const DiffViewer: React.FC<DiffViewerProps> = ({
@@ -34,27 +35,19 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
 
-  const { lines, totalLines, truncated } = useMemo(() => {
-    if (!diffText) {
-      return { lines: [] as string[], totalLines: 0, truncated: false };
-    }
-    const all = diffText.split("\n");
-    if (all.length > MAX_DIFF_LINES) {
-      return {
-        lines: all.slice(0, MAX_DIFF_LINES),
-        totalLines: all.length,
-        truncated: true,
-      };
-    }
-    return { lines: all, totalLines: all.length, truncated: false };
-  }, [diffText]);
+  const { rows, addedCount, removedCount, totalLines, truncated } = useMemo(
+    () => parseUnifiedDiff(diffText, MAX_DIFF_LINES),
+    [diffText]
+  );
 
+  // Reset both vertical and horizontal scroll when switching to a different diff target.
   useEffect(() => {
     setScrollTop(0);
     if (bodyRef.current) {
       bodyRef.current.scrollTop = 0;
+      bodyRef.current.scrollLeft = 0;
     }
-  }, [diffText, relPath]);
+  }, [relPath, staged, commitHash]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -90,9 +83,9 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
 
   const startIdx = Math.max(0, Math.floor(scrollTop / DIFF_LINE_HEIGHT) - DIFF_OVERSCAN);
   const visibleCount = Math.ceil(viewportHeight / DIFF_LINE_HEIGHT) + DIFF_OVERSCAN * 2;
-  const endIdx = Math.min(lines.length, startIdx + visibleCount);
+  const endIdx = Math.min(rows.length, startIdx + visibleCount);
   const topPad = startIdx * DIFF_LINE_HEIGHT;
-  const bottomPad = Math.max(0, (lines.length - endIdx) * DIFF_LINE_HEIGHT);
+  const bottomPad = Math.max(0, (rows.length - endIdx) * DIFF_LINE_HEIGHT);
 
   return (
     <div className="diff-viewer">
@@ -101,7 +94,15 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
           <span className={`diff-pill ${commitHash ? "commit" : staged ? "staged" : "working"}`}>
             {badgeLabel || (staged ? "STAGED DIFF" : "WORKING DIFF")}
           </span>
-          <span className="diff-path">{relPath}</span>
+          <span className="diff-path" title={relPath}>
+            {relPath}
+          </span>
+          {(addedCount > 0 || removedCount > 0) && (
+            <span className="diff-stats" aria-label={`+${addedCount} -${removedCount}`}>
+              <span className="diff-stats-add">+{addedCount}</span>
+              <span className="diff-stats-del">-{removedCount}</span>
+            </span>
+          )}
           {subtitle && (
             <span className="diff-subtitle" title={subtitle}>
               {subtitle}
@@ -148,18 +149,17 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
       )}
 
       <div ref={bodyRef} className="diff-body" onScroll={handleScroll}>
-        {lines.length === 0 ? (
-          <div className="tree-muted">No diff output for this file.</div>
+        {rows.length === 0 ? (
+          <div className="tree-muted" style={{ padding: "12px 16px" }}>
+            No diff output for this file.
+          </div>
         ) : (
-          <>
+          <div className="diff-lines-inner">
             {topPad > 0 && <div style={{ height: topPad }} aria-hidden="true" />}
-            {lines.slice(startIdx, endIdx).map((line, offset) => {
+            {rows.slice(startIdx, endIdx).map((row, offset) => {
               const i = startIdx + offset;
-              let cls = "diff-line";
-              if (line.startsWith("+++") || line.startsWith("---")) cls += " meta";
-              else if (line.startsWith("@@")) cls += " hunk";
-              else if (line.startsWith("+")) cls += " add";
-              else if (line.startsWith("-")) cls += " del";
+              const cls =
+                row.kind === "context" ? "diff-line" : `diff-line ${row.kind}`;
               return (
                 <div
                   key={i}
@@ -167,16 +167,25 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
                   style={{
                     height: DIFF_LINE_HEIGHT,
                     lineHeight: `${DIFF_LINE_HEIGHT}px`,
-                    marginTop: 0,
                   }}
                 >
-                  <span className="diff-line-no">{i + 1}</span>
-                  <span className="diff-line-text">{line || " "}</span>
+                  <span className="diff-gutter" aria-hidden="true">
+                    <span className="diff-line-no old">
+                      {row.oldLineNo ?? ""}
+                    </span>
+                    <span className="diff-line-no new">
+                      {row.newLineNo ?? ""}
+                    </span>
+                    <span className="diff-sign">
+                      {row.kind === "hunk" ? "⋯" : row.sign}
+                    </span>
+                  </span>
+                  <span className="diff-line-text">{row.text || " "}</span>
                 </div>
               );
             })}
             {bottomPad > 0 && <div style={{ height: bottomPad }} aria-hidden="true" />}
-          </>
+          </div>
         )}
       </div>
     </div>

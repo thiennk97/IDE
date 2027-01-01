@@ -1,5 +1,206 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingContextReuse {
+    ReuseSession,
+    CreateNewSession,
+    RestartContext,
+}
+
+/// Decides how `acp_start` should handle an already-registered context for `(provider, workspace)`:
+/// - Live context with a non-empty `session_id` -> return it as-is.
+/// - Live context whose `session_id` was cleared (e.g. `acp_close_session` during project switch) ->
+///   keep the live process/spare worker and allocate a fresh session via `acp_new_session` instead of
+///   ever returning `session_id: ""` to the frontend.
+/// - Dead context or `auto_approve` mismatch -> restart the context.
+pub fn decide_existing_context_reuse(
+    child_alive: bool,
+    auto_approve_matches: bool,
+    session_id: &str,
+) -> ExistingContextReuse {
+    if !child_alive || !auto_approve_matches {
+        return ExistingContextReuse::RestartContext;
+    }
+    if session_id.trim().is_empty() {
+        return ExistingContextReuse::CreateNewSession;
+    }
+    ExistingContextReuse::ReuseSession
+}
+
+/// Decides the context's next "primary" `session_id` after `closing_sid` is closed.
+/// - `None` -> the closed session was not the primary; leave `proc.session_id` untouched.
+/// - `Some(sid)` -> hand the primary over to another live session still owned by the same context
+///   (deterministic: smallest id), or `Some("")` when none remain.
+///
+/// Without this hand-over, closing the primary tab while sibling tabs are still open makes the next
+/// `acp_start` (provider/project switch back) allocate an orphan session whose id is not in the cached
+/// view, which the frontend misreads as a backend respawn and wipes every open thread tab.
+pub fn next_primary_session_after_close(
+    current_primary: &str,
+    closing_sid: &str,
+    live_owned_sids: &[String],
+) -> Option<String> {
+    if current_primary != closing_sid {
+        return None;
+    }
+    let mut candidates: Vec<&String> = live_owned_sids
+        .iter()
+        .filter(|s| s.as_str() != closing_sid && !s.trim().is_empty())
+        .collect();
+    candidates.sort();
+    Some(candidates.first().map(|s| (*s).clone()).unwrap_or_default())
+}
+
+pub fn validate_non_empty_session_id(session_id: &str) -> Result<(), String> {
+    if session_id.trim().is_empty() {
+        return Err("Agent returned an empty session ID".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewSessionRoute {
+    /// A live context exists for `(provider, workspace)`: allocate a session on it.
+    UseLiveContext,
+    /// Context missing or dead: (re)start it; its fresh primary session is the new session.
+    StartContext,
+}
+
+/// `context_liveness`: `None` = no context registered, `Some(alive)` otherwise.
+pub fn decide_new_session_route(
+    context_liveness: Option<bool>,
+    auto_approve_matches: bool,
+) -> NewSessionRoute {
+    if context_liveness == Some(true) && auto_approve_matches {
+        NewSessionRoute::UseLiveContext
+    } else {
+        NewSessionRoute::StartContext
+    }
+}
+
+/// After session allocation fails on a context, only restart it when its process is really gone.
+/// A live context (auth error, rate limit, bad cwd...) must surface the error instead of being
+/// killed together with every background thread and the pre-warmed spare worker.
+pub fn should_restart_after_session_alloc_failure(context_liveness: Option<bool>) -> bool {
+    context_liveness != Some(true)
+}
+
+/// The session replaced by a new one (Cmd+K clear, project re-bind) that must be fully closed once
+/// the new session exists — regardless of which `(provider, workspace)` context owns it.
+pub fn replaced_session_to_close(reuse_sid: Option<&str>, new_sid: &str) -> Option<String> {
+    let old = reuse_sid?.trim();
+    if old.is_empty() || old == new_sid {
+        return None;
+    }
+    Some(old.to_string())
+}
+
+/// Picks the context for provider-scoped commands (list/load). With an explicit provider it never
+/// falls back to another provider's context, so a stale `acp_start` that flipped the global active
+/// provider cannot redirect the call.
+pub fn pick_scoped_context_key(
+    explicit_provider: Option<AgentProvider>,
+    active_provider: AgentProvider,
+    workspace_dir: Option<&str>,
+    active_key: Option<&str>,
+    contexts: &[(String, AgentProvider)],
+) -> Option<String> {
+    let prov = explicit_provider.unwrap_or(active_provider);
+    let has = |k: &str| contexts.iter().any(|(ck, _)| ck == k);
+    if let Some(ws) = workspace_dir.filter(|s| !s.trim().is_empty()) {
+        let ws_key = make_context_key(prov, ws);
+        if has(&ws_key) {
+            return Some(ws_key);
+        }
+    }
+    let Some(_) = explicit_provider else {
+        return active_key.filter(|k| has(k)).map(|k| k.to_string());
+    };
+    if let Some(k) = active_key.filter(|k| contexts.iter().any(|(ck, p)| ck == k && *p == prov)) {
+        return Some(k.to_string());
+    }
+    let mut keys: Vec<&String> = contexts
+        .iter()
+        .filter(|(_, p)| *p == prov)
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort();
+    keys.first().map(|k| (*k).clone())
+}
+
+async fn resolve_scoped_context_key(
+    state: &AcpState,
+    explicit_provider: Option<AgentProvider>,
+    workspace_dir: Option<&str>,
+) -> Option<String> {
+    let active_provider = *state.active_provider.lock().await;
+    let active_key = state.active_key.lock().await.clone();
+    let contexts: Vec<(String, AgentProvider)> = {
+        let map = state.contexts.lock().await;
+        map.iter().map(|(k, p)| (k.clone(), p.provider)).collect()
+    };
+    pick_scoped_context_key(
+        explicit_provider,
+        active_provider,
+        workspace_dir,
+        active_key.as_deref(),
+        &contexts,
+    )
+}
+
+fn parse_explicit_provider(provider: Option<String>) -> Option<AgentProvider> {
+    provider
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| AgentProvider::parse(Some(p)))
+}
+
+async fn proc_child_alive(existing: &mut AcpProcess) -> bool {
+    match existing.provider {
+        AgentProvider::Antigravity => {
+            let workers_alive = {
+                let wmap = existing.agy_workers.lock().await;
+                wmap.values().any(|w| !w.closed.load(Ordering::SeqCst))
+            };
+            let ctrl_alive = {
+                let cguard = existing.agy_control_worker.lock().await;
+                cguard
+                    .as_ref()
+                    .map(|w| !w.closed.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+            };
+            workers_alive || ctrl_alive
+        }
+        AgentProvider::Codex => match existing.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        },
+        AgentProvider::Claude => true,
+    }
+}
+
+/// `None` = no context registered for `key`, `Some(alive)` otherwise.
+async fn context_liveness(state: &AcpState, key: &str) -> Option<bool> {
+    let mut map = state.contexts.lock().await;
+    let proc = map.get_mut(key)?;
+    Some(proc_child_alive(proc).await)
+}
+
+async fn context_liveness_and_approve(
+    state: &AcpState,
+    key: &str,
+    requested_approve: Option<bool>,
+) -> (Option<bool>, bool) {
+    let mut map = state.contexts.lock().await;
+    let Some(proc) = map.get_mut(key) else {
+        return (None, true);
+    };
+    let approve_matches = requested_approve
+        .map(|req| proc.auto_approve == req)
+        .unwrap_or(true);
+    let alive = proc_child_alive(proc).await;
+    (Some(alive), approve_matches)
+}
+
 #[tauri::command]
 pub async fn acp_start(
     app: AppHandle,
@@ -11,71 +212,112 @@ pub async fn acp_start(
     preferred_model_id: Option<String>,
 ) -> Result<AcpSessionInfo, String> {
     let target_provider = AgentProvider::parse(provider);
-    let approve = auto_approve.unwrap_or(true);
     let key = make_context_key(target_provider, &workspace_dir);
-    let force = force_restart.unwrap_or(false);
-    let normalized_pref = preferred_model_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
     {
         let mut prov_guard = state.active_provider.lock().await;
         *prov_guard = target_provider;
         let mut key_guard = state.active_key.lock().await;
-        *key_guard = Some(key.clone());
+        *key_guard = Some(key);
     }
+    let (info, _) = start_context(
+        app,
+        &state,
+        target_provider,
+        workspace_dir,
+        auto_approve.unwrap_or(true),
+        force_restart.unwrap_or(false),
+        preferred_model_id,
+    )
+    .await?;
+    Ok(info)
+}
+
+/// Ensures a live context for `(provider, workspace)` WITHOUT touching the global active
+/// provider/key. Returns `(info, reused_existing_primary)`: `true` means `info.session_id` is the
+/// context's existing primary session (possibly already open in a tab), `false` means it is fresh.
+async fn start_context(
+    app: AppHandle,
+    state: &AcpState,
+    target_provider: AgentProvider,
+    workspace_dir: String,
+    approve: bool,
+    force: bool,
+    preferred_model_id: Option<String>,
+) -> Result<(AcpSessionInfo, bool), String> {
+    let key = make_context_key(target_provider, &workspace_dir);
+    let normalized_pref = preferred_model_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     // Reuse existing live context for this (provider, workspace) so switching projects/providers
     // never interrupts background streaming threads in other contexts!
     if !force {
+        let mut needs_new_session = false;
         let existing_info = {
             let mut map = state.contexts.lock().await;
             if let Some(existing) = map.get_mut(&key) {
-                let child_alive = match existing.provider {
-                    AgentProvider::Antigravity => {
-                        let workers_alive = {
-                            let wmap = existing.agy_workers.lock().await;
-                            wmap.values().any(|w| !w.closed.load(Ordering::SeqCst))
-                        };
-                        let ctrl_alive = {
-                            let cguard = existing.agy_control_worker.lock().await;
-                            cguard
-                                .as_ref()
-                                .map(|w| !w.closed.load(Ordering::SeqCst))
-                                .unwrap_or(false)
-                        };
-                        workers_alive || ctrl_alive
-                    }
-                    AgentProvider::Codex => match existing.child.as_mut() {
-                        Some(c) => matches!(c.try_wait(), Ok(None)),
-                        None => false,
-                    },
-                    AgentProvider::Claude => true,
-                };
-                if child_alive && existing.auto_approve == approve {
-                    if let Some(ref pref) = normalized_pref {
-                        if is_model_available(&existing.models, pref) {
-                            existing.default_model_id = pref.clone();
+                let child_alive = proc_child_alive(existing).await;
+                match decide_existing_context_reuse(
+                    child_alive,
+                    existing.auto_approve == approve,
+                    &existing.session_id,
+                ) {
+                    ExistingContextReuse::ReuseSession => {
+                        if let Some(ref pref) = normalized_pref {
+                            if is_model_available(&existing.models, pref) {
+                                existing.default_model_id = pref.clone();
+                            }
                         }
+                        let mut info = existing.to_session_info();
+                        let active_thread_model = {
+                            let tmap = existing.thread_models.lock().await;
+                            tmap.get(&existing.session_id).cloned()
+                        };
+                        if let Some(m) = active_thread_model.filter(|s| !s.is_empty()) {
+                            info.current_model_id = m;
+                        }
+                        Some(info)
                     }
-                    let mut info = existing.to_session_info();
-                    let active_thread_model = {
-                        let tmap = existing.thread_models.lock().await;
-                        tmap.get(&existing.session_id).cloned()
-                    };
-                    if let Some(m) = active_thread_model.filter(|s| !s.is_empty()) {
-                        info.current_model_id = m;
+                    ExistingContextReuse::CreateNewSession => {
+                        if let Some(ref pref) = normalized_pref {
+                            if is_model_available(&existing.models, pref) {
+                                existing.default_model_id = pref.clone();
+                            }
+                        }
+                        needs_new_session = true;
+                        None
                     }
-                    Some(info)
-                } else {
-                    None
+                    ExistingContextReuse::RestartContext => None,
                 }
             } else {
                 None
             }
         };
         if let Some(info) = existing_info {
-            return Ok(info);
+            return Ok((info, true));
+        }
+        if needs_new_session {
+            match acp_new_session_for_key(
+                app.clone(),
+                state,
+                Some(key.clone()),
+                workspace_dir.clone(),
+                normalized_pref.clone(),
+                None,
+            )
+            .await
+            {
+                Ok(info) => return Ok((info, false)),
+                Err(e) => {
+                    // Restart only when the process died between the liveness check and
+                    // session/new; a live context surfaces the real error instead.
+                    if !should_restart_after_session_alloc_failure(
+                        context_liveness(state, &key).await,
+                    ) {
+                        return Err(e);
+                    }
+                }
+            }
         }
     }
 
@@ -164,13 +406,111 @@ pub async fn acp_start(
         old.shutdown_async().await;
     }
 
-    Ok(info)
+    Ok((info, false))
 }
 
+/// Allocates a new session. With an explicit `provider` (what the frontend always sends) the
+/// `(provider, workspace)` context is targeted directly — started on demand, never resolved through
+/// the global active provider — and `reuse_session_id` is fully closed once the new session exists,
+/// even when it belongs to another project's context.
 #[tauri::command]
 pub async fn acp_new_session(
     app: AppHandle,
     state: State<'_, AcpState>,
+    workspace_dir: String,
+    model_id: Option<String>,
+    reuse_session_id: Option<String>,
+    provider: Option<String>,
+    auto_approve: Option<bool>,
+) -> Result<AcpSessionInfo, String> {
+    match parse_explicit_provider(provider) {
+        Some(prov) => {
+            new_session_for_provider(
+                app,
+                &state,
+                prov,
+                workspace_dir,
+                model_id,
+                reuse_session_id,
+                auto_approve,
+            )
+            .await
+        }
+        None => {
+            acp_new_session_for_key(app, &state, None, workspace_dir, model_id, reuse_session_id)
+                .await
+        }
+    }
+}
+
+async fn new_session_for_provider(
+    app: AppHandle,
+    state: &AcpState,
+    provider: AgentProvider,
+    workspace_dir: String,
+    model_id: Option<String>,
+    reuse_session_id: Option<String>,
+    requested_approve: Option<bool>,
+) -> Result<AcpSessionInfo, String> {
+    let key = make_context_key(provider, &workspace_dir);
+    let (liveness, approve_matches) =
+        context_liveness_and_approve(state, &key, requested_approve).await;
+    if decide_new_session_route(liveness, approve_matches) == NewSessionRoute::UseLiveContext {
+        match acp_new_session_for_key(
+            app.clone(),
+            state,
+            Some(key.clone()),
+            workspace_dir.clone(),
+            model_id.clone(),
+            reuse_session_id.clone(),
+        )
+        .await
+        {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                if !should_restart_after_session_alloc_failure(context_liveness(state, &key).await)
+                {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    let (started, reused_primary) = start_context(
+        app.clone(),
+        state,
+        provider,
+        workspace_dir.clone(),
+        requested_approve.unwrap_or(true),
+        false,
+        model_id.clone(),
+    )
+    .await?;
+    if reused_primary {
+        // Another call brought the context up concurrently: its primary may already be open in a
+        // tab, so allocate a distinct session instead of handing the same one out twice.
+        return acp_new_session_for_key(
+            app,
+            state,
+            Some(key),
+            workspace_dir,
+            model_id,
+            reuse_session_id,
+        )
+        .await;
+    }
+    validate_non_empty_session_id(&started.session_id)?;
+    if let Some(old_sid) = replaced_session_to_close(reuse_session_id.as_deref(), &started.session_id)
+    {
+        let _ = close_session_inner(app, state, old_sid).await;
+    }
+    Ok(started)
+}
+
+async fn acp_new_session_for_key(
+    app: AppHandle,
+    state: &AcpState,
+    target_key: Option<String>,
     workspace_dir: String,
     model_id: Option<String>,
     reuse_session_id: Option<String>,
@@ -193,15 +533,20 @@ pub async fn acp_new_session(
         agy_workers,
         agy_control_worker,
     ) = {
-        let active_prov = *state.active_provider.lock().await;
-        let ws_key = make_context_key(active_prov, &workspace_dir);
-        let fallback_key = state.resolve_key(None).await;
-        let map = state.contexts.lock().await;
-        let key = if map.contains_key(&ws_key) {
-            ws_key
+        let key = if let Some(explicit_key) = target_key {
+            explicit_key
         } else {
-            fallback_key.ok_or("Agent not started")?
+            let active_prov = *state.active_provider.lock().await;
+            let ws_key = make_context_key(active_prov, &workspace_dir);
+            let fallback_key = state.resolve_key(None).await;
+            let map = state.contexts.lock().await;
+            if map.contains_key(&ws_key) {
+                ws_key
+            } else {
+                fallback_key.ok_or("Agent not started")?
+            }
         };
+        let map = state.contexts.lock().await;
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
             key,
@@ -238,7 +583,7 @@ pub async fn acp_new_session(
             // Fast path 1 (Clear Chat): reuse the idle worker of the cleared session.
             // Fast path 2 (New Parallel Thread): take the pre-warmed spare worker from agy_control_worker (~15ms vs ~1500ms cold spawn).
             let mut took_spare = false;
-            let recycled_worker = if let Some(ref old_sid) = reuse_sid {
+            let mut recycled_worker = if let Some(ref old_sid) = reuse_sid {
                 let mut map = agy_workers.lock().await;
                 if map
                     .get(old_sid)
@@ -256,6 +601,11 @@ pub async fn acp_new_session(
                     None
                 }
             } else {
+                None
+            };
+            // Old session not recyclable (streaming, other project/context, gone): fall back to the
+            // pre-warmed spare instead of paying a cold spawn.
+            if recycled_worker.is_none() {
                 let mut ctrl = agy_control_worker.lock().await;
                 if ctrl
                     .as_ref()
@@ -263,11 +613,9 @@ pub async fn acp_new_session(
                     .unwrap_or(false)
                 {
                     took_spare = true;
-                    ctrl.take()
-                } else {
-                    None
+                    recycled_worker = ctrl.take();
                 }
-            };
+            }
 
             let (worker, w_name, w_ver, sess_res) = if let Some(w) = recycled_worker {
                 match w
@@ -455,23 +803,7 @@ pub async fn acp_new_session(
         }
     };
 
-    if let Some(ref old_sid) = reuse_sid {
-        if old_sid != &info.session_id {
-            state.perm_gate.cancel_for_session(old_sid).await;
-            state.perm_gate.clear_session_approval(old_sid).await;
-            let mut map = thread_models.lock().await;
-            map.remove(old_sid);
-            if provider == AgentProvider::Claude {
-                let contexts_map = state.contexts.lock().await;
-                if let Some(proc) = contexts_map.get(&ctx_key) {
-                    let mut started = proc.claude_started_sessions.lock().await;
-                    started.remove(old_sid);
-                }
-            }
-            let mut owners = state.session_owners.lock().await;
-            owners.remove(old_sid);
-        }
-    }
+    validate_non_empty_session_id(&info.session_id)?;
 
     state.register_session(&info.session_id, &ctx_key).await;
     {
@@ -487,6 +819,13 @@ pub async fn acp_new_session(
         }
     }
 
+    // Fully close the replaced session (worker, perms, thread model, Claude pid, owner, primary
+    // hand-over) in whichever context owns it — it must never linger as an orphan worker or as a
+    // stale primary that a later acp_start would hand out as a "new" thread.
+    if let Some(old_sid) = replaced_session_to_close(reuse_sid.as_deref(), &info.session_id) {
+        let _ = close_session_inner(app, state, old_sid).await;
+    }
+
     Ok(info)
 }
 
@@ -497,21 +836,16 @@ pub async fn acp_list_sessions(
     workspace_dir: Option<String>,
     open_projects: Option<Vec<String>>,
     include_all: Option<bool>,
+    provider: Option<String>,
 ) -> Result<Vec<AcpSessionSummary>, String> {
     let projects_list = open_projects.unwrap_or_default();
     let show_all = include_all.unwrap_or(false);
+    let explicit_provider = parse_explicit_provider(provider);
+    let scoped_key =
+        resolve_scoped_context_key(&state, explicit_provider, workspace_dir.as_deref()).await;
     let (provider, stdin, pending, id, default_ws, auto_approve, agy_workers, agy_control_worker) = {
-        let active_prov = *state.active_provider.lock().await;
-        let ws_key = workspace_dir
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|ws| make_context_key(active_prov, ws));
-        let fallback_key = state.resolve_key(None).await;
         let map = state.contexts.lock().await;
-        let key = match ws_key {
-            Some(ref k) if map.contains_key(k) => k.clone(),
-            _ => fallback_key.ok_or("Agent not started")?,
-        };
+        let key = scoped_key.ok_or("Agent not started")?;
         let proc = map.get(&key).ok_or("Agent not started")?;
         (
             proc.provider,
@@ -696,7 +1030,15 @@ pub async fn acp_load_session(
     workspace_dir: String,
     session_id: String,
     preferred_model_id: Option<String>,
+    provider: Option<String>,
 ) -> Result<AcpSessionInfo, String> {
+    let explicit_provider = parse_explicit_provider(provider);
+    let owner_key = {
+        let owners = state.session_owners.lock().await;
+        owners.get(&session_id).cloned()
+    };
+    let scoped_key =
+        resolve_scoped_context_key(&state, explicit_provider, Some(workspace_dir.as_str())).await;
     let (
         ctx_key,
         provider,
@@ -715,16 +1057,10 @@ pub async fn acp_load_session(
         claude_started_sessions,
         agy_workers,
     ) = {
-        let active_prov = *state.active_provider.lock().await;
-        let owner_key = state.resolve_key(Some(&session_id)).await;
-        let ws_key = make_context_key(active_prov, &workspace_dir);
-        let fallback_key = state.resolve_key(None).await;
         let map = state.contexts.lock().await;
         let key = if let Some(k) = owner_key.filter(|k| map.contains_key(k)) {
             k
-        } else if map.contains_key(&ws_key) {
-            ws_key
-        } else if let Some(k) = fallback_key.filter(|k| map.contains_key(k)) {
+        } else if let Some(k) = scoped_key.filter(|k| map.contains_key(k)) {
             k
         } else {
             return Err("Agent not started".to_string());
@@ -1179,6 +1515,14 @@ pub async fn acp_close_session(
     state: State<'_, AcpState>,
     session_id: String,
 ) -> Result<(), String> {
+    close_session_inner(app, &state, session_id).await
+}
+
+async fn close_session_inner(
+    app: AppHandle,
+    state: &AcpState,
+    session_id: String,
+) -> Result<(), String> {
     state.perm_gate.cancel_for_session(&session_id).await;
     state.perm_gate.clear_session_approval(&session_id).await;
     let (
@@ -1194,12 +1538,37 @@ pub async fn acp_close_session(
         let Some(key) = state.resolve_key(Some(&session_id)).await else {
             return Ok(());
         };
+        let owned_sids: Vec<String> = {
+            let owners = state.session_owners.lock().await;
+            owners
+                .iter()
+                .filter(|(sid, owner)| owner.as_str() == key && sid.as_str() != session_id)
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
         let mut map = state.contexts.lock().await;
         let Some(proc) = map.get_mut(&key) else {
             return Ok(());
         };
         if proc.session_id == session_id {
-            proc.session_id.clear();
+            let live_owned: Vec<String> = if proc.provider == AgentProvider::Antigravity {
+                let wmap = proc.agy_workers.lock().await;
+                owned_sids
+                    .into_iter()
+                    .filter(|sid| {
+                        wmap.get(sid)
+                            .map(|w| !w.closed.load(Ordering::SeqCst))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            } else {
+                owned_sids
+            };
+            if let Some(next_primary) =
+                next_primary_session_after_close(&proc.session_id, &session_id, &live_owned)
+            {
+                proc.session_id = next_primary;
+            }
         }
         (
             proc.provider,

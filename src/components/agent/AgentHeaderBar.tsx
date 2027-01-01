@@ -1,21 +1,20 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
   Clock,
   Eraser,
+  FolderOpen,
   History,
   MessageSquare,
   Plus,
   RefreshCw,
   Search,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
   Terminal,
 } from "lucide-react";
 import type { AcpSessionSummary, AgentProvider } from "../../lib/tauri";
-import { MOD_SYMBOL, pathBasename } from "../../lib/pathUtils";
+import { isSamePath, MOD_SYMBOL, pathBasename } from "../../lib/pathUtils";
 import { LogoLoading } from "./ChatMessageRow";
 import { formatThreadTime, MAX_OPEN_THREADS } from "./agentUtils";
 import type { ThreadState } from "./types";
@@ -45,11 +44,10 @@ interface AgentHeaderBarProps {
   onHistorySearchChange: (val: string) => void;
   onRefreshSessions: () => void;
   onSelectSession: (sess: AcpSessionSummary) => void;
-  onNewSession: () => void;
+  projectOptions: Array<{ dir: string; label: string }>;
+  activeProjectDir?: string;
+  onNewSession: (dir?: string) => void;
   onClearCurrentSession: () => void;
-  autoApprove?: boolean;
-  onToggleAutoApprove?: (next: boolean) => void;
-  hasActiveStream?: boolean;
 }
 
 export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
@@ -77,12 +75,50 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
   onHistorySearchChange,
   onRefreshSessions,
   onSelectSession,
+  projectOptions,
+  activeProjectDir,
   onNewSession,
   onClearCurrentSession,
-  autoApprove = true,
-  onToggleAutoApprove,
-  hasActiveStream = false,
-}) => (
+}) => {
+  const [newThreadMenuOpen, setNewThreadMenuOpen] = useState(false);
+  const newThreadMenuRef = useRef<HTMLDivElement>(null);
+  const hasMultipleProjects = projectOptions.length > 1;
+  const newThreadDisabled = status !== "ready" || isInitializing || atThreadLimit;
+
+  useEffect(() => {
+    if (newThreadDisabled || !hasMultipleProjects) {
+      setNewThreadMenuOpen(false);
+    }
+  }, [newThreadDisabled, hasMultipleProjects]);
+
+  useEffect(() => {
+    if (!newThreadMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (newThreadMenuRef.current && !newThreadMenuRef.current.contains(e.target as Node)) {
+        setNewThreadMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNewThreadMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [newThreadMenuOpen]);
+
+  const handleNewThreadButtonClick = () => {
+    if (newThreadDisabled) return;
+    if (hasMultipleProjects) {
+      setNewThreadMenuOpen((v) => !v);
+    } else {
+      onNewSession();
+    }
+  };
+
+  return (
   <div className="agent-header">
     <div className="agent-title">
       <div className="provider-switch" role="tablist" aria-label="Agent Provider">
@@ -94,7 +130,7 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
           onClick={() => provider !== "antigravity" && onProviderChange("antigravity")}
         >
           {runningCountByProvider.antigravity > 0 ? (
-            <LogoLoading size={12} className="provider-running-star" />
+            <LogoLoading size={16} className="provider-running-star" />
           ) : (
             <Sparkles size={11} />
           )}
@@ -114,7 +150,7 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
           onClick={() => provider !== "codex" && onProviderChange("codex")}
         >
           {runningCountByProvider.codex > 0 ? (
-            <LogoLoading size={12} className="provider-running-star" />
+            <LogoLoading size={16} className="provider-running-star" />
           ) : (
             <Terminal size={11} />
           )}
@@ -133,7 +169,7 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
           onClick={() => provider !== "claude" && onProviderChange("claude")}
         >
           {runningCountByProvider.claude > 0 ? (
-            <LogoLoading size={12} className="provider-running-star" />
+            <LogoLoading size={16} className="provider-running-star" />
           ) : (
             <Bot size={11} />
           )}
@@ -150,30 +186,6 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
       />
     </div>
     <div className="agent-header-actions">
-      {onToggleAutoApprove && (
-        <button
-          type="button"
-          className={`header-approve-toggle ${autoApprove ? "auto" : "ask"}`}
-          disabled={hasActiveStream}
-          onClick={() => {
-            if (!hasActiveStream) onToggleAutoApprove(!autoApprove);
-          }}
-          title={
-            hasActiveStream
-              ? "Đợi hoặc dừng thread đang chạy trước khi đổi chế độ Auto/Ask (sẽ khởi động lại ACP)"
-              : autoApprove
-                ? "Auto-Approve đang bật — click để hỏi xác nhận trước khi chạy lệnh/sửa file"
-                : provider === "claude"
-                  ? "Chế độ Ask đang bật (Claude CLI non-interactive sẽ chặn sửa file/chạy lệnh) — click để bật Auto-Approve"
-                  : "Chế độ hỏi xác nhận đang bật — click để bật Auto-Approve"
-          }
-          aria-label={autoApprove ? "Auto-Approve enabled" : "Ask before running actions"}
-          aria-pressed={autoApprove}
-        >
-          {autoApprove ? <ShieldCheck size={11} /> : <ShieldAlert size={11} />}
-          <span>{autoApprove ? "Auto" : "Ask"}</span>
-        </button>
-      )}
       <div className="history-picker-wrap" ref={historyMenuRef}>
         <button
           className={`icon-btn ${historyOpen ? "active" : ""}`}
@@ -219,8 +231,15 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
                 <button
                   type="button"
                   className="history-new-btn"
-                  onClick={onNewSession}
-                  disabled={status !== "ready" || isInitializing || atThreadLimit}
+                  onClick={() => {
+                    if (hasMultipleProjects) {
+                      onToggleHistory();
+                      setNewThreadMenuOpen(true);
+                    } else {
+                      onNewSession();
+                    }
+                  }}
+                  disabled={newThreadDisabled}
                   title={
                     atThreadLimit
                       ? `Tối đa ${MAX_OPEN_THREADS} threads mở cùng lúc — hãy đóng bớt 1 tab đã xong`
@@ -254,7 +273,7 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
             <div className="history-popover-list">
               {historyLoading && sessions.length === 0 ? (
                 <div className="history-empty">
-                  <LogoLoading size={15} />
+                  <LogoLoading size={18} />
                   <span>Đang tải lịch sử thread...</span>
                 </div>
               ) : filteredSessions.length === 0 ? (
@@ -279,7 +298,7 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
                       title={`${sess.title}${sess.updatedAt ? `\n${sess.updatedAt}` : ""}`}
                     >
                       {isRunning ? (
-                        <LogoLoading size={14} className="history-item-running-icon" />
+                        <LogoLoading size={18} className="history-item-running-icon" />
                       ) : (
                         <MessageSquare size={12} className="history-item-icon" />
                       )}
@@ -319,19 +338,57 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
       >
         <Eraser size={14} />
       </button>
-      <button
-        className="icon-btn"
-        onClick={onNewSession}
-        aria-label="New Parallel Thread"
-        title={
-          atThreadLimit
-            ? `Tối đa ${MAX_OPEN_THREADS} threads mở cùng lúc — hãy đóng bớt 1 tab đã xong`
-            : `New Parallel Thread (${openThreadCount}/${MAX_OPEN_THREADS})`
-        }
-        disabled={status !== "ready" || isInitializing || atThreadLimit}
-      >
-        <Plus size={14} />
-      </button>
+      <div className="new-thread-picker-wrap" ref={newThreadMenuRef}>
+        <button
+          className={`icon-btn ${newThreadMenuOpen ? "active" : ""}`}
+          onClick={handleNewThreadButtonClick}
+          aria-label="New Parallel Thread"
+          aria-expanded={hasMultipleProjects ? newThreadMenuOpen : undefined}
+          title={
+            atThreadLimit
+              ? `Tối đa ${MAX_OPEN_THREADS} threads mở cùng lúc — hãy đóng bớt 1 tab đã xong`
+              : hasMultipleProjects
+                ? `Chọn project để mở thread mới (${openThreadCount}/${MAX_OPEN_THREADS})`
+                : `New Parallel Thread (${openThreadCount}/${MAX_OPEN_THREADS})`
+          }
+          disabled={newThreadDisabled}
+        >
+          <Plus size={14} />
+        </button>
+
+        {newThreadMenuOpen && hasMultipleProjects && (
+          <div className="new-thread-popover">
+            <div className="model-popover-header">
+              <span>New Thread</span>
+              <span className="model-popover-hint">Chọn project</span>
+            </div>
+            <div className="model-popover-list">
+              {projectOptions.map((opt) => {
+                const isActiveProj = Boolean(activeProjectDir && isSamePath(opt.dir, activeProjectDir));
+                return (
+                  <button
+                    key={opt.dir}
+                    type="button"
+                    className={`model-option ${isActiveProj ? "selected" : ""}`}
+                    onClick={() => {
+                      setNewThreadMenuOpen(false);
+                      onNewSession(opt.dir);
+                    }}
+                    title={opt.dir}
+                  >
+                    <span className="model-option-left">
+                      <FolderOpen size={12} className="accent-icon" />
+                      <span className="model-option-name">{opt.label}</span>
+                    </span>
+                    {isActiveProj && <span className="new-thread-active-tag">Active</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   </div>
-);
+  );
+};

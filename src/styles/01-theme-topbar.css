@@ -19,6 +19,8 @@
   --cyan: #0e7490;
   --red: #cf222e;
   --yellow: #9a6700;
+  --loader-box-bg: #1f2328;
+  --loader-glyph: #ffffff;
 }
 
 :root,
@@ -42,6 +44,8 @@
   --cyan: #5fb3b3;
   --red: #ec5f67;
   --yellow: #fac863;
+  --loader-box-bg: #181e26;
+  --loader-glyph: #ffffff;
 }
 
 [data-theme="monokai"] {
@@ -63,6 +67,8 @@
   --cyan: #66d9ef;
   --red: #f92672;
   --yellow: #e6db74;
+  --loader-box-bg: #171814;
+  --loader-glyph: #f8f8f2;
 }
 
 [data-theme="one-dark"] {
@@ -84,6 +90,8 @@
   --cyan: #56b6c2;
   --red: #e06c75;
   --yellow: #e5c07b;
+  --loader-box-bg: #161920;
+  --loader-glyph: #ffffff;
 }
 
 [data-theme="tokyo-night"] {
@@ -105,6 +113,8 @@
   --cyan: #7dcfff;
   --red: #f7768e;
   --yellow: #e0af68;
+  --loader-box-bg: #10121c;
+  --loader-glyph: #ffffff;
 }
 
 [data-theme="dracula"] {
@@ -126,6 +136,8 @@
   --cyan: #8be9fd;
   --red: #ff5555;
   --yellow: #f1fa8c;
+  --loader-box-bg: #171822;
+  --loader-glyph: #ffffff;
 }
 
 * {

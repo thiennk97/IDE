@@ -1,6 +1,6 @@
 (() => {
   const REPO = "thiennk97/IDE";
-  const FALLBACK_VERSION = "v0.1.32";
+  const FALLBACK_VERSION = "v0.1.33";
   const FALLBACK_RELEASE_URL = `https://github.com/${REPO}/releases/latest`;
   const FALLBACK_MAC_URL = FALLBACK_RELEASE_URL;
   const FALLBACK_WIN_URL = FALLBACK_RELEASE_URL;

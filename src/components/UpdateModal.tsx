@@ -85,7 +85,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           {status === "checking" && (
             <div className="update-state-box">
               <RefreshCw size={16} className="spin accent-icon" />
-              <span>Đang kiểm tra phiên bản mới từ GitHub Releases...</span>
+              <span>Đang kiểm tra phiên bản mới nhất từ GitHub Releases...</span>
             </div>
           )}
 

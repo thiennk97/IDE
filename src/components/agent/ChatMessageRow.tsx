@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -134,25 +134,77 @@ export interface ChatMessageRowProps {
 }
 
 export const LogoLoading: React.FC<{ size?: number; className?: string }> = ({
-  size = 14,
+  size = 18,
   className = "",
-}) => (
-  <span
-    className={`mb-loader ${className}`.trim()}
-    style={{ width: size, height: size }}
-    aria-hidden="true"
-  >
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className="mb-sparkle-svg"
+}) => {
+  const gradId = useId();
+  return (
+    <span
+      className={`mb-loader ${className}`.trim()}
+      style={{ width: size, height: size }}
+      aria-hidden="true"
     >
-      <path d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z" />
-    </svg>
-  </span>
-);
+      <svg
+        width={size}
+        height={size}
+        viewBox="1.6 2.8 20.2 19.4"
+        fill="none"
+        className="mb-code-loader-svg"
+      >
+        <defs>
+          <linearGradient
+            id={gradId}
+            x1="11"
+            y1="3"
+            x2="21"
+            y2="18"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop stopColor="var(--accent)" />
+            <stop offset="1" stopColor="var(--accent-strong)" />
+          </linearGradient>
+        </defs>
+        <path
+          d="M8.4 4.1C9 3.4 10 3.1 10.9 3.4L19.4 5.9C20.5 6.3 21.3 7.3 21.3 8.5V16.2C21.3 17.2 20.6 18.1 19.7 18.4L16.7 19.6V10.6C16.7 9.1 15.8 7.9 14.4 7.5L8.4 4.1Z"
+          fill={`url(#${gradId})`}
+        />
+        <rect
+          x="2.2"
+          y="7.4"
+          width="14.9"
+          height="14.1"
+          rx="3.5"
+          fill="var(--loader-box-bg, var(--bg-chrome, #181e26))"
+          stroke="var(--accent-strong)"
+          strokeWidth="1.3"
+        />
+        <path
+          className="mb-code-glyph mb-code-lt"
+          d="M7.0 12.2L4.6 14.5L7.0 16.8"
+          stroke="var(--loader-glyph, #ffffff)"
+          strokeWidth="1.85"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          className="mb-code-glyph mb-code-sl"
+          d="M10.7 11.4L8.7 17.6"
+          stroke="var(--accent)"
+          strokeWidth="1.95"
+          strokeLinecap="round"
+        />
+        <path
+          className="mb-code-glyph mb-code-gt"
+          d="M12.4 12.2L14.8 14.5L12.4 16.8"
+          stroke="var(--loader-glyph, #ffffff)"
+          strokeWidth="1.85"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </span>
+  );
+};
 
 export const StepDotsSpinner: React.FC = () => (
   <span className="step-dots-spinner" aria-hidden="true">
@@ -233,7 +285,7 @@ export const StreamingActivityBar: React.FC<{
       <div
         className={`streaming-indicator ${persistent ? "persistent" : "initial"} ${isStalled ? "stalled" : ""}`.trim()}
       >
-        <LogoLoading size={15} />
+        <LogoLoading size={24} />
         <span className="streaming-shimmer-text">
           {statusLabel}
         </span>

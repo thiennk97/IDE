@@ -31,7 +31,7 @@ jobs:
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           TAG="v${VERSION}"
-          BODY="MatchBoxIDE ${TAG} — Nâng cấp hiệu năng toàn diện: đưa toàn bộ Cmd+P Quick Open Index xuống Rust (hiện badge tên dự án cả khi focus 1 dự án), ảo hóa FileTree + tách GitStore/DiagnosticsStore bằng useSyncExternalStore, Incremental LSP sync + Large File Mode (>500KB/10k dòng), Terminal GPU WebGL single-context, chat windowing + lazy tool detail accordion, Interactive Permission Gate (Auto/Ask) cho Antigravity & Codex, và fix triệt để multi-project cwd + Undo (Rollback) đa repo."
+          BODY="MatchBoxIDE ${TAG} — Icon Agent loading mới (</> Code Pulse Cascade) + thanh streaming tự đồng bộ màu theo toàn bộ theme, nâng cấp Git Diff Viewer (gutter số dòng cũ/mới sticky, nền xanh/đỏ phủ trọn chiều ngang, thống kê +N -M & hỗ trợ Daylight), Update Modal luôn tải bản mới nhất trong 1 lần bấm, menu chọn Project ngay nút + tạo thread mới và tăng độ ổn định ACP multi-thread."
 
           RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
             --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)

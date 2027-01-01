@@ -1,3 +1,4 @@
+import { isSamePath } from "../../lib/pathUtils";
 import type { AcpModel, AcpSessionSummary, AgentProvider, GitCheckpoint } from "../../lib/tauri";
 import type {
   ChatMessage,
@@ -5,6 +6,7 @@ import type {
   PlanStepItem,
   PlanStepStatus,
   StoredPromptCheckpoint,
+  ThreadComposerDraft,
   ThreadState,
   ToolCallItem,
 } from "./types";
@@ -431,6 +433,151 @@ export function setSavedThreadId(workspaceDir: string, provider: AgentProvider, 
   } catch {
     // ignore storage quota errors
   }
+}
+
+export function canReuseStartedSession(
+  startedSessionId: string | null | undefined,
+  existingThreads: Record<string, unknown>,
+  excludedSessionId?: string | null
+): boolean {
+  const sid = (startedSessionId || "").trim();
+  if (!sid) return false;
+  if (excludedSessionId && sid === excludedSessionId) return false;
+  return !existingThreads[sid];
+}
+
+/** Optimistic tab ids created before the backend session exists (new parallel thread / Cmd+K clear). */
+export function isTempSessionId(sessionId: string | null | undefined): boolean {
+  const sid = sessionId || "";
+  return sid.startsWith("new-") || sid.startsWith("clearing-");
+}
+
+/** Backend session a new session replaces (closed server-side on success); never a temp/blank id. */
+export function toReplaceableSessionId(sessionId: string | null | undefined): string | null {
+  const sid = (sessionId || "").trim();
+  return sid && !isTempSessionId(sid) ? sid : null;
+}
+
+/**
+ * Whether a session provisioned for a provider that is no longer active still has a home: only when
+ * that provider's cached view still shows the optimistic tab. Otherwise the session is an orphan and
+ * must be closed instead of being committed into a thread no tab can reach.
+ */
+export function hasBackgroundTabFor(
+  view: { openThreadIds: string[] } | undefined,
+  tabId: string
+): boolean {
+  return !!view && view.openThreadIds.includes(tabId);
+}
+
+/**
+ * Decides whether a cached per-provider view must be invalidated after `acpStart` returns a
+ * `startedSessionId`. Never invalidates while an optimistic tab in the view is still provisioning,
+ * because `startedSessionId` may reflect the pre-clear session or the newly created one before
+ * React flushes the tab swap.
+ */
+export function shouldInvalidateCachedView(
+  startedSessionId: string | null | undefined,
+  currentOpenThreadIds: string[],
+  hasPendingTempProvisioning: boolean
+): boolean {
+  const sid = (startedSessionId || "").trim();
+  if (!sid) return false;
+  if (currentOpenThreadIds.includes(sid)) return false;
+  if (hasPendingTempProvisioning) return false;
+  return true;
+}
+
+/**
+ * Returns whether the tab's selected Project Focus differs from the session's fixed cwd.
+ * Returns `false` when either path is empty (e.g. "All projects" or before a session cwd exists)
+ * or when both normalize to the same directory.
+ */
+export function hasFocusCwdMismatch(
+  sessionCwd: string | null | undefined,
+  focusedProjectDir: string | null | undefined
+): boolean {
+  const cwd = (sessionCwd || "").trim();
+  const focus = (focusedProjectDir || "").trim();
+  if (!cwd || !focus) return false;
+  return !isSamePath(cwd, focus);
+}
+
+/**
+ * Remaps a cached per-provider view when an optimistic tab resolves while that provider is in the
+ * background: `toId` replaces `fromId` (deduped); `toId = null` drops it and re-points the current tab
+ * to `fallbackId` (if still open) or the first remaining tab. Keeps cached views from restoring a
+ * stale temp tab that would lock the composer forever.
+ */
+export function remapContextViewSession<T extends { openThreadIds: string[]; currentSessionId: string }>(
+  view: T,
+  fromId: string,
+  toId: string | null,
+  fallbackId?: string | null
+): T {
+  if (!fromId) return view;
+  if (toId) {
+    const mapped: string[] = [];
+    for (const id of view.openThreadIds) {
+      const next = id === fromId ? toId : id;
+      if (!mapped.includes(next)) mapped.push(next);
+    }
+    return {
+      ...view,
+      openThreadIds: mapped,
+      currentSessionId: view.currentSessionId === fromId ? toId : view.currentSessionId,
+    };
+  }
+  const remaining = view.openThreadIds.filter((id) => id !== fromId);
+  let current = view.currentSessionId;
+  if (current === fromId) {
+    current = fallbackId && remaining.includes(fallbackId) ? fallbackId : remaining[0] || "";
+  }
+  return { ...view, openThreadIds: remaining, currentSessionId: current };
+}
+
+function isComposerDraftEmpty(d: ThreadComposerDraft): boolean {
+  return (
+    !d.input.trim() &&
+    d.lineRefs.length === 0 &&
+    d.attachedPaths.length === 0 &&
+    d.pastedImages.length === 0 &&
+    d.selectedSkills.length === 0
+  );
+}
+
+function mergeUniqueBy<T>(first: T[], second: T[], keyOf: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of [...first, ...second]) {
+    const k = keyOf(item);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Puts a prompt that could not be sent (session provisioning failed after the composer was already
+ * cleared on submit) back into the composer. Never overwrites what the user typed meanwhile: the
+ * unsent text goes first, followed by the current text, and attachments are merged without duplicates.
+ */
+export function restoreUnsentComposerDraft(
+  current: ThreadComposerDraft,
+  unsent: ThreadComposerDraft
+): ThreadComposerDraft {
+  if (isComposerDraftEmpty(unsent)) return current;
+  if (isComposerDraftEmpty(current)) return unsent;
+  const unsentText = unsent.input.trim();
+  const currentText = current.input.trim();
+  return {
+    input: unsentText && currentText ? `${unsent.input}\n${current.input}` : unsentText ? unsent.input : current.input,
+    lineRefs: mergeUniqueBy(unsent.lineRefs, current.lineRefs, (r) => `${r.path}:${r.lineRange}`),
+    attachedPaths: mergeUniqueBy(unsent.attachedPaths, current.attachedPaths, (p) => p),
+    pastedImages: mergeUniqueBy(unsent.pastedImages, current.pastedImages, (img) => img.id),
+    selectedSkills: mergeUniqueBy(unsent.selectedSkills, current.selectedSkills, (s) => s.path || s.id),
+  };
 }
 
 export function formatElapsedSec(sec: number): string {

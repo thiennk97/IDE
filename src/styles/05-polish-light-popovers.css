@@ -747,6 +747,45 @@ body.tab-dragging * {
   border-color: rgba(9, 105, 218, 0.25);
 }
 
+[data-theme="daylight"] .diff-line.add {
+  background: rgba(46, 160, 67, 0.13);
+  color: #116329;
+}
+
+[data-theme="daylight"] .diff-line.del {
+  background: rgba(248, 81, 73, 0.13);
+  color: #82071e;
+}
+
+[data-theme="daylight"] .diff-line.hunk {
+  background: rgba(9, 105, 218, 0.08);
+  color: #0550ae;
+}
+
+[data-theme="daylight"] .diff-line.add .diff-gutter {
+  background-image: linear-gradient(rgba(46, 160, 67, 0.18), rgba(46, 160, 67, 0.18));
+  box-shadow: inset 2px 0 0 #1a7f37;
+}
+
+[data-theme="daylight"] .diff-line.del .diff-gutter {
+  background-image: linear-gradient(rgba(248, 81, 73, 0.18), rgba(248, 81, 73, 0.18));
+  box-shadow: inset 2px 0 0 #cf222e;
+}
+
+[data-theme="daylight"] .diff-line.hunk .diff-gutter {
+  background-image: linear-gradient(rgba(9, 105, 218, 0.12), rgba(9, 105, 218, 0.12));
+}
+
+[data-theme="daylight"] .diff-line.add .diff-sign,
+[data-theme="daylight"] .diff-stats-add {
+  color: #1a7f37;
+}
+
+[data-theme="daylight"] .diff-line.del .diff-sign,
+[data-theme="daylight"] .diff-stats-del {
+  color: #cf222e;
+}
+
 .file-prompt-modal {
   width: 440px;
   max-width: 92vw;
@@ -798,10 +837,36 @@ body.tab-dragging * {
 }
 
 /* Thread History Popover */
-.history-picker-wrap {
+.history-picker-wrap,
+.new-thread-picker-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
+}
+
+.new-thread-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 210px;
+  max-width: min(280px, calc(100cqi - 12px));
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+  z-index: 96;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.new-thread-active-tag {
+  font-size: 10px;
+  color: var(--accent);
+  background: var(--accent-soft, rgba(217, 119, 87, 0.14));
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
 }
 
 .history-popover {

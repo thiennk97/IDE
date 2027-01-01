@@ -4,6 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
+import {
+  UPDATE_BACKGROUND_INTERVAL_MS,
+  UPDATE_FOCUS_THROTTLE_MS,
+  UPDATE_NO_CACHE_HEADERS,
+  shouldRefreshBeforeInstall,
+  shouldRunBackgroundUpdateCheck,
+} from "./lib/updateUtils";
 import { relaunch as relaunchApp } from "@tauri-apps/plugin-process";
 import {
   acpFetchQuota,
@@ -615,6 +622,8 @@ export default function App() {
   const lastUpdateCheckAtRef = useRef(0);
   const updateStatusRef = useRef<UpdateStatus>(updateStatus);
   updateStatusRef.current = updateStatus;
+  const updateModalOpenRef = useRef(updateModalOpen);
+  updateModalOpenRef.current = updateModalOpen;
   const updateInfoRef = useRef<AvailableUpdateInfo | null>(updateInfo);
   updateInfoRef.current = updateInfo;
   const [depsList, setDepsList] = useState<DepStatus[]>([]);
@@ -1840,7 +1849,16 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [activeTabPath, tabs.length, diffView, showingFindResults]);
 
-  // Read app version & check for updates silently on startup, periodically, and on focus
+  const replacePendingUpdate = useCallback((next: Update | null) => {
+    const prev = pendingUpdateRef.current;
+    pendingUpdateRef.current = next;
+    if (prev && prev !== next) {
+      void prev.close().catch(() => {});
+    }
+  }, []);
+
+  // Read app version & check for updates silently on startup, periodically, and on focus.
+  // Opening the modal always triggers a fresh check so users jump straight to the latest release.
   const checkForUpdates = useCallback(async (manual = false) => {
     if (manual) {
       setUpdateModalOpen(true);
@@ -1861,14 +1879,16 @@ export default function App() {
     }
     checkingUpdateRef.current = true;
     lastUpdateCheckAtRef.current = Date.now();
-    setUpdateStatus("checking");
+    if (manual || !updateInfoRef.current) {
+      setUpdateStatus("checking");
+    }
     setUpdateError(null);
     try {
       const update = await checkAppUpdate({
-        headers: { "Cache-Control": "no-cache" },
+        headers: UPDATE_NO_CACHE_HEADERS,
       });
       if (update) {
-        pendingUpdateRef.current = update;
+        replacePendingUpdate(update);
         setUpdateInfo({
           version: update.version,
           date: update.date,
@@ -1878,7 +1898,7 @@ export default function App() {
         // Keep update non-intrusive: only highlight the bottom-right version button
         // so the user can click it whenever they want to open the update modal.
       } else {
-        pendingUpdateRef.current = null;
+        replacePendingUpdate(null);
         setUpdateInfo(null);
         setUpdateStatus(manual ? "up-to-date" : "idle");
       }
@@ -1886,19 +1906,50 @@ export default function App() {
       if (manual) {
         setUpdateStatus("error");
         setUpdateError(`Kiểm tra cập nhật thất bại: ${String(err)}`);
-      } else {
+      } else if (!updateInfoRef.current) {
         setUpdateStatus("idle");
       }
     } finally {
       checkingUpdateRef.current = false;
     }
-  }, [showToast]);
+  }, [replacePendingUpdate]);
 
   const installPendingUpdate = useCallback(async () => {
-    const update = pendingUpdateRef.current;
+    let update = pendingUpdateRef.current;
     if (!update) return;
-    setUpdateStatus("downloading");
     setUpdateError(null);
+
+    // Final freshness guard: if the modal stayed open for >30s, re-check latest.json
+    // so the user always installs the newest release in a single step.
+    if (
+      shouldRefreshBeforeInstall(Date.now(), lastUpdateCheckAtRef.current) &&
+      (typeof navigator === "undefined" || navigator.onLine)
+    ) {
+      setUpdateStatus("checking");
+      try {
+        lastUpdateCheckAtRef.current = Date.now();
+        const fresh = await checkAppUpdate({
+          headers: UPDATE_NO_CACHE_HEADERS,
+        });
+        if (!fresh) {
+          replacePendingUpdate(null);
+          setUpdateInfo(null);
+          setUpdateStatus("up-to-date");
+          return;
+        }
+        replacePendingUpdate(fresh);
+        update = fresh;
+        setUpdateInfo({
+          version: fresh.version,
+          date: fresh.date,
+          body: fresh.body,
+        });
+      } catch {
+        // Transient check error: fall back to the already-fetched valid handle.
+      }
+    }
+
+    setUpdateStatus("downloading");
     setUpdateProgressPct(0);
     setUpdateDownloadedBytes(0);
     setUpdateTotalBytes(0);
@@ -1925,7 +1976,7 @@ export default function App() {
       setUpdateStatus("error");
       setUpdateError(`Cập nhật thất bại: ${String(err)}`);
     }
-  }, []);
+  }, [replacePendingUpdate]);
 
   useEffect(() => {
     void getVersion()
@@ -1936,17 +1987,28 @@ export default function App() {
     }, 1500);
     const interval = window.setInterval(() => {
       if (
-        !updateInfoRef.current &&
-        updateStatusRef.current !== "downloading" &&
-        updateStatusRef.current !== "installing"
+        shouldRunBackgroundUpdateCheck({
+          status: updateStatusRef.current,
+          isChecking: checkingUpdateRef.current,
+          modalOpen: updateModalOpenRef.current,
+          now: Date.now(),
+          lastCheckAt: lastUpdateCheckAtRef.current,
+          minIntervalMs: 0,
+        })
       ) {
         void checkForUpdates(false);
       }
-    }, 15 * 60 * 1000);
+    }, UPDATE_BACKGROUND_INTERVAL_MS);
     const onFocusOrOnline = () => {
       if (
-        !updateInfoRef.current &&
-        Date.now() - lastUpdateCheckAtRef.current > 5 * 60 * 1000
+        shouldRunBackgroundUpdateCheck({
+          status: updateStatusRef.current,
+          isChecking: checkingUpdateRef.current,
+          modalOpen: updateModalOpenRef.current,
+          now: Date.now(),
+          lastCheckAt: lastUpdateCheckAtRef.current,
+          minIntervalMs: UPDATE_FOCUS_THROTTLE_MS,
+        })
       ) {
         void checkForUpdates(false);
       }
@@ -4277,13 +4339,6 @@ export default function App() {
   const patchIdeSettingsRef = useRef(patchIdeSettings);
   patchIdeSettingsRef.current = patchIdeSettings;
 
-  const handleToggleAutoApprove = useCallback(
-    (next: boolean) => {
-      patchIdeSettings({ autoApproveAgent: next });
-    },
-    [patchIdeSettings]
-  );
-
   const splitTab = useMemo(
     () => (splitTabPath ? tabs.find((t) => t.path === splitTabPath) || null : null),
     [splitTabPath, tabs]
@@ -4929,8 +4984,7 @@ export default function App() {
               openProjects={projects}
               provider={agentProvider}
               isVisible={showRight}
-              autoApprove={extraSettings.autoApproveAgent}
-              onToggleAutoApprove={handleToggleAutoApprove}
+              autoApprove={true}
               newThreadTrigger={newThreadSeq}
               onProviderChange={setAgentProvider}
               queuedInlinePrompt={queuedInlinePrompt}
@@ -4976,7 +5030,7 @@ export default function App() {
         toast={toast}
         updateInfo={updateInfo}
         appVersion={appVersion}
-        onOpenUpdateModal={() => setUpdateModalOpen(true)}
+        onOpenUpdateModal={() => void checkForUpdates(true)}
         onCheckUpdates={() => void checkForUpdates(true)}
         hasActiveTab={Boolean(activeTab)}
         themeMenuRef={themeMenuRef}

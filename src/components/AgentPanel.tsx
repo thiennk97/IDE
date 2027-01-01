@@ -21,10 +21,10 @@ import {
   onAcpStderr,
   onAcpUpdate,
   pickFilesToAttach,
-  pickWorkspaceFolder,
   savePastedImage,
   skillsList,
   type AcpModel,
+  type AcpSessionInfo,
   type AcpSessionSummary,
   type AcpUpdatePayload,
   type AgentProvider,
@@ -74,9 +74,11 @@ import {
   getSavedThreadId,
   getSavedThreadTitle,
   groupModels,
+  hasBackgroundTabFor,
   hydrateCheckpointsForMessages,
   isPlaceholderThreadTitle,
   isSubagentTool,
+  isTempSessionId,
   MAX_CACHED_IDLE_THREADS,
   MAX_OPEN_THREADS,
   MAX_PASTED_IMAGE_BYTES,
@@ -84,12 +86,16 @@ import {
   normalizePlanEntries,
   parseLineRangeBounds,
   pathsOverlap,
+  remapContextViewSession,
   resolvePreferredModelId,
+  restoreUnsentComposerDraft,
   sanitizeThreadTitle,
   saveSessionCheckpoint,
   saveThreadTitle,
+  toReplaceableSessionId,
   setSavedModelId,
   setSavedThreadId,
+  shouldInvalidateCachedView,
   sortSessionsNewest,
   stripInjectedPromptMetadata,
 } from "./agent/agentUtils";
@@ -137,7 +143,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [expandedModelGroup, setExpandedModelGroup] = useState<string | null>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const [customProjectDirs, setCustomProjectDirs] = useState<string[]>([]);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const removedPastedImageIdsRef = useRef<Set<string>>(new Set());
@@ -222,6 +227,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     >
   >({});
   const activeContextKeyRef = useRef<string>("");
+  const connectEpochByCtxRef = useRef<Record<string, number>>({});
   const lastProviderRef = useRef<AgentProvider>(provider);
   const lastReconnectSeqRef = useRef<number>(reconnectTrigger);
   const lastNewThreadSeqRef = useRef<number>(newThreadTrigger);
@@ -621,7 +627,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       }
     }
     const idleThreads = Object.values(threadsByIdRef.current).filter(
-      (t) => !protectedIds.has(t.sessionId) && !t.isStreaming && !t.isLoadingHistory
+      (t) =>
+        !protectedIds.has(t.sessionId) && !t.isStreaming && !t.isLoadingHistory && !t.isInitializing
     );
     if (idleThreads.length <= MAX_CACHED_IDLE_THREADS) return;
 
@@ -734,13 +741,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     };
   }, [projectMenuOpen]);
 
+  // Strictly restrict selectable projects in chat to the workspace folder tree (openProjects).
   const projectOptions = useMemo(() => {
-    const rawDirs = [
-      ...openProjects,
-      activeProjectDir,
-      activeThread?.focusedProjectDir || "",
-      ...customProjectDirs,
-    ].filter((d) => Boolean(d && d.trim()));
+    const rawDirs = (openProjects.length > 0 ? openProjects : [workspaceDir]).filter((d) =>
+      Boolean(d && d.trim())
+    );
 
     const unique: string[] = [];
     const seen = new Set<string>();
@@ -763,7 +768,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       const label = (baseCounts.get(b) || 0) > 1 && parent ? `${parent}/${b}` : b;
       return { dir, label };
     });
-  }, [openProjects, activeProjectDir, activeThread?.focusedProjectDir, customProjectDirs]);
+  }, [openProjects, workspaceDir]);
 
   const effectiveFocusedProject = useMemo(() => {
     if (activeThread && activeThread.focusedProjectDir !== undefined) {
@@ -867,138 +872,22 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     return found ? found.label : pathBasename(effectiveFocusedProject) || effectiveFocusedProject;
   }, [effectiveFocusedProject, projectOptions, workspaceDir]);
 
-  const applyThreadProjectSelection = (dir: string, markDirty = true) => {
-    const oldSessionId = activeSessionIdRef.current;
-    if (!oldSessionId || isStreaming || isInitializing) return;
-    const curThread = threadsByIdRef.current[oldSessionId];
-    if (!curThread) return;
-
-    const isEmptyThread = curThread.messages.every((m) => m.role !== "user");
-    const nextSessionDir = dir || workspaceDir;
-    const shouldRebindCwd =
-      isEmptyThread &&
-      status === "ready" &&
-      Boolean(nextSessionDir) &&
-      !isSamePath(nextSessionDir, curThread.workspaceDir) &&
-      !oldSessionId.startsWith("new-") &&
-      !oldSessionId.startsWith("clearing-");
-
-    if (!shouldRebindCwd) {
-      updateThread(oldSessionId, (t) => ({
-        ...t,
-        focusedProjectDir: dir,
-        focusDirty: markDirty ? true : t.focusDirty,
-      }));
-      return;
-    }
-
-    const ctxKey = activeContextKeyRef.current;
-    const targetProvider = providerRef.current;
-    const preferredModel =
-      curThread.modelId || defaultModelIdRef.current || getSavedModelId(targetProvider) || "";
-
-    updateThread(oldSessionId, (t) => ({
-      ...t,
-      workspaceDir: nextSessionDir,
-      focusedProjectDir: dir,
-      focusDirty: false,
-      isInitializing: true,
-    }));
-
-    void (async () => {
-      try {
-        const started = await acpStart(
-          nextSessionDir,
-          autoApprove,
-          targetProvider,
-          false,
-          preferredModel || null
-        );
-        if (activeContextKeyRef.current !== ctxKey) return;
-        const info =
-          started.sessionId !== oldSessionId && !threadsByIdRef.current[started.sessionId]
-            ? started
-            : await acpNewSession(nextSessionDir, preferredModel || null);
-        if (activeContextKeyRef.current !== ctxKey) return;
-
-        if (info.models.length > 0) setModels(info.models);
-        const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
-
-        if (oldSessionId !== info.sessionId) {
-          void acpCloseSession(oldSessionId).catch(() => {});
-        }
-
-        setThreadsById((prev) => {
-          const cur = prev[oldSessionId];
-          if (!cur) return prev;
-          const next = { ...prev };
-          delete next[oldSessionId];
-          next[info.sessionId] = {
-            ...cur,
-            sessionId: info.sessionId,
-            workspaceDir: nextSessionDir,
-            focusedProjectDir: dir,
-            focusDirty: false,
-            modelId: nextModel,
-            isInitializing: false,
-          };
-          return next;
-        });
-        setOpenThreadIds((prev) =>
-          prev.map((id) => (id === oldSessionId ? info.sessionId : id))
-        );
-        if (activeSessionIdRef.current === oldSessionId) {
-          setCurrentSessionId(info.sessionId);
-          activeSessionIdRef.current = info.sessionId;
-        }
-        migrateSessionDraft(oldSessionId, info.sessionId);
-      } catch {
-        updateThread(oldSessionId, (t) => ({
-          ...t,
-          workspaceDir: curThread.workspaceDir,
-          focusedProjectDir: dir,
-          focusDirty: true,
-          isInitializing: false,
-        }));
-      }
-    })();
-  };
-
-  const applyThreadProjectSelectionRef = useRef(applyThreadProjectSelection);
-  applyThreadProjectSelectionRef.current = applyThreadProjectSelection;
-
-  // Keep an untouched empty thread synced with the active project selected in FileTree
-  useEffect(() => {
-    if (!activeProjectDir || status !== "ready") return;
+  // Changing Project Focus on an existing tab only updates prompt-level focus metadata;
+  // the tab stays on its existing backend session and cwd.
+  const applyThreadProjectSelection = (dir: string) => {
     const sid = activeSessionIdRef.current;
-    if (!sid) return;
-    const cur = threadsByIdRef.current[sid];
-    if (!cur || cur.isStreaming || cur.isInitializing || cur.focusDirty) return;
-    if (cur.focusedProjectDir === "") return; // user explicitly chose "All projects"
-    const isEmptyThread = cur.messages.every((m) => m.role !== "user");
-    if (!isEmptyThread) return;
-    const curDir = cur.focusedProjectDir || cur.workspaceDir || "";
-    if (!curDir || !isSamePath(curDir, activeProjectDir)) {
-      applyThreadProjectSelectionRef.current(activeProjectDir, false);
-    }
-  }, [activeProjectDir, status]);
+    if (!sid || isStreaming || isInitializing) return;
+    if (!threadsByIdRef.current[sid]) return;
+    updateThread(sid, (t) => ({
+      ...t,
+      focusedProjectDir: dir,
+      focusDirty: true,
+    }));
+  };
 
   const handleSelectThreadProject = (dir: string) => {
     setProjectMenuOpen(false);
     applyThreadProjectSelection(dir);
-  };
-
-  const handleBrowseThreadProject = async () => {
-    setProjectMenuOpen(false);
-    if (isStreaming || isInitializing) return;
-    try {
-      const picked = await pickWorkspaceFolder(effectiveFocusedProject || workspaceDir || undefined);
-      if (!picked) return;
-      setCustomProjectDirs((prev) => (prev.includes(picked) ? prev : [...prev, picked]));
-      applyThreadProjectSelection(picked);
-    } catch {
-      // ignore cancelled dialog
-    }
   };
 
   // Close thread history popover when clicking outside
@@ -1026,7 +915,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     }
     setHistoryLoading(true);
     try {
-      const list = await acpListSessions(dir, openProjectsRef.current, scope === "all");
+      const list = await acpListSessions(
+        dir,
+        openProjectsRef.current,
+        scope === "all",
+        providerRef.current
+      );
       if (activeContextKeyRef.current !== ctxKey) return [];
       // Merge active/in-memory non-empty threads and sanitize backend titles so legacy
       // [Focus project: ...] / @[...] headers never pollute History or open tab titles.
@@ -1192,7 +1086,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     try {
       const preferredModel =
         fallbackModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
-      const info = await acpLoadSession(dir, sess.sessionId, preferredModel || null);
+      const info = await acpLoadSession(
+        dir,
+        sess.sessionId,
+        preferredModel || null,
+        providerRef.current
+      );
       flushPendingDeltas();
       const loadedCount = replayMsgCountBySessionRef.current[sess.sessionId] || 0;
       updateThread(sess.sessionId, (t) => {
@@ -1251,7 +1150,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   // Continuously persist active provider's view state into contextViewsRef
   useEffect(() => {
     const key = activeContextKeyRef.current;
-    if (!key || status !== "ready" || openThreadIds.length === 0) return;
+    if (!key || key !== makeCtxKey(provider) || status !== "ready" || openThreadIds.length === 0) {
+      return;
+    }
     const prev = contextViewsRef.current[key];
     const currentThreadDir =
       (currentSessionId ? threadsById[currentSessionId]?.workspaceDir : "") ||
@@ -1333,6 +1234,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       setTierName(cached.tierName);
       setIsAuthenticated(cached.isAuthenticated);
       setOpenThreadIds(cached.openThreadIds);
+      openThreadIdsRef.current = cached.openThreadIds;
       setCurrentSessionId(cached.currentSessionId);
       activeSessionIdRef.current = cached.currentSessionId;
       setSessions(cached.sessions);
@@ -1347,7 +1249,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           effectiveDefault || savedModelId
         );
         if (activeContextKeyRef.current !== ctxKey) return;
-        if (startedInfo.sessionId && !cached.openThreadIds.includes(startedInfo.sessionId)) {
+        const liveOpenIds =
+          contextViewsRef.current[ctxKey]?.openThreadIds || openThreadIdsRef.current;
+        const hasPendingTemp = liveOpenIds.some(
+          (id) => isTempSessionId(id) && Boolean(pendingClearPromiseRef.current[id])
+        );
+        if (shouldInvalidateCachedView(startedInfo.sessionId, liveOpenIds, hasPendingTemp)) {
           // Backend respawned the process (e.g. autoApprove changed or crashed) — re-sync cleanly
           cachedUsable = false;
           delete contextViewsRef.current[ctxKey];
@@ -1384,7 +1291,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         return changed ? next : prev;
       });
     }
+    connectEpochByCtxRef.current[ctxKey] = (connectEpochByCtxRef.current[ctxKey] || 0) + 1;
+    delete contextViewsRef.current[ctxKey];
     setOpenThreadIds([]);
+    openThreadIdsRef.current = [];
     setCurrentSessionId("");
     activeSessionIdRef.current = "";
     setStatus("connecting");
@@ -1397,9 +1307,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           : "Connecting agy..."
     );
     try {
-      const info = await acpStart(dir, autoApprove, targetProvider, forceRestart, savedModelId);
+      let info = await acpStart(dir, autoApprove, targetProvider, forceRestart, savedModelId);
       // Guard against stale async completion if user switched away quickly
       if (activeContextKeyRef.current !== ctxKey) return;
+      if (!info.sessionId || !info.sessionId.trim()) {
+        info = await acpNewSession(dir, targetProvider, savedModelId || null, null, autoApprove);
+        if (activeContextKeyRef.current !== ctxKey) return;
+      }
+      if (!info.sessionId || !info.sessionId.trim()) {
+        throw new Error("Agent returned an empty session ID.");
+      }
 
       const initModelId = resolvePreferredModelId(
         info.models,
@@ -2202,14 +2119,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     lastActivityAtBySessionRef.current[sessionId] = turnStartedAt;
     streamStartedAtBySessionRef.current[sessionId] = turnStartedAt;
     setSavedThreadId(
-      focusDir || existingThread?.workspaceDir || workspaceDirRef.current,
+      existingThread?.workspaceDir || workspaceDirRef.current || focusDir,
       providerRef.current,
       sessionId
     );
 
     updateThread(sessionId, (t) => ({
       ...t,
-      workspaceDir: focusDir || t.workspaceDir,
+      workspaceDir: t.workspaceDir || focusDir,
       focusedProjectDir: t.focusedProjectDir !== undefined ? t.focusedProjectDir : focusDir,
       lastSentFocusDir: focusDir,
       focusDirty: false,
@@ -2254,7 +2171,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       mimeType: img.mimeType,
       dataBase64: img.dataBase64,
     }));
-    const effectiveCwd = focusDir || existingThread?.workspaceDir || workspaceDirRef.current;
+    const effectiveCwd = existingThread?.workspaceDir || workspaceDirRef.current || focusDir;
 
     try {
       await acpPrompt(finalPrompt, item.files, inlineImgs, sessionId, effectiveCwd);
@@ -2327,7 +2244,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     refsToSend: LineContextRef[] = [],
     filesToSend: string[] = [],
     imagesToSend: PastedImageItem[] = [],
-    skillsToSend: SelectedSkillRef[] = []
+    skillsToSend: SelectedSkillRef[] = [],
+    allowPendingReplay = false
   ) => {
     if (
       (!rawPrompt.trim() &&
@@ -2335,13 +2253,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         filesToSend.length === 0 &&
         imagesToSend.length === 0 &&
         skillsToSend.length === 0) ||
-      status !== "ready" ||
+      (!allowPendingReplay && status !== "ready") ||
       !sessionId
     ) {
       return;
     }
 
-    const pendingInit = pendingClearPromiseRef.current[sessionId];
+    let pendingInit: Promise<string | null> | undefined = pendingClearPromiseRef.current[sessionId];
+    if (!pendingInit && isTempSessionId(sessionId) && threadsByIdRef.current[sessionId]) {
+      // Optimistic tab whose provisioning failed earlier (e.g. Cmd+K clear error or provider switch):
+      // self-heal by allocating a real backend session now instead of prompting a fake id forever.
+      pendingInit = reprovisionTempSession(sessionId);
+    }
     if (pendingInit) {
       void pendingInit.then((realSid) => {
         if (realSid) {
@@ -2351,9 +2274,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
             refsToSend,
             filesToSend,
             imagesToSend,
-            skillsToSend
+            skillsToSend,
+            true
           );
+          return;
         }
+        // Provisioning failed: the composer was already cleared on submit, so put the prompt back
+        // (into the tab that replaced a discarded temp tab, if any) instead of silently dropping it.
+        const redirected = discardedTempRedirectRef.current[sessionId];
+        delete discardedTempRedirectRef.current[sessionId];
+        const targetKey = redirected !== undefined ? redirected : sessionId;
+        updateSessionDraft(targetKey, (cur) =>
+          restoreUnsentComposerDraft(cur, {
+            input: rawPrompt,
+            lineRefs: refsToSend,
+            attachedPaths: filesToSend,
+            pastedImages: imagesToSend,
+            selectedSkills: skillsToSend,
+          })
+        );
       });
       return;
     }
@@ -2771,7 +2710,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   };
 
   // Start a new parallel thread even while other threads are running (capped at MAX_OPEN_THREADS)
-  const handleNewSession = async () => {
+  const handleNewSession = async (overrideDir?: unknown) => {
     if (openThreadIdsRef.current.length >= MAX_OPEN_THREADS) {
       showRollbackNotice(
         `Tối đa ${MAX_OPEN_THREADS} threads mở cùng lúc — hãy đóng bớt 1 thread đã xong để mở thêm.`
@@ -2779,16 +2718,26 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       return;
     }
     const prevActiveSid = activeSessionIdRef.current;
-    if (prevActiveSid && threadsByIdRef.current[prevActiveSid]?.isInitializing) {
+    if (
+      prevActiveSid &&
+      (threadsByIdRef.current[prevActiveSid]?.isInitializing ||
+        Boolean(pendingClearPromiseRef.current[prevActiveSid]))
+    ) {
+      showRollbackNotice("Đang khởi tạo session…");
       return;
     }
+    const explicitDir = typeof overrideDir === "string" ? overrideDir : undefined;
     const defaultFocus =
-      effectiveFocusedProject || activeProjectDirRef.current || openProjectsRef.current[0] || "";
+      explicitDir !== undefined
+        ? explicitDir
+        : activeProjectDirRef.current || effectiveFocusedProject || openProjectsRef.current[0] || "";
     const targetDir = defaultFocus || workspaceDir || activeThread?.workspaceDir || "";
     if (!targetDir || status !== "ready") return;
     const ctxKey = activeContextKeyRef.current;
+    const startEpoch = connectEpochByCtxRef.current[ctxKey] || 0;
+    const newProvider = providerRef.current;
     const preferredModel =
-      currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
+      currentModelId || defaultModelIdRef.current || getSavedModelId(newProvider) || "";
     setHistoryOpen(false);
     setGlobalError(null);
 
@@ -2805,68 +2754,71 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     );
     setThreadsById((prev) => ({ ...prev, [tempId]: optimisticThread }));
     ensureOpenTab(tempId);
+    const nextOpenNew = openThreadIdsRef.current.includes(tempId)
+      ? openThreadIdsRef.current
+      : [tempId, ...openThreadIdsRef.current];
+    openThreadIdsRef.current = nextOpenNew;
     setCurrentSessionId(tempId);
     activeSessionIdRef.current = tempId;
-    setSavedThreadId(workspaceDir || targetDir, provider, null);
+    if (contextViewsRef.current[ctxKey]) {
+      contextViewsRef.current[ctxKey] = {
+        ...contextViewsRef.current[ctxKey],
+        openThreadIds: nextOpenNew,
+        currentSessionId: tempId,
+      };
+    }
+    setSavedThreadId(workspaceDir || targetDir, newProvider, null);
     scheduleFocusTextarea();
 
     // 2) Provision backend session asynchronously bound to the focused project's cwd
     const initPromise = (async (): Promise<string | null> => {
       try {
-        let info;
-        try {
-          info = await acpNewSession(targetDir, preferredModel || null);
-        } catch (firstErr) {
-          if (String(firstErr).toLowerCase().includes("not started")) {
-            const started = await acpStart(
-              targetDir,
-              autoApprove,
-              provider,
-              false,
-              preferredModel || null
-            );
-            if (activeContextKeyRef.current !== ctxKey) return null;
-            info = threadsByIdRef.current[started.sessionId]
-              ? await acpNewSession(targetDir, preferredModel || null)
-              : started;
-          } else {
-            throw firstErr;
-          }
+        const info = await provisionBackendSession(newProvider, targetDir, preferredModel);
+        // Commit even if the user switched provider meanwhile so the tab never stays isInitializing
+        if (
+          !commitProvisionedSession(ctxKey, startEpoch, tempId, info, preferredModel, optimisticThread)
+        ) {
+          return null;
         }
-        if (activeContextKeyRef.current !== ctxKey) return info.sessionId;
-        if (info.models.length > 0) setModels(info.models);
-        const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
-
-        setThreadsById((prev) => {
-          const next = { ...prev };
-          const curTemp = next[tempId] || optimisticThread;
-          delete next[tempId];
-          next[info.sessionId] = {
-            ...curTemp,
-            sessionId: info.sessionId,
-            modelId: nextModel,
-            isInitializing: false,
-          };
-          return next;
-        });
-        setOpenThreadIds((prev) => {
-          if (prev.includes(tempId)) {
-            return prev.map((id) => (id === tempId ? info.sessionId : id));
-          }
-          return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
-        });
-        migrateSessionDraft(tempId, info.sessionId);
-        if (activeSessionIdRef.current === tempId) {
-          setCurrentSessionId(info.sessionId);
-          activeSessionIdRef.current = info.sessionId;
+        if (activeContextKeyRef.current === ctxKey) {
+          void fetchSessions(workspaceDir || targetDir, ctxKey);
         }
-        void fetchSessions(workspaceDir || targetDir, ctxKey);
         return info.sessionId;
       } catch (err) {
+        if ((connectEpochByCtxRef.current[ctxKey] || 0) !== startEpoch) {
+          rememberDiscardedTemp(tempId, activeSessionIdRef.current || "");
+          setThreadsById((prev) => {
+            if (!(tempId in prev)) return prev;
+            const next = { ...prev };
+            delete next[tempId];
+            return next;
+          });
+          clearSessionDraft(tempId);
+          return null;
+        }
+        if (activeContextKeyRef.current !== ctxKey) {
+          // Background provider: drop the temp tab from threads AND from its cached view
+          setThreadsById((prev) => {
+            if (!(tempId in prev)) return prev;
+            const next = { ...prev };
+            delete next[tempId];
+            return next;
+          });
+          const view = contextViewsRef.current[ctxKey];
+          if (view) {
+            const nextView = remapContextViewSession(view, tempId, null, prevActiveSid);
+            contextViewsRef.current[ctxKey] = nextView;
+            rememberDiscardedTemp(tempId, nextView.currentSessionId);
+          } else {
+            rememberDiscardedTemp(tempId, prevActiveSid || "");
+          }
+          return null;
+        }
         const restoreSid =
           prevActiveSid && prevActiveSid !== tempId && threadsByIdRef.current[prevActiveSid]
             ? prevActiveSid
             : openThreadIdsRef.current.find((id) => id !== tempId) || "";
+        rememberDiscardedTemp(tempId, restoreSid);
         if (restoreSid) {
           migrateSessionDraft(tempId, restoreSid);
         }
@@ -2895,20 +2847,195 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   };
 
   // Clear current chat tab in-place: instant optimistic UI reset + reuse idle worker in background (Cmd+K / Ctrl+K)
-  const clearingSessionRef = useRef(false);
   const pendingClearPromiseRef = useRef<Record<string, Promise<string | null>>>({});
+  // Temp tab id -> tab that replaced it after provisioning failed ("" = default draft slot).
+  // Lets a prompt queued on a discarded temp tab be restored into the composer the user now sees.
+  const discardedTempRedirectRef = useRef<Record<string, string>>({});
+  // The redirect is only read by a send already chained on the failed provisioning promise, so it
+  // can be dropped shortly after instead of accumulating for the component's lifetime.
+  const rememberDiscardedTemp = (tempId: string, targetKey: string) => {
+    discardedTempRedirectRef.current[tempId] = targetKey;
+    window.setTimeout(() => {
+      delete discardedTempRedirectRef.current[tempId];
+    }, 60_000);
+  };
+
+  // Single entry point for allocating a backend session (new thread, Cmd+K clear, temp-tab
+  // self-heal). Guarded by a 30s frontend timeout so a hung CLI/RPC never locks the composer;
+  // late responses after timeout are closed immediately instead of leaking.
+  const SESSION_PROVISION_TIMEOUT_MS = 30_000;
+  const provisionBackendSession = async (
+    targetProvider: AgentProvider,
+    dir: string,
+    model: string,
+    replaceSessionId?: string | null
+  ): Promise<AcpSessionInfo> => {
+    let timedOut = false;
+    let timerId: number | undefined;
+    const reqPromise = acpNewSession(
+      dir,
+      targetProvider,
+      model || null,
+      toReplaceableSessionId(replaceSessionId),
+      autoApprove
+    );
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerId = window.setTimeout(() => {
+        timedOut = true;
+        reject(new Error("Khởi tạo session quá thời gian (30s). Hãy thử gửi lại hoặc tạo tab mới."));
+      }, SESSION_PROVISION_TIMEOUT_MS);
+    });
+    try {
+      const info = await Promise.race([reqPromise, timeoutPromise]);
+      if (!info.sessionId || !info.sessionId.trim()) {
+        throw new Error("Agent returned an empty session ID.");
+      }
+      return info;
+    } catch (err) {
+      if (timedOut) {
+        void reqPromise
+          .then((lateInfo) => {
+            if (lateInfo?.sessionId?.trim()) {
+              void acpCloseSession(lateInfo.sessionId).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+      throw err;
+    } finally {
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    }
+  };
+
+  // Swap an optimistic tab (new-*/clearing-*) for its real backend session. Runs even when the user
+  // switched provider meanwhile (threadsById is global; the background provider's cached view is
+  // remapped) so a tab can never be restored later still stuck in isInitializing.
+  // Returns false when no tab can reach the session any more: it is then closed, never orphaned.
+  const commitProvisionedSession = (
+    ctxKey: string,
+    expectedEpoch: number,
+    tempId: string,
+    info: AcpSessionInfo,
+    preferredModel: string,
+    fallbackThread: ThreadState,
+    patch?: Partial<ThreadState>
+  ): boolean => {
+    const isActiveCtx = activeContextKeyRef.current === ctxKey;
+    const epochChanged = (connectEpochByCtxRef.current[ctxKey] || 0) !== expectedEpoch;
+    const tabClosed = isActiveCtx
+      ? !openThreadIdsRef.current.includes(tempId)
+      : !hasBackgroundTabFor(contextViewsRef.current[ctxKey], tempId);
+    if (epochChanged || tabClosed) {
+      rememberDiscardedTemp(tempId, activeSessionIdRef.current || "");
+      setThreadsById((prev) => {
+        if (!(tempId in prev)) return prev;
+        const next = { ...prev };
+        delete next[tempId];
+        return next;
+      });
+      clearSessionDraft(tempId);
+      void acpCloseSession(info.sessionId).catch(() => {});
+      return false;
+    }
+    const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
+    if (isActiveCtx && info.models.length > 0) setModels(info.models);
+    setThreadsById((prev) => {
+      const next = { ...prev };
+      const curTemp = next[tempId] || fallbackThread;
+      delete next[tempId];
+      next[info.sessionId] = {
+        ...curTemp,
+        ...patch,
+        sessionId: info.sessionId,
+        modelId: nextModel,
+        isInitializing: false,
+        errorMsg: null,
+      };
+      return next;
+    });
+    migrateSessionDraft(tempId, info.sessionId);
+    if (isActiveCtx) {
+      const nextOpen = openThreadIdsRef.current.includes(tempId)
+        ? openThreadIdsRef.current.map((id) => (id === tempId ? info.sessionId : id))
+        : openThreadIdsRef.current.includes(info.sessionId)
+          ? openThreadIdsRef.current
+          : [...openThreadIdsRef.current, info.sessionId];
+      openThreadIdsRef.current = nextOpen;
+      setOpenThreadIds((prev) => {
+        if (prev.includes(tempId)) {
+          return prev.map((id) => (id === tempId ? info.sessionId : id));
+        }
+        return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
+      });
+      if (activeSessionIdRef.current === tempId) {
+        setCurrentSessionId(info.sessionId);
+        activeSessionIdRef.current = info.sessionId;
+      }
+    }
+    const view = contextViewsRef.current[ctxKey];
+    if (view) {
+      contextViewsRef.current[ctxKey] = remapContextViewSession(view, tempId, info.sessionId);
+    }
+    return true;
+  };
+
+  // Re-provision a temp tab whose first provisioning failed, so sending on it self-heals.
+  const reprovisionTempSession = (tempId: string): Promise<string | null> => {
+    const inflight = pendingClearPromiseRef.current[tempId];
+    if (inflight) return inflight;
+    const thread = threadsByIdRef.current[tempId];
+    const targetDir = thread?.workspaceDir || workspaceDirRef.current || "";
+    if (!thread || !targetDir) return Promise.resolve(null);
+    const ctxKey = activeContextKeyRef.current;
+    const startEpoch = connectEpochByCtxRef.current[ctxKey] || 0;
+    const targetProvider = providerRef.current;
+    const preferredModel =
+      thread.modelId || defaultModelIdRef.current || getSavedModelId(targetProvider) || "";
+    updateThread(tempId, (t) => ({ ...t, isInitializing: true, errorMsg: null }));
+    setGlobalError(null);
+
+    const promise = (async (): Promise<string | null> => {
+      try {
+        const info = await provisionBackendSession(targetProvider, targetDir, preferredModel);
+        if (!commitProvisionedSession(ctxKey, startEpoch, tempId, info, preferredModel, thread)) {
+          return null;
+        }
+        return info.sessionId;
+      } catch (err) {
+        if ((connectEpochByCtxRef.current[ctxKey] || 0) !== startEpoch) return null;
+        updateThread(tempId, (t) => ({ ...t, isInitializing: false, errorMsg: String(err) }));
+        if (activeContextKeyRef.current === ctxKey) {
+          setGlobalError(String(err));
+        }
+        return null;
+      } finally {
+        delete pendingClearPromiseRef.current[tempId];
+      }
+    })();
+    pendingClearPromiseRef.current[tempId] = promise;
+    return promise;
+  };
+
   const handleClearCurrentSession = async () => {
-    if (clearingSessionRef.current) return;
     const targetDir = workspaceDir || activeThread?.workspaceDir || "";
     if (!targetDir || status !== "ready") return;
     const oldSessionId = activeSessionIdRef.current;
     const oldThread = oldSessionId ? threadsByIdRef.current[oldSessionId] : undefined;
+    // Cmd+K bypasses the disabled header button: never clear a tab that is still provisioning
+    if (
+      oldThread?.isInitializing ||
+      (oldSessionId && Boolean(pendingClearPromiseRef.current[oldSessionId]))
+    ) {
+      showRollbackNotice("Đang khởi tạo session…");
+      return;
+    }
     const ctxKey = activeContextKeyRef.current;
+    const startEpoch = connectEpochByCtxRef.current[ctxKey] || 0;
     const preferredModel =
       currentModelId || defaultModelIdRef.current || getSavedModelId(providerRef.current) || "";
     const wasStreaming = !!oldThread?.isStreaming;
+    const clearProvider = providerRef.current;
 
-    clearingSessionRef.current = true;
     setHistoryOpen(false);
     setGlobalError(null);
 
@@ -2965,9 +3092,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       }
       return prev.includes(tempId) ? prev : [...prev, tempId];
     });
+    const nextOpenClear =
+      oldSessionId && openThreadIdsRef.current.includes(oldSessionId)
+        ? openThreadIdsRef.current.map((id) => (id === oldSessionId ? tempId : id))
+        : openThreadIdsRef.current.includes(tempId)
+          ? openThreadIdsRef.current
+          : [...openThreadIdsRef.current, tempId];
+    openThreadIdsRef.current = nextOpenClear;
     setCurrentSessionId(tempId);
     activeSessionIdRef.current = tempId;
-    setSavedThreadId(targetDir, provider, null);
+    if (contextViewsRef.current[ctxKey]) {
+      contextViewsRef.current[ctxKey] = {
+        ...contextViewsRef.current[ctxKey],
+        openThreadIds: nextOpenClear,
+        currentSessionId: tempId,
+      };
+    }
+    setSavedThreadId(targetDir, clearProvider, null);
     if (oldSessionId) clearSessionDraft(oldSessionId);
     clearSessionDraft(tempId);
     setEditingQueueId(null);
@@ -2980,74 +3121,63 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           void acpCancel(oldSessionId).catch(() => {});
         }
 
-        const reuseId =
-          !wasStreaming &&
-          oldSessionId &&
-          !oldSessionId.startsWith("clearing-") &&
-          !oldSessionId.startsWith("new-")
-            ? oldSessionId
-            : null;
+        // Backend recycles the old idle worker when possible and fully closes oldSessionId once the
+        // new session exists — also when it was streaming or lives in another project's context.
+        const info = await provisionBackendSession(
+          clearProvider,
+          sessionDir,
+          preferredModel,
+          oldSessionId
+        );
 
-        let info;
-        if (oldThread?.workspaceDir && sessionDir !== oldThread.workspaceDir) {
-          const started = await acpStart(
-            sessionDir,
-            autoApprove,
-            provider,
-            false,
-            preferredModel || null
-          );
-          if (activeContextKeyRef.current !== ctxKey) return null;
-          info = threadsByIdRef.current[started.sessionId]
-            ? await acpNewSession(sessionDir, preferredModel || null, reuseId)
-            : started;
-        } else {
-          info = await acpNewSession(sessionDir, preferredModel || null, reuseId);
+        // Commit even if the user switched provider meanwhile so the tab never stays isInitializing
+        if (
+          !commitProvisionedSession(
+            ctxKey,
+            startEpoch,
+            tempId,
+            info,
+            preferredModel,
+            optimisticThread
+          )
+        ) {
+          return null;
         }
-
-        if (wasStreaming && oldSessionId && oldSessionId !== info.sessionId) {
-          void acpCloseSession(oldSessionId).catch(() => {});
+        if (activeContextKeyRef.current === ctxKey) {
+          void fetchSessions(targetDir, ctxKey);
         }
-
-        if (activeContextKeyRef.current !== ctxKey) return info.sessionId;
-
-        if (info.models.length > 0) setModels(info.models);
-        const nextModel = info.currentModelId || preferredModel || defaultModelIdRef.current;
-
-        setThreadsById((prev) => {
-          const next = { ...prev };
-          const curTemp = next[tempId] || optimisticThread;
-          delete next[tempId];
-          next[info.sessionId] = {
-            ...curTemp,
-            sessionId: info.sessionId,
-            modelId: nextModel,
-            isInitializing: false,
-          };
-          return next;
-        });
-        setOpenThreadIds((prev) => {
-          if (prev.includes(tempId)) {
-            return prev.map((id) => (id === tempId ? info.sessionId : id));
-          }
-          return prev.includes(info.sessionId) ? prev : [...prev, info.sessionId];
-        });
-        migrateSessionDraft(tempId, info.sessionId);
-        if (activeSessionIdRef.current === tempId) {
-          setCurrentSessionId(info.sessionId);
-          activeSessionIdRef.current = info.sessionId;
-        }
-        void fetchSessions(targetDir, ctxKey);
         return info.sessionId;
       } catch (err) {
-        updateThread(tempId, (t) => ({ ...t, isInitializing: false, errorMsg: String(err) }));
-        if (activeContextKeyRef.current === ctxKey) {
+        // The old thread is already gone from the UI: release its backend session so it never lingers
+        // as an orphan worker / stale primary that a later "new thread" would silently resume.
+        const replacedSid = toReplaceableSessionId(oldSessionId);
+        if (replacedSid) {
+          void acpCloseSession(replacedSid).catch(() => {});
+        }
+        if ((connectEpochByCtxRef.current[ctxKey] || 0) !== startEpoch) {
+          rememberDiscardedTemp(tempId, activeSessionIdRef.current || "");
+          setThreadsById((prev) => {
+            if (!(tempId in prev)) return prev;
+            const next = { ...prev };
+            delete next[tempId];
+            return next;
+          });
+          clearSessionDraft(tempId);
+          return null;
+        }
+        const isActiveCtx = activeContextKeyRef.current === ctxKey;
+        // Keep the temp tab but unlock it: the next send self-heals via reprovisionTempSession
+        updateThread(tempId, (t) => ({
+          ...t,
+          isInitializing: false,
+          errorMsg: isActiveCtx ? String(err) : t.errorMsg,
+        }));
+        if (isActiveCtx) {
           setGlobalError(String(err));
         }
         return null;
       } finally {
         delete pendingClearPromiseRef.current[tempId];
-        clearingSessionRef.current = false;
       }
     })();
 
@@ -3280,10 +3410,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const handleCloseThreadTab = (e: React.MouseEvent, sessionId: string) => {
     e.stopPropagation();
     const t = threadsById[sessionId];
+    // Streaming tabs cannot be closed mid-turn; initializing tabs CAN be closed — if their
+    // provisioning promise resolves later, commitProvisionedSession detects the closed tab and
+    // closes the orphaned backend session instead of resurrecting a ghost tab.
     if (t?.isStreaming || openThreadIds.length <= 1) return;
     const nextOpen = openThreadIds.filter((id) => id !== sessionId);
     setOpenThreadIds(nextOpen);
-    void acpCloseSession(sessionId).catch(() => {});
+    openThreadIdsRef.current = nextOpen;
+    const activeCtx = activeContextKeyRef.current;
+    if (contextViewsRef.current[activeCtx]) {
+      contextViewsRef.current[activeCtx] = remapContextViewSession(
+        contextViewsRef.current[activeCtx],
+        sessionId,
+        null,
+        nextOpen[0] || ""
+      );
+    }
+    if (isTempSessionId(sessionId)) {
+      rememberDiscardedTemp(sessionId, nextOpen[0] || "");
+    } else {
+      void acpCloseSession(sessionId).catch(() => {});
+    }
 
     const msgIdsToPrune = t ? t.messages.map((m) => m.id) : [];
     delete queueBySessionRef.current[sessionId];
@@ -3618,7 +3765,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     pastedImages.length > 0 ||
     selectedSkills.length > 0;
 
-  const showThreadTabs = openThreadIds.length > 1 || runningSessionIds.length > 0;
+  const showThreadTabs = openThreadIds.length > 0;
 
   return (
     <div
@@ -3681,20 +3828,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         onHistorySearchChange={setHistorySearch}
         onRefreshSessions={() => void fetchSessions(activeThread?.workspaceDir || workspaceDir)}
         onSelectSession={(sess) => void handleSelectSession(sess)}
-        onNewSession={handleNewSession}
+        projectOptions={projectOptions}
+        activeProjectDir={activeProjectDir}
+        onNewSession={(dir) => void handleNewSession(dir)}
         onClearCurrentSession={() => void handleClearCurrentSession()}
-        autoApprove={autoApprove}
-        onToggleAutoApprove={onToggleAutoApprove}
-        hasActiveStream={
-          runningCountByProvider.antigravity +
-            runningCountByProvider.codex +
-            runningCountByProvider.claude >
-          0
-        }
       />
 
       <ThreadTabsBar
         showThreadTabs={showThreadTabs}
+        showProjectBadge={projectOptions.length > 1}
         openThreadIds={openThreadIds}
         threadsById={threadsById}
         currentSessionId={currentSessionId}
@@ -3767,7 +3909,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         >
           {isLoadingHistory && (
             <div className="chat-system">
-              <LogoLoading size={14} className="inline-logo-loading" />
+              <LogoLoading size={18} className="inline-logo-loading" />
               Đang tải lịch sử thread...
             </div>
           )}
@@ -3899,7 +4041,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         effectiveFocusedProject={effectiveFocusedProject}
         effectiveFocusedProjectLabel={effectiveFocusedProjectLabel}
         onSelectThreadProject={handleSelectThreadProject}
-        onBrowseThreadProject={() => void handleBrowseThreadProject()}
         modelMenuRef={modelMenuRef}
         modelMenuOpen={modelMenuOpen}
         setModelMenuOpen={setModelMenuOpen}

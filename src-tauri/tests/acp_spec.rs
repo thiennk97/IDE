@@ -579,4 +579,170 @@ mod describe_permission_gate {
         let nested = json!({ "item": { "threadId": "thr-nested" } });
         assert_eq!(extract_codex_approval_session_id(&nested), "thr-nested");
     }
+
+    #[test]
+    fn it_never_reuses_empty_session_id_on_live_context_after_project_switch() {
+        use matchbox_ide_lib::acp::{decide_existing_context_reuse, ExistingContextReuse};
+
+        // Live context with active session -> reuse as-is
+        assert_eq!(
+            decide_existing_context_reuse(true, true, "sess-proj-a"),
+            ExistingContextReuse::ReuseSession
+        );
+        // Live context whose session_id was cleared by acp_close_session during project switch ->
+        // must allocate a fresh session instead of returning ""
+        assert_eq!(
+            decide_existing_context_reuse(true, true, ""),
+            ExistingContextReuse::CreateNewSession
+        );
+        assert_eq!(
+            decide_existing_context_reuse(true, true, "   "),
+            ExistingContextReuse::CreateNewSession
+        );
+        // Dead context or auto_approve mismatch -> restart context
+        assert_eq!(
+            decide_existing_context_reuse(false, true, "sess-proj-a"),
+            ExistingContextReuse::RestartContext
+        );
+        assert_eq!(
+            decide_existing_context_reuse(true, false, "sess-proj-a"),
+            ExistingContextReuse::RestartContext
+        );
+    }
+
+    #[test]
+    fn it_hands_primary_session_to_a_live_sibling_when_primary_tab_closes() {
+        use matchbox_ide_lib::acp::next_primary_session_after_close;
+
+        let siblings = vec!["sess-c".to_string(), "sess-b".to_string()];
+        // Closing a non-primary tab never touches the primary
+        assert_eq!(next_primary_session_after_close("sess-a", "sess-b", &siblings), None);
+        // Closing the primary hands over deterministically to a live sibling (never "")
+        assert_eq!(
+            next_primary_session_after_close("sess-a", "sess-a", &siblings),
+            Some("sess-b".to_string())
+        );
+        // The closing session and blank ids are never picked
+        let noisy = vec!["sess-a".to_string(), "  ".to_string(), "sess-z".to_string()];
+        assert_eq!(
+            next_primary_session_after_close("sess-a", "sess-a", &noisy),
+            Some("sess-z".to_string())
+        );
+        // No sibling left -> cleared so acp_start allocates a fresh session
+        assert_eq!(
+            next_primary_session_after_close("sess-a", "sess-a", &[]),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn it_rejects_empty_or_whitespace_session_ids() {
+        use matchbox_ide_lib::acp::validate_non_empty_session_id;
+
+        assert!(validate_non_empty_session_id("").is_err());
+        assert!(validate_non_empty_session_id("   ").is_err());
+        assert!(validate_non_empty_session_id("\t\n").is_err());
+        assert!(validate_non_empty_session_id("sess-123").is_ok());
+    }
+
+    #[test]
+    fn it_routes_new_session_to_live_matching_context_or_starts_fresh() {
+        use matchbox_ide_lib::acp::{
+            decide_new_session_route, should_restart_after_session_alloc_failure, NewSessionRoute,
+        };
+
+        assert_eq!(
+            decide_new_session_route(Some(true), true),
+            NewSessionRoute::UseLiveContext
+        );
+        assert_eq!(
+            decide_new_session_route(Some(true), false),
+            NewSessionRoute::StartContext
+        );
+        assert_eq!(
+            decide_new_session_route(Some(false), true),
+            NewSessionRoute::StartContext
+        );
+        assert_eq!(
+            decide_new_session_route(None, true),
+            NewSessionRoute::StartContext
+        );
+
+        // Live context failure surfaces the real error instead of killing background threads
+        assert!(!should_restart_after_session_alloc_failure(Some(true)));
+        assert!(should_restart_after_session_alloc_failure(Some(false)));
+        assert!(should_restart_after_session_alloc_failure(None));
+    }
+
+    #[test]
+    fn it_marks_replaced_session_for_full_close_regardless_of_context() {
+        use matchbox_ide_lib::acp::replaced_session_to_close;
+
+        assert_eq!(
+            replaced_session_to_close(Some("sess-old"), "sess-new"),
+            Some("sess-old".to_string())
+        );
+        assert_eq!(replaced_session_to_close(Some("sess-same"), "sess-same"), None);
+        assert_eq!(replaced_session_to_close(Some("   "), "sess-new"), None);
+        assert_eq!(replaced_session_to_close(None, "sess-new"), None);
+    }
+
+    #[test]
+    fn it_scopes_context_lookup_to_explicit_provider_without_cross_provider_fallback() {
+        use matchbox_ide_lib::acp::{pick_scoped_context_key, AgentProvider};
+
+        let contexts = vec![
+            ("antigravity::/proj-a".to_string(), AgentProvider::Antigravity),
+            ("codex::/proj-a".to_string(), AgentProvider::Codex),
+            ("codex::/proj-b".to_string(), AgentProvider::Codex),
+        ];
+
+        // Even when global active_provider/active_key points to Codex, explicit Antigravity selects Antigravity
+        assert_eq!(
+            pick_scoped_context_key(
+                Some(AgentProvider::Antigravity),
+                AgentProvider::Codex,
+                Some("/proj-a"),
+                Some("codex::/proj-a"),
+                &contexts
+            ),
+            Some("antigravity::/proj-a".to_string())
+        );
+
+        // Explicit provider with no context for that provider returns None (never falls back to Codex)
+        assert_eq!(
+            pick_scoped_context_key(
+                Some(AgentProvider::Claude),
+                AgentProvider::Codex,
+                Some("/proj-a"),
+                Some("codex::/proj-a"),
+                &contexts
+            ),
+            None
+        );
+
+        // Explicit Codex without workspace prefers active_key if same provider, else deterministic key
+        assert_eq!(
+            pick_scoped_context_key(
+                Some(AgentProvider::Codex),
+                AgentProvider::Antigravity,
+                None,
+                Some("antigravity::/proj-a"),
+                &contexts
+            ),
+            Some("codex::/proj-a".to_string())
+        );
+
+        // Unspecified provider preserves legacy active_provider/active_key lookup
+        assert_eq!(
+            pick_scoped_context_key(
+                None,
+                AgentProvider::Codex,
+                Some("/proj-missing"),
+                Some("codex::/proj-b"),
+                &contexts
+            ),
+            Some("codex::/proj-b".to_string())
+        );
+    }
 }

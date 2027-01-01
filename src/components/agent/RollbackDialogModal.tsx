@@ -57,7 +57,7 @@ export const RollbackDialogModal: React.FC<RollbackDialogModalProps> = ({
           </div>
           {dialog.loading ? (
             <div className="rollback-loading">
-              <LogoLoading size={14} />
+              <LogoLoading size={18} />
               <span>Đang quét các file đã thay đổi...</span>
             </div>
           ) : dialog.error ? (

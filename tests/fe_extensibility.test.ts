@@ -31,10 +31,26 @@ import {
 } from "../src/lib/toolDetailUtils";
 import { computeDragSwapTarget, reorderItemByIndex } from "../src/lib/tabOrderUtils";
 import {
+  canReuseStartedSession,
+  hasBackgroundTabFor,
+  hasFocusCwdMismatch,
+  isTempSessionId,
+  remapContextViewSession,
+  restoreUnsentComposerDraft,
+  shouldInvalidateCachedView,
+  toReplaceableSessionId,
+} from "../src/components/agent/agentUtils";
+import {
   splitMarkdownChunks,
   splitMarkdownChunksIncremental,
   type IncrementalMarkdownCache,
 } from "../src/components/ChatMarkdown";
+import {
+  UPDATE_REFRESH_BEFORE_INSTALL_MS,
+  shouldRefreshBeforeInstall,
+  shouldRunBackgroundUpdateCheck,
+} from "../src/lib/updateUtils";
+import { parseUnifiedDiff } from "../src/lib/diffUtils";
 import type { AgentSkillInfo, CustomLspConfig } from "../src/lib/tauri";
 
 function makeLsp(partial: Partial<CustomLspConfig> & Pick<CustomLspConfig, "id">): CustomLspConfig {
@@ -663,4 +679,293 @@ test("normalizeForCompare unifies slashes, trailing separators, and Windows driv
   assert.equal(normalizeForCompare("C:\\Repo\\Src\\"), normalizeForCompare("c:/repo/src"));
   assert.equal(normalizeForCompare("/Users/dev/app/"), normalizeForCompare("/Users/dev/app"));
   assert.notEqual(normalizeForCompare("/Users/dev/App"), normalizeForCompare("/Users/dev/app"));
+});
+
+test("canReuseStartedSession rejects empty, whitespace, excluded, and already-open session IDs", () => {
+  const openThreads = { "sess-a": { sessionId: "sess-a" } };
+  assert.equal(canReuseStartedSession("", openThreads), false);
+  assert.equal(canReuseStartedSession("   ", openThreads), false);
+  assert.equal(canReuseStartedSession(null, openThreads), false);
+  assert.equal(canReuseStartedSession(undefined, openThreads), false);
+  assert.equal(canReuseStartedSession("sess-a", openThreads), false);
+  assert.equal(canReuseStartedSession("sess-b", openThreads, "sess-b"), false);
+  assert.equal(canReuseStartedSession("sess-b", openThreads, "sess-old"), true);
+});
+
+test("isTempSessionId only flags optimistic new-/clearing- tab ids", () => {
+  assert.equal(isTempSessionId("new-123-ab"), true);
+  assert.equal(isTempSessionId("clearing-123-ab"), true);
+  assert.equal(isTempSessionId("sess-new-1"), false);
+  assert.equal(isTempSessionId(""), false);
+  assert.equal(isTempSessionId(undefined), false);
+});
+
+test("remapContextViewSession resolves or drops a background temp tab without leaving it current", () => {
+  const view = { openThreadIds: ["sess-a", "new-1"], currentSessionId: "new-1", label: "x" };
+  const resolved = remapContextViewSession(view, "new-1", "sess-b");
+  assert.deepEqual(resolved.openThreadIds, ["sess-a", "sess-b"]);
+  assert.equal(resolved.currentSessionId, "sess-b");
+  assert.equal(resolved.label, "x");
+
+  const deduped = remapContextViewSession(view, "new-1", "sess-a");
+  assert.deepEqual(deduped.openThreadIds, ["sess-a"]);
+  assert.equal(deduped.currentSessionId, "sess-a");
+
+  const dropped = remapContextViewSession(view, "new-1", null, "sess-a");
+  assert.deepEqual(dropped.openThreadIds, ["sess-a"]);
+  assert.equal(dropped.currentSessionId, "sess-a");
+
+  const droppedNoFallback = remapContextViewSession(view, "new-1", null, "gone");
+  assert.equal(droppedNoFallback.currentSessionId, "sess-a");
+  const droppedLast = remapContextViewSession(
+    { openThreadIds: ["new-1"], currentSessionId: "new-1" },
+    "new-1",
+    null
+  );
+  assert.deepEqual(droppedLast.openThreadIds, []);
+  assert.equal(droppedLast.currentSessionId, "");
+
+  const untouched = remapContextViewSession(
+    { openThreadIds: ["sess-a", "new-1"], currentSessionId: "sess-a" },
+    "new-1",
+    null
+  );
+  assert.equal(untouched.currentSessionId, "sess-a");
+});
+
+test("restoreUnsentComposerDraft puts a failed prompt back without clobbering newer input", () => {
+  const empty = { input: "", lineRefs: [], attachedPaths: [], pastedImages: [], selectedSkills: [] };
+  const img = { id: "img-1", name: "a.png", mimeType: "image/png", dataBase64: "AA==" };
+  const skill = { id: "review", name: "Review", path: "/s/review.md", scope: "user" };
+  const unsent = {
+    input: "fix the bug",
+    lineRefs: [{ path: "/a.ts", lineRange: "L1-L2" }],
+    attachedPaths: ["/a.ts"],
+    pastedImages: [img],
+    selectedSkills: [skill],
+  } as any;
+
+  // Empty composer -> restored verbatim
+  assert.deepEqual(restoreUnsentComposerDraft(empty, unsent), unsent);
+  // Nothing unsent -> composer untouched (same reference)
+  const typed = { ...empty, input: "new text" };
+  assert.equal(restoreUnsentComposerDraft(typed, empty), typed);
+
+  // User typed meanwhile -> unsent first, newer text kept, attachments merged & deduped
+  const merged = restoreUnsentComposerDraft(
+    {
+      input: "new text",
+      lineRefs: [{ path: "/a.ts", lineRange: "L1-L2" }, { path: "/b.ts", lineRange: "L5" }],
+      attachedPaths: ["/a.ts", "/b.ts"],
+      pastedImages: [img],
+      selectedSkills: [skill],
+    } as any,
+    unsent
+  );
+  assert.equal(merged.input, "fix the bug\nnew text");
+  assert.deepEqual(merged.attachedPaths, ["/a.ts", "/b.ts"]);
+  assert.equal(merged.lineRefs.length, 2);
+  assert.equal(merged.pastedImages.length, 1);
+  assert.equal(merged.selectedSkills.length, 1);
+
+  // Attachment-only unsent prompt keeps the user's newer text as-is
+  const attachOnly = restoreUnsentComposerDraft(typed, { ...empty, attachedPaths: ["/c.ts"] });
+  assert.equal(attachOnly.input, "new text");
+  assert.deepEqual(attachOnly.attachedPaths, ["/c.ts"]);
+});
+
+test("toReplaceableSessionId only forwards real backend sessions for server-side replacement", () => {
+  assert.equal(toReplaceableSessionId("sess-1"), "sess-1");
+  assert.equal(toReplaceableSessionId("  sess-2  "), "sess-2");
+  assert.equal(toReplaceableSessionId("new-123-ab"), null);
+  assert.equal(toReplaceableSessionId("clearing-123-ab"), null);
+  assert.equal(toReplaceableSessionId(""), null);
+  assert.equal(toReplaceableSessionId("   "), null);
+  assert.equal(toReplaceableSessionId(null), null);
+  assert.equal(toReplaceableSessionId(undefined), null);
+});
+
+test("hasBackgroundTabFor checks whether a background view still owns an optimistic tab", () => {
+  assert.equal(hasBackgroundTabFor(undefined, "new-1"), false);
+  assert.equal(hasBackgroundTabFor({ openThreadIds: ["sess-a"] }, "new-1"), false);
+  assert.equal(hasBackgroundTabFor({ openThreadIds: ["sess-a", "new-1"] }, "new-1"), true);
+});
+
+test("shouldInvalidateCachedView preserves views while a temp tab is mid-provisioning", () => {
+  assert.equal(shouldInvalidateCachedView("sess-a", ["sess-a"], false), false);
+  assert.equal(shouldInvalidateCachedView("sess-b", ["sess-a"], false), true);
+  assert.equal(shouldInvalidateCachedView("sess-a", ["clearing-1"], true), false);
+  assert.equal(shouldInvalidateCachedView("", ["sess-a"], false), false);
+  assert.equal(shouldInvalidateCachedView(null, ["sess-a"], false), false);
+});
+
+test("hasFocusCwdMismatch flags only when a non-empty focus differs from the session cwd", () => {
+  assert.equal(hasFocusCwdMismatch("/ws/proj-a", "/ws/proj-b"), true);
+  assert.equal(hasFocusCwdMismatch("/ws/proj-a", "/ws/proj-a"), false);
+  assert.equal(hasFocusCwdMismatch("/ws/proj-a/", "/ws/proj-a"), false);
+  assert.equal(hasFocusCwdMismatch("/ws/proj-a", ""), false);
+  assert.equal(hasFocusCwdMismatch("", "/ws/proj-b"), false);
+  assert.equal(hasFocusCwdMismatch(null, "/ws/proj-b"), false);
+  assert.equal(hasFocusCwdMismatch("/ws/proj-a", undefined), false);
+});
+
+test("shouldRunBackgroundUpdateCheck still polls when an update is already available so latest.json stays fresh", () => {
+  const now = 10 * 60 * 1000;
+  // Already have an available update -> background check MUST still run to pick up newer releases
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      status: "available",
+      isChecking: false,
+      modalOpen: false,
+      now,
+      lastCheckAt: 0,
+      minIntervalMs: 5 * 60 * 1000,
+    }),
+    true
+  );
+  // Blocked when modal is open, already checking, downloading/installing, or within throttle window
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      status: "available",
+      isChecking: false,
+      modalOpen: true,
+      now,
+      lastCheckAt: 0,
+      minIntervalMs: 0,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      status: "downloading",
+      isChecking: false,
+      modalOpen: false,
+      now,
+      lastCheckAt: 0,
+      minIntervalMs: 0,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      status: "installing",
+      isChecking: false,
+      modalOpen: false,
+      now,
+      lastCheckAt: 0,
+      minIntervalMs: 0,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRunBackgroundUpdateCheck({
+      status: "available",
+      isChecking: false,
+      modalOpen: false,
+      now,
+      lastCheckAt: now - 60_000,
+      minIntervalMs: 5 * 60 * 1000,
+    }),
+    false
+  );
+});
+
+test("shouldRefreshBeforeInstall enforces freshness window before downloadAndInstall", () => {
+  assert.equal(shouldRefreshBeforeInstall(50_000, 0), true);
+  assert.equal(
+    shouldRefreshBeforeInstall(50_000, 50_000 - UPDATE_REFRESH_BEFORE_INSTALL_MS + 1),
+    false
+  );
+  assert.equal(
+    shouldRefreshBeforeInstall(50_000, 50_000 - UPDATE_REFRESH_BEFORE_INSTALL_MS),
+    true
+  );
+});
+
+test("parseUnifiedDiff tracks old/new line numbers, strips +/- signs cleanly, and counts stats", () => {
+  const sample = [
+    "diff --git a/src/foo.ts b/src/foo.ts",
+    "index 1111111..2222222 100644",
+    "--- a/src/foo.ts",
+    "+++ b/src/foo.ts",
+    "@@ -10,4 +10,5 @@ export function demo() {",
+    "   const a = 1;",
+    "-  const b = 2;",
+    "+  const b = 3;",
+    "+  const c = 4;",
+    "   return a + b;",
+    "",
+  ].join("\r\n");
+
+  const parsed = parseUnifiedDiff(sample);
+  assert.equal(parsed.addedCount, 2);
+  assert.equal(parsed.removedCount, 1);
+  assert.equal(parsed.truncated, false);
+  assert.equal(parsed.rows.length, 6);
+
+  assert.equal(parsed.rows[0].kind, "hunk");
+  assert.equal(parsed.rows[0].oldLineNo, null);
+  assert.equal(parsed.rows[0].newLineNo, null);
+
+  assert.deepEqual(parsed.rows[1], {
+    kind: "context",
+    oldLineNo: 10,
+    newLineNo: 10,
+    sign: " ",
+    text: "  const a = 1;",
+  });
+  assert.deepEqual(parsed.rows[2], {
+    kind: "del",
+    oldLineNo: 11,
+    newLineNo: null,
+    sign: "-",
+    text: "  const b = 2;",
+  });
+  assert.deepEqual(parsed.rows[3], {
+    kind: "add",
+    oldLineNo: null,
+    newLineNo: 11,
+    sign: "+",
+    text: "  const b = 3;",
+  });
+  assert.deepEqual(parsed.rows[4], {
+    kind: "add",
+    oldLineNo: null,
+    newLineNo: 12,
+    sign: "+",
+    text: "  const c = 4;",
+  });
+  assert.deepEqual(parsed.rows[5], {
+    kind: "context",
+    oldLineNo: 12,
+    newLineNo: 13,
+    sign: " ",
+    text: "  return a + b;",
+  });
+});
+
+test("parseUnifiedDiff handles truncation and multi-file commit diffs", () => {
+  const multi = [
+    "diff --git a/a.ts b/a.ts",
+    "--- a/a.ts",
+    "+++ b/a.ts",
+    "@@ -1,1 +1,1 @@",
+    "-old",
+    "+new",
+    "diff --git a/b.ts b/b.ts",
+    "--- a/b.ts",
+    "+++ b/b.ts",
+    "@@ -5,1 +5,1 @@",
+    "+added",
+  ].join("\n");
+
+  const parsed = parseUnifiedDiff(multi);
+  assert.equal(parsed.addedCount, 2);
+  assert.equal(parsed.removedCount, 1);
+  assert.equal(parsed.rows.some((r) => r.kind === "meta" && r.text === "File: b.ts"), true);
+
+  const capped = parseUnifiedDiff(multi, 2);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.rows.length, 2);
+  assert.equal(capped.totalLines, 6);
 });

@@ -627,37 +627,51 @@ export const acpStart = (
     preferredModelId: preferredModelId || null,
   });
 
+/**
+ * Allocates a new session on the `(provider, workspaceDir)` context, starting it on demand.
+ * `provider` is required so the backend never resolves the global *active* provider (which any
+ * in-flight acpStart may have changed). `reuseSessionId` is closed by the backend once the new
+ * session exists, in whichever context owns it.
+ */
 export const acpNewSession = (
   workspaceDir: string,
+  provider: AgentProvider,
   modelId?: string | null,
-  reuseSessionId?: string | null
+  reuseSessionId?: string | null,
+  autoApprove = true
 ) =>
   invoke<AcpSessionInfo>("acp_new_session", {
     workspaceDir,
     modelId: modelId || null,
     reuseSessionId: reuseSessionId || null,
+    provider,
+    autoApprove,
   });
 
 export const acpListSessions = (
   workspaceDir?: string,
   openProjects?: string[],
-  includeAll?: boolean
+  includeAll?: boolean,
+  provider?: AgentProvider | null
 ) =>
   invoke<AcpSessionSummary[]>("acp_list_sessions", {
     workspaceDir: workspaceDir || null,
     openProjects: openProjects && openProjects.length > 0 ? openProjects : null,
     includeAll: !!includeAll,
+    provider: provider || null,
   });
 
 export const acpLoadSession = (
   workspaceDir: string,
   sessionId: string,
-  preferredModelId?: string | null
+  preferredModelId?: string | null,
+  provider?: AgentProvider | null
 ) =>
   invoke<AcpSessionInfo>("acp_load_session", {
     workspaceDir,
     sessionId,
     preferredModelId: preferredModelId || null,
+    provider: provider || null,
   });
 
 export const acpPrompt = (

@@ -611,10 +611,6 @@
   background: var(--border);
 }
 
-.project-browse-opt {
-  color: var(--text-muted);
-}
-
 .model-picker-btn {
   display: inline-flex;
   align-items: center;

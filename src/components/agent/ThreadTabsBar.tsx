@@ -15,6 +15,7 @@ interface ThreadTabDragGhost {
 
 interface ThreadTabsBarProps {
   showThreadTabs: boolean;
+  showProjectBadge?: boolean;
   openThreadIds: string[];
   threadsById: Record<string, ThreadState>;
   currentSessionId: string;
@@ -41,6 +42,7 @@ interface ThreadTabsBarProps {
 
 export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
   showThreadTabs,
+  showProjectBadge = false,
   openThreadIds,
   threadsById,
   currentSessionId,
@@ -81,6 +83,8 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
             if (!t) return null;
             const isActive = tid === currentSessionId;
             const isDragging = threadTabDragGhost?.id === tid;
+            const projectDir = t.focusedProjectDir || t.workspaceDir || "";
+            const projectLabel = projectDir ? pathBasename(projectDir) : "";
             return (
               <div
                 key={tid}
@@ -94,7 +98,7 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
                   if (suppressThreadTabClickRef.current) return;
                   onSwitchThreadTab(tid);
                 }}
-                title={`${t.title}${t.focusedProjectDir ? ` (${pathBasename(t.focusedProjectDir)})` : ""}`}
+                title={`${projectLabel ? `[${projectLabel}] ` : ""}${t.title}`}
               >
                 {pendingPermissionCounts && pendingPermissionCounts[tid] > 0 ? (
                   <span
@@ -102,10 +106,13 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
                     title={`Chờ duyệt ${pendingPermissionCounts[tid]} quyền`}
                   />
                 ) : t.isStreaming ? (
-                  <LogoLoading size={13} className="thread-tab-spinner" />
+                  <LogoLoading size={18} className="thread-tab-spinner" />
                 ) : t.hasUnreadDone ? (
                   <span className="thread-tab-done-dot" />
                 ) : null}
+                {showProjectBadge && projectLabel && (
+                  <span className="agent-thread-tab-project">{projectLabel}</span>
+                )}
                 <span className="agent-thread-tab-title">{t.title}</span>
                 {t.queue.length > 0 && (
                   <span className="thread-tab-queue-badge">
@@ -136,6 +143,8 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
         {threadTabDragGhost && (() => {
           const gt = threadsById[threadTabDragGhost.id];
           if (!gt) return null;
+          const ghostProjectDir = gt.focusedProjectDir || gt.workspaceDir || "";
+          const ghostProjectLabel = ghostProjectDir ? pathBasename(ghostProjectDir) : "";
           return (
             <div
               ref={threadTabGhostElRef}
@@ -149,10 +158,13 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
               aria-hidden="true"
             >
               {gt.isStreaming ? (
-                <LogoLoading size={13} className="thread-tab-spinner" />
+                <LogoLoading size={18} className="thread-tab-spinner" />
               ) : gt.hasUnreadDone ? (
                 <span className="thread-tab-done-dot" />
               ) : null}
+              {showProjectBadge && ghostProjectLabel && (
+                <span className="agent-thread-tab-project">{ghostProjectLabel}</span>
+              )}
               <span className="agent-thread-tab-title">{gt.title}</span>
               {gt.queue.length > 0 && (
                 <span className="thread-tab-queue-badge">+{gt.queue.length}</span>
@@ -215,7 +227,7 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
                       }
                     }}
                   >
-                    <LogoLoading size={11} />
+                    <LogoLoading size={15} />
                     <span className="agent-subagent-item-title">{rt.title}</span>
                     <span className="agent-subagent-item-thread">
                       {rt.sessionId === currentSessionId ? "Đang xem" : "Chạy nền"}

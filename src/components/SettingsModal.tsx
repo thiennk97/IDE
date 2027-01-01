@@ -364,14 +364,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     fonts: true,
     editor: false,
     files: false,
-    agent: false,
   });
   const toggleGroup = (key: string) =>
     setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const allGroupsOpen = Object.values(openGroups).every(Boolean);
   const toggleAllGroups = () => {
     const next = !allGroupsOpen;
-    setOpenGroups({ ui: next, fonts: next, editor: next, files: next, agent: next });
+    setOpenGroups({ ui: next, fonts: next, editor: next, files: next });
   };
   const [openGuideGroups, setOpenGuideGroups] = useState<Record<FeatureGuideGroupId, boolean>>({
     agent: true,
@@ -1340,40 +1339,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </button>
                       </div>
                     )}
-                  </div>
-                )}
-              </section>
-
-              {/* 5. Agent AI */}
-              <section className={`settings-group-card ${openGroups.agent ? "open" : ""}`}>
-                <button
-                  type="button"
-                  className="settings-group-header"
-                  onClick={() => toggleGroup("agent")}
-                >
-                  {openGroups.agent ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <Sparkles size={13} className="settings-group-icon" />
-                  <span className="settings-group-title">Agent AI</span>
-                  <span className="settings-group-summary">
-                    {settings.autoApproveAgent ? "Auto-Approve" : "Hỏi xác nhận"}
-                  </span>
-                </button>
-                {openGroups.agent && (
-                  <div className="settings-group-body">
-                    <label className="settings-row clickable">
-                      <div className="settings-info">
-                        <div className="settings-label">Tự động duyệt quyền Agent (Auto-Approve)</div>
-                        <div className="settings-desc">
-                          Cho phép Agent tự chạy lệnh & sửa file không cần hỏi từng bước
-                        </div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={settings.autoApproveAgent}
-                        onChange={(e) => patch("autoApproveAgent", e.target.checked)}
-                        className="settings-toggle"
-                      />
-                    </label>
                   </div>
                 )}
               </section>
