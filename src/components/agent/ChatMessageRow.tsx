@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -17,6 +17,7 @@ import { FileIcon } from "../FileIcon";
 import { ChatMarkdown } from "../ChatMarkdown";
 import { ChatImageThumb, type ChatPreviewImage } from "../ChatImageLightbox";
 import { extractUserMessageImages } from "../../lib/chatImageUtils";
+import { formatToolPayloadForDisplay, hasToolDetailContent } from "../../lib/toolDetailUtils";
 import {
   isImageFilePath,
   isLikelyFileRef,
@@ -252,6 +253,156 @@ export const StreamingActivityBar: React.FC<{
   );
 };
 
+const ToolCallAccordionRow: React.FC<{ tool: ToolCallItem }> = React.memo(({ tool }) => {
+  const [expanded, setExpanded] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<"in" | "out" | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const hasDetails = useMemo(
+    () => hasToolDetailContent(tool.rawInput) || hasToolDetailContent(tool.rawOutput),
+    [tool.rawInput, tool.rawOutput]
+  );
+
+  // Lazy-format payloads ONLY when the accordion is expanded (zero JSON.stringify cost while collapsed)
+  const inputText = useMemo(
+    () => (expanded ? formatToolPayloadForDisplay(tool.rawInput) : null),
+    [expanded, tool.rawInput]
+  );
+  const outputText = useMemo(
+    () => (expanded ? formatToolPayloadForDisplay(tool.rawOutput) : null),
+    [expanded, tool.rawOutput]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyDetail = (kind: "in" | "out", text: string) => {
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        setCopiedKey(kind);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedKey(null);
+        }, 1200);
+      })
+      .catch(() => {});
+  };
+
+  return (
+    <div className={`tool-accordion-item ${tool.status}`}>
+      <div
+        className={`tool-pill ${tool.status} ${hasDetails ? "clickable" : ""}`}
+        onClick={hasDetails ? () => setExpanded((v) => !v) : undefined}
+        role={hasDetails ? "button" : undefined}
+        tabIndex={hasDetails ? 0 : undefined}
+        onKeyDown={
+          hasDetails
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setExpanded((v) => !v);
+                }
+              }
+            : undefined
+        }
+      >
+        {tool.status === "completed" ? (
+          <CheckCircle2 size={12} />
+        ) : tool.status === "failed" ? (
+          <XCircle size={12} />
+        ) : (
+          <StepDotsSpinner />
+        )}
+        <span className="tool-title">{tool.title}</span>
+        {hasDetails && (
+          <span className="tool-expand-chevron">
+            {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          </span>
+        )}
+      </div>
+      {expanded && hasDetails && Boolean(inputText || outputText) && (
+        <div className="tool-detail-panel">
+          {inputText && (
+            <div className="tool-detail-section">
+              <div className="tool-detail-header">
+                <span>Input</span>
+                <button
+                  type="button"
+                  className="tool-detail-copy-btn"
+                  onClick={() => handleCopyDetail("in", inputText)}
+                >
+                  {copiedKey === "in" ? <Check size={10} /> : <Copy size={10} />}
+                  <span>{copiedKey === "in" ? "Copied" : "Copy"}</span>
+                </button>
+              </div>
+              <pre className="tool-detail-pre">{inputText}</pre>
+            </div>
+          )}
+          {outputText && (
+            <div className="tool-detail-section">
+              <div className="tool-detail-header">
+                <span>Output</span>
+                <button
+                  type="button"
+                  className="tool-detail-copy-btn"
+                  onClick={() => handleCopyDetail("out", outputText)}
+                >
+                  {copiedKey === "out" ? <Check size={10} /> : <Copy size={10} />}
+                  <span>{copiedKey === "out" ? "Copied" : "Copy"}</span>
+                </button>
+              </div>
+              <pre className="tool-detail-pre">{outputText}</pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const ToolStepsAccordionCard: React.FC<{ tools: ToolCallItem[] }> = React.memo(({ tools }) => {
+  const [collapsed, setCollapsed] = useState(false);
+  if (tools.length === 0) return null;
+  const doneCount = tools.filter((t) => t.status === "completed").length;
+  const allDone = doneCount === tools.length;
+  const hasRunning = tools.some((t) => t.status !== "completed" && t.status !== "failed");
+  const showHeader = tools.length >= 6 && allDone;
+
+  return (
+    <div className={`chat-steps-card ${allDone ? "all-done" : hasRunning ? "running" : ""}`}>
+      {showHeader && (
+        <button
+          type="button"
+          className="chat-steps-header"
+          onClick={() => setCollapsed((v) => !v)}
+        >
+          {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+          <span>
+            Hoàn thành {doneCount}/{tools.length} đầu mục
+          </span>
+        </button>
+      )}
+      {!collapsed && (
+        <div className="tool-list compact">
+          {tools.map((tool) => (
+            <ToolCallAccordionRow key={tool.id} tool={tool} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const StepsChecklistCard: React.FC<{
   steps: PlanStepItem[];
 }> = ({ steps }) => {
@@ -481,17 +632,7 @@ export const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
 
     const visibleTools = (msg.tools || []).filter((t) => !isPlanMetaTool(t.title, t.kind));
     const hasExplicitPlan = Boolean(msg.plan && msg.plan.length > 0);
-    const checklistSteps: PlanStepItem[] = hasExplicitPlan
-      ? msg.plan!
-      : visibleTools.map((t) => ({
-          content: t.title,
-          status:
-            t.status === "completed"
-              ? "completed"
-              : t.status === "failed"
-                ? "failed"
-                : "in_progress",
-        }));
+    const checklistSteps: PlanStepItem[] = hasExplicitPlan ? msg.plan! : [];
 
     const latestTool = visibleTools.length > 0 ? visibleTools[visibleTools.length - 1] : null;
     const activeToolCount = visibleTools.filter(
@@ -499,7 +640,7 @@ export const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     ).length;
 
     return (
-      <div className="chat-msg assistant">
+      <div className={`chat-msg assistant${isCurrentStreamingBubble ? " streaming" : ""}`}>
         {msg.thoughts && (
           <div className="thought-box">
             <button className="thought-toggle" onClick={() => onToggleThought(msg.id)}>
@@ -527,23 +668,19 @@ export const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             {toolsExpanded && (
               <div className="tool-list compact">
                 {visibleTools.map((tool) => (
-                  <div key={tool.id} className={`tool-pill ${tool.status}`}>
-                    {tool.status === "completed" ? (
-                      <CheckCircle2 size={12} />
-                    ) : tool.status === "failed" ? (
-                      <XCircle size={12} />
-                    ) : (
-                      <StepDotsSpinner />
-                    )}
-                    <span className="tool-title">{tool.title}</span>
-                  </div>
+                  <ToolCallAccordionRow key={tool.id} tool={tool} />
                 ))}
               </div>
             )}
           </div>
         )}
 
-        {checklistSteps.length > 0 && <StepsChecklistCard steps={checklistSteps} />}
+        {hasExplicitPlan && checklistSteps.length > 0 && (
+          <StepsChecklistCard steps={checklistSteps} />
+        )}
+        {!hasExplicitPlan && visibleTools.length > 0 && (
+          <ToolStepsAccordionCard tools={visibleTools} />
+        )}
 
         {(msg.text || isCurrentStreamingBubble) && (
           <div className="chat-bubble assistant">

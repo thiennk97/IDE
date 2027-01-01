@@ -378,3 +378,205 @@ mod describe_keep_awake {
         assert!(!manager.is_awake());
     }
 }
+
+mod describe_permission_gate {
+    use matchbox_ide_lib::acp::{
+        acp_respond_permission_with_state, extract_codex_approval_session_id,
+        extract_codex_item_payloads, format_codex_approval_command, truncate_tool_value, AcpState,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn it_routes_allow_once_allow_session_deny_and_cancels_cleanly() {
+        let state = AcpState::default();
+
+        // Unknown request_id returns Ok(false)
+        assert!(!acp_respond_permission_with_state(
+            &state,
+            "perm-missing".to_string(),
+            "allow_once".to_string(),
+            None
+        )
+        .await
+        .unwrap());
+
+        // allow_once does NOT mark session as auto-approved
+        let (id1, rx1) = state.register_pending_permission_for_test("s1").await;
+        assert!(acp_respond_permission_with_state(
+            &state,
+            id1,
+            "allow_once".to_string(),
+            Some("opt_once".to_string())
+        )
+        .await
+        .unwrap());
+        let d1 = rx1.await.unwrap();
+        assert_eq!(d1.decision, "allow_once");
+        assert_eq!(d1.option_id.as_deref(), Some("opt_once"));
+        assert!(!state.is_session_auto_approved("s1").await);
+
+        // allow_session marks that session auto-approved without affecting others
+        let (id2, rx2) = state.register_pending_permission_for_test("s2").await;
+        assert!(acp_respond_permission_with_state(
+            &state,
+            id2,
+            "allow_session".to_string(),
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(rx2.await.unwrap().decision, "allow_session");
+        assert!(state.is_session_auto_approved("s2").await);
+        assert!(!state.is_session_auto_approved("s1").await);
+
+        // cancel_pending_permissions_for_session unblocks waiters with cancel
+        let (_id3, rx3) = state.register_pending_permission_for_test("s3").await;
+        let (_id4, rx4) = state.register_pending_permission_for_test("s4").await;
+        state.cancel_pending_permissions_for_session("s3").await;
+        assert_eq!(rx3.await.unwrap().decision, "cancel");
+        // s4 stays untouched until explicitly responded
+        assert!(acp_respond_permission_with_state(
+            &state,
+            _id4,
+            "deny".to_string(),
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(rx4.await.unwrap().decision, "deny");
+
+        // Concurrent requests in same session are ALL resolved on allow_session
+        let (c1, crx1) = state.register_pending_permission_for_test("s5").await;
+        let (_c2, crx2) = state.register_pending_permission_for_test("s5").await;
+        let (_other, other_rx) = state.register_pending_permission_for_test("s6").await;
+        assert!(acp_respond_permission_with_state(
+            &state,
+            c1,
+            "allow_session".to_string(),
+            Some("opt_always".to_string())
+        )
+        .await
+        .unwrap());
+        let cd1 = crx1.await.unwrap();
+        assert_eq!(cd1.decision, "allow_session");
+        assert_eq!(cd1.option_id.as_deref(), Some("opt_always"));
+        let cd2 = crx2.await.unwrap();
+        assert_eq!(cd2.decision, "allow_session");
+        assert_eq!(cd2.option_id, None);
+        assert!(state.is_session_auto_approved("s5").await);
+
+        // clear_session_auto_approval resets session approval without affecting other sessions
+        state.clear_session_auto_approval("s5").await;
+        assert!(!state.is_session_auto_approved("s5").await);
+        assert!(state.is_session_auto_approved("s2").await);
+
+        // s6 remains untouched until cancelled
+        state.cancel_pending_permissions_for_session("s6").await;
+        assert_eq!(other_rx.await.unwrap().decision, "cancel");
+    }
+
+    #[test]
+    fn it_handles_codex_null_fields_and_legacy_v1_approval_params() {
+        // Explicit JSON null result must NOT shadow error payload
+        let failed_mcp = json!({
+            "type": "mcpToolCall",
+            "arguments": null,
+            "input": { "q": "test" },
+            "result": null,
+            "error": { "message": "boom" }
+        });
+        let (raw_in, raw_out) = extract_codex_item_payloads(&failed_mcp);
+        assert_eq!(raw_in.unwrap()["q"], "test");
+        assert_eq!(raw_out.unwrap()["message"], "boom");
+
+        // item/started with null exitCode / aggregatedOutput emits None rawOutput
+        let started_cmd = json!({
+            "type": "commandExecution",
+            "command": "echo hi",
+            "exitCode": null,
+            "aggregatedOutput": null,
+            "stderr": null
+        });
+        let (cmd_in, cmd_out) = extract_codex_item_payloads(&started_cmd);
+        assert_eq!(cmd_in.unwrap()["command"], "echo hi");
+        assert!(cmd_out.is_none());
+
+        // Legacy v1 approval conversationId + string[] command
+        let legacy = json!({
+            "conversationId": "conv-123",
+            "command": ["git", "status", "--short"]
+        });
+        assert_eq!(extract_codex_approval_session_id(&legacy), "conv-123");
+        assert_eq!(format_codex_approval_command(&legacy), "git status --short");
+    }
+
+    #[test]
+    fn it_truncates_large_tool_payloads_preserving_json_structure() {
+        let big = "x".repeat(500);
+        let val = json!({
+            "command": "echo hi",
+            "stdout": big,
+            "nested": { "items": [1, 2, 3] }
+        });
+        let capped = truncate_tool_value(&val, 120);
+        assert_eq!(capped["command"], "echo hi");
+        let stdout = capped["stdout"].as_str().unwrap();
+        assert!(stdout.contains("truncated"));
+        assert!(stdout.len() < 200);
+    }
+
+    #[tokio::test]
+    async fn it_atomically_blocks_registration_after_allow_session_and_handles_empty_sid_and_cancel() {
+        let state = AcpState::default();
+
+        // Atomic register_if_not_approved returns Some before allow_session, None after
+        let (p1, rx1) = state
+            .register_permission_if_not_approved_for_test("sess-atomic")
+            .await
+            .expect("should register before allow_session");
+        assert!(acp_respond_permission_with_state(
+            &state,
+            p1,
+            "allow_session".to_string(),
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(rx1.await.unwrap().decision, "allow_session");
+        assert!(state
+            .register_permission_if_not_approved_for_test("sess-atomic")
+            .await
+            .is_none());
+
+        // Explicit "cancel" decision resolves a specific request_id (including empty session_id)
+        let (ec, erx) = state.register_pending_permission_for_test("").await;
+        assert!(acp_respond_permission_with_state(
+            &state,
+            ec,
+            "cancel".to_string(),
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(erx.await.unwrap().decision, "cancel");
+
+        // Empty session_id siblings are resolved together on allow_session without marking "" approved
+        let (e1, erx1) = state.register_pending_permission_for_test("").await;
+        let (_e2, erx2) = state.register_pending_permission_for_test("").await;
+        assert!(acp_respond_permission_with_state(
+            &state,
+            e1,
+            "allow_session".to_string(),
+            None
+        )
+        .await
+        .unwrap());
+        assert_eq!(erx1.await.unwrap().decision, "allow_session");
+        assert_eq!(erx2.await.unwrap().decision, "allow_session");
+        assert!(!state.is_session_auto_approved("").await);
+
+        // Nested Codex v2 approval threadId extraction
+        let nested = json!({ "item": { "threadId": "thr-nested" } });
+        assert_eq!(extract_codex_approval_session_id(&nested), "thr-nested");
+    }
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Compartment,
@@ -128,9 +128,14 @@ import {
   readClipboardText,
   type GitBlameInfo,
   type GitLineHunk,
+  type LspContentChange,
   type LspDiagnostic,
   type SymbolDefinition,
 } from "../lib/tauri";
+import {
+  changeSetToLspChanges,
+  shouldEnableLargeFileMode,
+} from "../lib/lspSyncUtils";
 
 export interface CursorSelectionInfo {
   line: number;
@@ -288,6 +293,7 @@ interface CachedEditorStateEntry {
   rulerKey: string;
   acKey: string;
   langLoaded: boolean;
+  largeMode: boolean;
 }
 const MAX_CACHED_EDITOR_STATES = 30;
 const MAX_CACHED_DOC_LENGTH = 2_000_000;
@@ -945,6 +951,9 @@ interface EditorPaneProps {
   lspReady: boolean;
   lspServerKeys?: string[];
   onChange: (value: string, targetFilePath?: string) => void;
+  onLspChanges?: (filePath: string, changes: LspContentChange[]) => void;
+  largeFileOverride?: boolean;
+  onEnableFullLargeFile?: (filePath: string) => void;
   onSave: () => void;
   onBlurSave: () => void;
   onCursorChange: (info: CursorSelectionInfo) => void;
@@ -1009,6 +1018,9 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   lspReady,
   lspServerKeys,
   onChange,
+  onLspChanges,
+  largeFileOverride = false,
+  onEnableFullLargeFile,
   onSave,
   onBlurSave,
   onCursorChange,
@@ -1027,6 +1039,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
+  const onLspChangesRef = useRef(onLspChanges);
   const onSaveRef = useRef(onSave);
   const onBlurSaveRef = useRef(onBlurSave);
   const onCursorChangeRef = useRef(onCursorChange);
@@ -1055,11 +1068,18 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
   const jumpTargetRef = useRef<EditorJumpTarget | null>(jumpTarget);
   const lastAppliedJumpSeqRef = useRef<number>(lastConsumedJumpSeq);
   const stateCacheRef = useRef<Map<string, CachedEditorStateEntry>>(new Map());
-  const activeLoadedRef = useRef<{ filePath: string; version: number; langLoaded: boolean } | null>(null);
+  const activeLoadedRef = useRef<{
+    filePath: string;
+    version: number;
+    langLoaded: boolean;
+    largeMode: boolean;
+  } | null>(null);
+  const suppressLspChangesRef = useRef(false);
   const pendingChangeRef = useRef<{
     filePath: string;
     timer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
+  const pendingLspDeltasRef = useRef<LspContentChange[]>([]);
   const lspCompletionOverrideRef = useRef<
     ((context: CompletionContext) => Promise<CompletionResult | null>)[] | undefined
   >(undefined);
@@ -1091,7 +1111,21 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     selectedText: "",
   });
 
+  const [largeFileOverrideByPath, setLargeFileOverrideByPath] = useState<Record<string, boolean>>({});
+  const [largeBannerDismissedByPath, setLargeBannerDismissedByPath] = useState<Record<string, boolean>>({});
+  const latestContentForLoadRef = useRef(content);
+  latestContentForLoadRef.current = content;
+  const largeFileInfo = useMemo(
+    () => shouldEnableLargeFileMode(latestContentForLoadRef.current),
+    [filePath, version]
+  );
+  const isLargeFileMode =
+    largeFileInfo.isLarge && !largeFileOverride && !largeFileOverrideByPath[filePath];
+  const isLargeFileModeRef = useRef(isLargeFileMode);
+  isLargeFileModeRef.current = isLargeFileMode;
+
   onChangeRef.current = onChange;
+  onLspChangesRef.current = onLspChanges;
   onSaveRef.current = onSave;
   onBlurSaveRef.current = onBlurSave;
   onCursorChangeRef.current = onCursorChange;
@@ -1167,8 +1201,13 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     }
     const targetPath = pending.filePath;
     pendingChangeRef.current = null;
+    const queuedDeltas = pendingLspDeltasRef.current;
+    pendingLspDeltasRef.current = [];
     const activeView = expectedView ?? viewRef.current;
     if (activeView && viewRef.current === activeView) {
+      if (queuedDeltas.length > 0 && onLspChangesRef.current) {
+        onLspChangesRef.current(targetPath, queuedDeltas);
+      }
       onChangeRef.current(activeView.state.doc.toString(), targetPath);
       return true;
     }
@@ -1307,7 +1346,32 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           clearTimeout(pendingChangeRef.current.timer);
         }
         pendingChangeRef.current = null;
+        pendingLspDeltasRef.current = [];
       }
+      setLargeFileOverrideByPath((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (predicate(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setLargeBannerDismissedByPath((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (predicate(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
     };
     const paneKey = paneIdRef.current;
     const foldRunner = (action: EditorFoldAction) => {
@@ -1367,6 +1431,13 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     // Save outgoing tab's live EditorState in RAM (0ms switch back, no JSON serialization)
     const prevLoaded = activeLoadedRef.current;
     const existingView = viewRef.current;
+    let sameFileModeToggleDoc: {
+      doc: string;
+      selection: EditorState["selection"];
+      scrollTop: number;
+      scrollLeft: number;
+      json?: unknown;
+    } | null = null;
     if (existingView && prevLoaded) {
       const isExternalReload =
         prevLoaded.filePath === filePath && prevLoaded.version !== version;
@@ -1376,9 +1447,32 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
             clearTimeout(pendingChangeRef.current.timer);
           }
           pendingChangeRef.current = null;
+          pendingLspDeltasRef.current = [];
         }
         stateCacheRef.current.delete(filePath);
         unmountSnapshotCache.delete(makeUnmountSnapshotKey(paneIdRef.current, filePath));
+      } else if (
+        prevLoaded.filePath === filePath &&
+        prevLoaded.version === version &&
+        prevLoaded.largeMode !== isLargeFileModeRef.current
+      ) {
+        flushPendingEditorChange(existingView);
+        let serializedJson: unknown;
+        if (existingView.state.doc.length <= 8_000_000) {
+          try {
+            serializedJson = existingView.state.toJSON({ history: historyField });
+          } catch {
+            serializedJson = undefined;
+          }
+        }
+        sameFileModeToggleDoc = {
+          doc: existingView.state.doc.toString(),
+          selection: existingView.state.selection,
+          scrollTop: existingView.scrollDOM.scrollTop,
+          scrollLeft: existingView.scrollDOM.scrollLeft,
+          json: serializedJson,
+        };
+        stateCacheRef.current.delete(filePath);
       } else if (prevLoaded.filePath !== filePath) {
         flushPendingEditorChange(existingView);
         if (existingView.state.doc.length <= MAX_CACHED_DOC_LENGTH) {
@@ -1393,10 +1487,11 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
             scrollLeft: existingView.scrollDOM.scrollLeft,
             themeKey: currentThemeKey,
             tabSize: tabSizeRef.current,
-            wordWrap: wordWrapRef.current,
+            wordWrap: !prevLoaded.largeMode && wordWrapRef.current,
             rulerKey: currentRulerKey,
-            acKey: currentAcKey,
+            acKey: prevLoaded.largeMode ? "off" : currentAcKey,
             langLoaded: prevLoaded.langLoaded,
+            largeMode: prevLoaded.largeMode,
           });
           if (cache.size > MAX_CACHED_EDITOR_STATES) {
             const oldestKey = cache.keys().next().value;
@@ -1952,23 +2047,55 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       searchPanelOpenByViewRef.current = isSearchOpen;
 
       if (update.docChanged) {
-        if (update.state.doc.length > LARGE_FILE_THRESHOLD) {
-          const prev = pendingChangeRef.current;
-          if (prev?.timer !== null && prev?.timer !== undefined) {
-            clearTimeout(prev.timer);
-          }
-          const timer = setTimeout(() => {
-            flushPendingEditorChange(update.view);
-          }, LARGE_FILE_DEBOUNCE_MS);
-          pendingChangeRef.current = { filePath, timer };
-        } else {
+        if (suppressLspChangesRef.current) {
           if (pendingChangeRef.current?.filePath === filePath) {
             if (pendingChangeRef.current.timer !== null) {
               clearTimeout(pendingChangeRef.current.timer);
             }
             pendingChangeRef.current = null;
+            pendingLspDeltasRef.current = [];
           }
-          onChangeRef.current(update.state.doc.toString(), filePath);
+        } else {
+          const deltas =
+            !isLargeFileModeRef.current && onLspChangesRef.current
+              ? changeSetToLspChanges(update.startState.doc, update.changes)
+              : [];
+          if (update.state.doc.length > LARGE_FILE_THRESHOLD) {
+            if (pendingChangeRef.current && pendingChangeRef.current.filePath !== filePath) {
+              if (pendingChangeRef.current.timer !== null) {
+                clearTimeout(pendingChangeRef.current.timer);
+              }
+              pendingChangeRef.current = null;
+              pendingLspDeltasRef.current = [];
+            }
+            if (deltas.length > 0) {
+              pendingLspDeltasRef.current.push(...deltas);
+            }
+            const prev = pendingChangeRef.current;
+            if (prev?.timer !== null && prev?.timer !== undefined) {
+              clearTimeout(prev.timer);
+            }
+            const timer = setTimeout(() => {
+              flushPendingEditorChange(update.view);
+            }, LARGE_FILE_DEBOUNCE_MS);
+            pendingChangeRef.current = { filePath, timer };
+          } else {
+            let combinedDeltas = deltas;
+            if (pendingChangeRef.current?.filePath === filePath) {
+              if (pendingChangeRef.current.timer !== null) {
+                clearTimeout(pendingChangeRef.current.timer);
+              }
+              pendingChangeRef.current = null;
+              if (pendingLspDeltasRef.current.length > 0) {
+                combinedDeltas = [...pendingLspDeltasRef.current, ...deltas];
+                pendingLspDeltasRef.current = [];
+              }
+            }
+            if (combinedDeltas.length > 0 && onLspChangesRef.current) {
+              onLspChangesRef.current(filePath, combinedDeltas);
+            }
+            onChangeRef.current(update.state.doc.toString(), filePath);
+          }
         }
       }
       if (update.selectionSet || update.docChanged) {
@@ -2003,14 +2130,16 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
         })
       : [];
 
+    const wantLargeMode = isLargeFileModeRef.current;
     const cached = stateCacheRef.current.get(filePath);
     let view = viewRef.current;
     let restoredScroll: { top: number; left: number } | null = null;
-    let langLoaded = hasLoadedLanguageExtension(filePath);
+    let langLoaded = wantLargeMode ? true : hasLoadedLanguageExtension(filePath);
 
     if (
       cached &&
       cached.version === version &&
+      cached.largeMode === wantLargeMode &&
       cached.state.doc.length === content.length &&
       cached.state.doc.toString() === content
     ) {
@@ -2040,9 +2169,10 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           ])
         );
       }
-      if (cached.wordWrap !== wordWrapRef.current) {
+      const effectiveWrap = !wantLargeMode && wordWrapRef.current;
+      if (cached.wordWrap !== effectiveWrap) {
         reconfigureEffects.push(
-          wordWrapCompartment.reconfigure(wordWrapRef.current ? EditorView.lineWrapping : [])
+          wordWrapCompartment.reconfigure(effectiveWrap ? EditorView.lineWrapping : [])
         );
       }
       if (cached.rulerKey !== currentRulerKey) {
@@ -2052,8 +2182,11 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
           )
         );
       }
-      if (cached.acKey !== currentAcKey) {
-        reconfigureEffects.push(autocompleteCompartment.reconfigure(initialAutocompleteExt));
+      const effectiveAcKey = wantLargeMode ? "off" : currentAcKey;
+      if (cached.acKey !== effectiveAcKey) {
+        reconfigureEffects.push(
+          autocompleteCompartment.reconfigure(wantLargeMode ? [] : initialAutocompleteExt)
+        );
       }
       if (!cached.langLoaded && langLoaded) {
         reconfigureEffects.push(languageCompartment.reconfigure(detectLanguageExtension(filePath)));
@@ -2065,67 +2198,128 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       restoredScroll = { top: cached.scrollTop, left: cached.scrollLeft };
     } else {
       const initialTabSize = tabSizeRef.current;
-      const extensions = [
-        gitGutterExtension,
-        workspaceSearchHighlightExtension,
-        EditorView.contentAttributes.of({
-          autocomplete: "off",
-          autocorrect: "off",
-          autocapitalize: "off",
-          spellcheck: "false",
-        }),
-        search(),
-        lineNumbers({
-          domEventHandlers: {
-            mousedown(targetView, line, event) {
-              if (event instanceof MouseEvent && event.button !== 0) return false;
-              return toggleGitPeekAtPos(targetView, line.from);
-            },
-          },
-        }),
-        highlightActiveLineGutter(),
-        codeFoldingExtension,
-        mergeConflictsExtension,
-        highlightSpecialChars(),
-        history(),
-        drawSelection(),
-        dropCursor(),
-        EditorState.allowMultipleSelections.of(true),
-        tabSizeCompartment.of([
-          EditorState.tabSize.of(initialTabSize),
-          indentUnit.of(" ".repeat(initialTabSize)),
-        ]),
-        wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
-        rulerCompartment.of(createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)),
-        indentOnInput(),
-        bracketMatching(),
-        closeBrackets(),
-        rectangularSelection(),
-        crosshairCursor(),
-        highlightActiveLine(),
-        highlightSelectionMatches(),
-        createIndentGuidesExtension(filePath),
-        themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
-        languageCompartment.of(detectLanguageExtension(filePath)),
-        autocompleteCompartment.of(initialAutocompleteExt),
-        lspHoverExtension,
-        cmdClickDefHandler,
-        customKeymap,
-        keymap.of([
-          indentWithTab,
-          ...closeBracketsKeymap,
-          ...defaultKeymap,
-          ...searchKeymap,
-          ...historyKeymap,
-          ...foldKeymap,
-        ]),
-        updateListener,
-      ];
+      const extensions = wantLargeMode
+        ? [
+            gitGutterExtension,
+            workspaceSearchHighlightExtension,
+            EditorView.contentAttributes.of({
+              autocomplete: "off",
+              autocorrect: "off",
+              autocapitalize: "off",
+              spellcheck: "false",
+            }),
+            search(),
+            lineNumbers(),
+            highlightActiveLineGutter(),
+            highlightSpecialChars(),
+            history(),
+            drawSelection(),
+            dropCursor(),
+            EditorState.allowMultipleSelections.of(true),
+            tabSizeCompartment.of([
+              EditorState.tabSize.of(initialTabSize),
+              indentUnit.of(" ".repeat(initialTabSize)),
+            ]),
+            wordWrapCompartment.of([]),
+            rulerCompartment.of(createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)),
+            rectangularSelection(),
+            crosshairCursor(),
+            highlightActiveLine(),
+            themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
+            languageCompartment.of([]),
+            autocompleteCompartment.of([]),
+            cmdClickDefHandler,
+            customKeymap,
+            keymap.of([indentWithTab, ...defaultKeymap, ...searchKeymap, ...historyKeymap]),
+            updateListener,
+          ]
+        : [
+            gitGutterExtension,
+            workspaceSearchHighlightExtension,
+            EditorView.contentAttributes.of({
+              autocomplete: "off",
+              autocorrect: "off",
+              autocapitalize: "off",
+              spellcheck: "false",
+            }),
+            search(),
+            lineNumbers({
+              domEventHandlers: {
+                mousedown(targetView, line, event) {
+                  if (event instanceof MouseEvent && event.button !== 0) return false;
+                  return toggleGitPeekAtPos(targetView, line.from);
+                },
+              },
+            }),
+            highlightActiveLineGutter(),
+            codeFoldingExtension,
+            mergeConflictsExtension,
+            highlightSpecialChars(),
+            history(),
+            drawSelection(),
+            dropCursor(),
+            EditorState.allowMultipleSelections.of(true),
+            tabSizeCompartment.of([
+              EditorState.tabSize.of(initialTabSize),
+              indentUnit.of(" ".repeat(initialTabSize)),
+            ]),
+            wordWrapCompartment.of(wordWrapRef.current ? EditorView.lineWrapping : []),
+            rulerCompartment.of(createRulerExtension(rulerEnabledRef.current, rulerColumnRef.current)),
+            indentOnInput(),
+            bracketMatching(),
+            closeBrackets(),
+            rectangularSelection(),
+            crosshairCursor(),
+            highlightActiveLine(),
+            highlightSelectionMatches(),
+            createIndentGuidesExtension(filePath),
+            themeCompartment.of(getSublimeThemeExtensions(themeNameRef.current, fontSizeRef.current)),
+            languageCompartment.of(detectLanguageExtension(filePath)),
+            autocompleteCompartment.of(initialAutocompleteExt),
+            lspHoverExtension,
+            cmdClickDefHandler,
+            customKeymap,
+            keymap.of([
+              indentWithTab,
+              ...closeBracketsKeymap,
+              ...defaultKeymap,
+              ...searchKeymap,
+              ...historyKeymap,
+              ...foldKeymap,
+            ]),
+            updateListener,
+          ];
 
       let state: EditorState;
       const unmountSnapKey = makeUnmountSnapshotKey(paneIdRef.current, filePath);
       const unmountSnap = unmountSnapshotCache.get(unmountSnapKey);
-      if (
+      if (sameFileModeToggleDoc) {
+        if (sameFileModeToggleDoc.json !== undefined) {
+          try {
+            state = EditorState.fromJSON(
+              sameFileModeToggleDoc.json,
+              { extensions },
+              { history: historyField }
+            );
+          } catch {
+            state = EditorState.create({
+              doc: sameFileModeToggleDoc.doc,
+              selection: sameFileModeToggleDoc.selection,
+              extensions,
+            });
+          }
+        } else {
+          state = EditorState.create({
+            doc: sameFileModeToggleDoc.doc,
+            selection: sameFileModeToggleDoc.selection,
+            extensions,
+          });
+        }
+        restoredScroll = {
+          top: sameFileModeToggleDoc.scrollTop,
+          left: sameFileModeToggleDoc.scrollLeft,
+        };
+      } else if (
         unmountSnap &&
         unmountSnap.version === version &&
         unmountSnap.doc.length === content.length &&
@@ -2150,7 +2344,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       }
     }
 
-    activeLoadedRef.current = { filePath, version, langLoaded };
+    activeLoadedRef.current = { filePath, version, langLoaded, largeMode: wantLargeMode };
 
     // Sync search panel autocorrect attributes whenever a cached state with an open search panel is restored
     const restoredSearchOpen = searchPanelOpen(view.state);
@@ -2166,7 +2360,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     }
 
     // Lazy-load language grammar chunk on demand if not yet cached
-    if (!langLoaded) {
+    if (!wantLargeMode && !langLoaded) {
       const activeView = view;
       void loadLanguageExtension(filePath).then((exts) => {
         if (cancelled) return;
@@ -2222,7 +2416,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     return () => {
       cancelled = true;
     };
-  }, [filePath, version]);
+  }, [filePath, version, isLargeFileMode]);
 
   // Receive native macOS menu Undo / Redo events directly into the focused CodeMirror instance
   useEffect(() => {
@@ -2271,14 +2465,15 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     });
   }, [tabSize]);
 
-  // Reconfigure word wrap without recreating EditorView
+  // Reconfigure word wrap without recreating EditorView (always disabled in Large File Mode)
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    const enableWrap = wordWrap && !isLargeFileMode;
     view.dispatch({
-      effects: wordWrapCompartment.reconfigure(wordWrap ? EditorView.lineWrapping : []),
+      effects: wordWrapCompartment.reconfigure(enableWrap ? EditorView.lineWrapping : []),
     });
-  }, [wordWrap]);
+  }, [wordWrap, isLargeFileMode]);
 
   // Reconfigure editor ruler live without recreating EditorView
   useEffect(() => {
@@ -2289,21 +2484,22 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     });
   }, [rulerEnabled, rulerColumn]);
 
-  // Reconfigure autocompletion live when settings.json / SettingsModal changes
+  // Reconfigure autocompletion live when settings.json / SettingsModal changes (disabled in Large File Mode)
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    const ext = autoComplete
-      ? autocompletion({
-          activateOnTyping: autoCompleteOnTyping,
-          maxRenderedOptions: autoCompleteMaxRendered,
-          override: lspCompletionOverrideRef.current,
-        })
-      : [];
+    const ext =
+      autoComplete && !isLargeFileMode
+        ? autocompletion({
+            activateOnTyping: autoCompleteOnTyping,
+            maxRenderedOptions: autoCompleteMaxRendered,
+            override: lspCompletionOverrideRef.current,
+          })
+        : [];
     view.dispatch({
       effects: autocompleteCompartment.reconfigure(ext),
     });
-  }, [autoComplete, autoCompleteOnTyping, autoCompleteMaxRendered]);
+  }, [autoComplete, autoCompleteOnTyping, autoCompleteMaxRendered, isLargeFileMode]);
 
   // Sync formatted buffer back into CodeMirror on save (e.g. EOF newline / trim trailing spaces) without resetting cursor.
   // Track content in a ref and guard by lastSyncedSeqRef so normal keystrokes never trigger a redundant full doc.toString() compare.
@@ -2318,19 +2514,24 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     const nextContent = latestContentPropRef.current;
     const curDoc = view.state.doc.toString();
     if (curDoc === nextContent) return;
-    if (nextContent === `${curDoc}\n`) {
+    suppressLspChangesRef.current = true;
+    try {
+      if (nextContent === `${curDoc}\n`) {
+        view.dispatch({
+          changes: { from: view.state.doc.length, to: view.state.doc.length, insert: "\n" },
+        });
+        return;
+      }
+      const sel = view.state.selection.main;
+      const anchor = Math.min(sel.anchor, nextContent.length);
+      const head = Math.min(sel.head, nextContent.length);
       view.dispatch({
-        changes: { from: view.state.doc.length, to: view.state.doc.length, insert: "\n" },
+        changes: { from: 0, to: view.state.doc.length, insert: nextContent },
+        selection: { anchor, head },
       });
-      return;
+    } finally {
+      suppressLspChangesRef.current = false;
     }
-    const sel = view.state.selection.main;
-    const anchor = Math.min(sel.anchor, nextContent.length);
-    const head = Math.min(sel.head, nextContent.length);
-    view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: nextContent },
-      selection: { anchor, head },
-    });
   }, [contentSyncSeq]);
 
   // Apply Git gutter hunks
@@ -2338,7 +2539,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({ effects: setGitHunksEffect.of(gitHunks) });
-  }, [gitHunks, filePath, version]);
+  }, [gitHunks, filePath, version, isLargeFileMode]);
 
   // Apply LSP diagnostics
   useEffect(() => {
@@ -2377,7 +2578,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
     }
 
     view.dispatch(setDiagnostics(view.state, mapped));
-  }, [diagnostics, filePath, version]);
+  }, [diagnostics, filePath, version, isLargeFileMode]);
 
   // Highlight workspace search matches inside the active editor & sync CodeMirror SearchQuery
   useEffect(() => {
@@ -2400,7 +2601,7 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
       );
     }
     view.dispatch({ effects });
-  }, [searchHighlight, filePath, version]);
+  }, [searchHighlight, filePath, version, isLargeFileMode]);
 
   // Jump to line / line range / column (and select matched search text when coming from Search)
   useEffect(() => {
@@ -2630,6 +2831,38 @@ export const EditorPane: React.FC<EditorPaneProps> = React.memo(({
 
   return (
     <div className="editor-pane">
+      {isLargeFileMode && !largeBannerDismissedByPath[filePath] && (
+        <div className="large-file-banner">
+          <span>
+            Large File Mode ({Math.round(largeFileInfo.bytes / 1024).toLocaleString()} KB ·{" "}
+            {largeFileInfo.lines.toLocaleString()} dòng) — Tạm tắt syntax highlight, folding &amp; LSP
+            để giữ 60fps
+          </span>
+          <div className="large-file-banner-actions">
+            <button
+              type="button"
+              className="large-file-enable-btn"
+              onClick={() => {
+                stateCacheRef.current.delete(filePath);
+                setLargeFileOverrideByPath((prev) => ({ ...prev, [filePath]: true }));
+                onEnableFullLargeFile?.(filePath);
+              }}
+            >
+              Bật đầy đủ
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() =>
+                setLargeBannerDismissedByPath((prev) => ({ ...prev, [filePath]: true }))
+              }
+              title="Ẩn thông báo"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
       {inlineOpen && (
         <form className="inline-agent-bar" onSubmit={submitInline}>
           <Sparkles size={14} className="inline-agent-icon" />

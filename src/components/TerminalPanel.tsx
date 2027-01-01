@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import { Plus, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
 import { onTermExit, onTermOutput, readClipboardText, termKill, termResize, termSpawn, termWrite } from "../lib/tauri";
@@ -29,6 +30,7 @@ interface TermTab {
 interface TermInstance {
   xterm: XTerm;
   fit: FitAddon;
+  webgl?: WebglAddon | null;
   container: HTMLDivElement;
 }
 
@@ -109,6 +111,41 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
   openRef.current = open;
   tabsRef.current = tabs;
   uiStyleRef.current = uiStyle;
+
+  const attachWebgl = (id: string) => {
+    const inst = instancesRef.current[id];
+    if (!inst || inst.webgl || !inst.container.parentElement || !openRef.current) return;
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        try {
+          addon.dispose();
+        } catch {
+          // ignore
+        }
+        const cur = instancesRef.current[id];
+        if (cur && cur.webgl === addon) {
+          cur.webgl = null;
+        }
+      });
+      inst.xterm.loadAddon(addon);
+      inst.webgl = addon;
+    } catch {
+      inst.webgl = null;
+    }
+  };
+
+  const detachWebgl = (id: string) => {
+    const inst = instancesRef.current[id];
+    if (!inst || !inst.webgl) return;
+    const addon = inst.webgl;
+    inst.webgl = null;
+    try {
+      addon.dispose();
+    } catch {
+      // ignore
+    }
+  };
 
   const fitAndSync = (id: string) => {
     if (!openRef.current) return;
@@ -207,6 +244,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
       unmountedRef.current = true;
       for (const [id, inst] of Object.entries(instancesRef.current)) {
         closedIdsRef.current.add(id);
+        inst.webgl = null;
         inst.xterm.dispose();
         inst.container.remove();
         void termKill(id).catch(() => {});
@@ -405,15 +443,20 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
         return true;
       });
 
-      for (const other of Object.values(instancesRef.current)) {
+      for (const [otherId, other] of Object.entries(instancesRef.current)) {
         other.container.style.display = "none";
+        detachWebgl(otherId);
       }
-      container.style.display = "block";
-      instancesRef.current[id] = { xterm, fit, container };
-      if (stageRef.current) {
+      const inst: TermInstance = { xterm, fit, webgl: null, container };
+      instancesRef.current[id] = inst;
+      if (stageRef.current && openRef.current) {
+        container.style.display = "block";
         stageRef.current.appendChild(container);
         xterm.open(container);
+        attachWebgl(id);
         window.requestAnimationFrame(() => fitAndSync(id));
+      } else {
+        container.style.display = "none";
       }
 
       const buffered = pendingOutputRef.current[id];
@@ -445,16 +488,26 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
     }
   }, [open]);
 
-  // Show active terminal container, hide others, fit & focus
+  // Show active terminal container, hide others, manage single active WebGL context, fit & focus
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      for (const id of Object.keys(instancesRef.current)) {
+        detachWebgl(id);
+      }
+      return;
+    }
     for (const [id, inst] of Object.entries(instancesRef.current)) {
       const isCur = id === activeId;
       inst.container.style.display = isCur ? "block" : "none";
-      if (isCur && stageRef.current && !inst.container.parentElement) {
+      if (!isCur) {
+        detachWebgl(id);
+        continue;
+      }
+      if (stageRef.current && !inst.container.parentElement) {
         stageRef.current.appendChild(inst.container);
         inst.xterm.open(inst.container);
       }
+      attachWebgl(id);
     }
     if (activeId) {
       const timer = setTimeout(() => {
@@ -514,6 +567,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = React.memo(({
     delete pendingOutputRef.current[id];
     const inst = instancesRef.current[id];
     if (inst) {
+      inst.webgl = null;
       inst.xterm.dispose();
       inst.container.remove();
       delete instancesRef.current[id];

@@ -6,6 +6,7 @@ pub mod keep_awake;
 pub mod lsp;
 pub mod mcp_config;
 pub mod packages;
+pub mod quick_open;
 pub mod terminal;
 pub mod watcher;
 
@@ -137,6 +138,7 @@ pub fn run() {
         .manage(DepsState::default())
         .manage(GitGutterCacheState::default())
         .manage(LspState::default())
+        .manage(quick_open::QuickOpenIndexState::default())
         .manage(SearchState::default())
         .manage(TerminalState::default())
         .manage(WorkspaceWatcherState::default())
@@ -145,6 +147,9 @@ pub fn run() {
             deps::deps_install,
             fs_ops::list_dir,
             fs_ops::list_workspace_files,
+            quick_open::quick_open_sync_roots,
+            quick_open::quick_open_rescan_roots,
+            quick_open::quick_open_query,
             fs_ops::read_file_text,
             fs_ops::read_file_image,
             fs_ops::get_file_meta,
@@ -193,6 +198,7 @@ pub fn run() {
             acp::acp_load_session,
             acp::acp_prompt,
             acp::acp_cancel,
+            acp::acp_respond_permission,
             acp::acp_set_model,
             acp::acp_close_session,
             acp::acp_stop,

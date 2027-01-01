@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct AgyWorker {
     pub(super) pid: Option<u32>,
+    pub(super) workspace_dir: String,
     pub(super) child: Mutex<Option<Child>>,
     pub(super) stdin: Arc<Mutex<ChildStdin>>,
     pub(super) pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -21,6 +22,7 @@ impl AgyWorker {
         workspace_dir: &str,
         auto_approve: bool,
         initial_session_tag: Option<String>,
+        perm_gate: PermissionGateHandles,
     ) -> Result<(Arc<Self>, String, String), String> {
         let agy_bin = resolve_agy_bin();
         let mut cmd = Command::new(&agy_bin);
@@ -68,12 +70,15 @@ impl AgyWorker {
         let reader_suppress = Arc::clone(&suppress_updates);
         let reader_tag = Arc::clone(&session_tag);
         let reader_stderr = Arc::clone(&stderr_tail);
+        let reader_perm = perm_gate;
         let reader_app = app.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut line_buf = Vec::with_capacity(4096);
             let mut line_total_read = 0usize;
             let mut coalescer = StreamDeltaCoalescer::new(reader_app.clone());
+            let worker_perm_ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
             loop {
                 let maybe_line = if let Some(deadline) = coalescer.flush_deadline() {
                     tokio::select! {
@@ -142,41 +147,319 @@ impl AgyWorker {
                     }
                     (Some("session/request_permission"), Some(req_id)) => {
                         coalescer.flush();
-                        let option_id = msg["params"]["options"]
-                            .as_array()
-                            .and_then(|opts| {
-                                opts.iter()
-                                    .find(|o| {
-                                        o["kind"]
-                                            .as_str()
-                                            .map(|k| k.starts_with("allow"))
-                                            .unwrap_or(false)
-                                            || o["optionId"]
-                                                .as_str()
-                                                .or_else(|| o["id"].as_str())
-                                                .map(|id| id.to_ascii_lowercase().contains("allow"))
-                                                .unwrap_or(false)
-                                    })
-                                    .or_else(|| opts.first())
-                            })
-                            .and_then(|o| o["optionId"].as_str().or_else(|| o["id"].as_str()))
-                            .unwrap_or("allow_once")
-                            .to_string();
+                        let req_params = msg["params"].clone();
+                        let sid = req_params["sessionId"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| None);
+                        let fallback_tag = reader_tag.lock().await.clone().unwrap_or_default();
+                        let target_sid = sid.unwrap_or(fallback_tag);
 
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id.clone(),
-                            "result": {
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": option_id
+                        let pick_allow_option = |opts: Option<&Vec<Value>>, prefer_always: bool| -> String {
+                            let Some(arr) = opts else {
+                                return "allow_once".to_string();
+                            };
+                            if prefer_always {
+                                if let Some(found) = arr.iter().find(|o| {
+                                    o["kind"]
+                                        .as_str()
+                                        .map(|k| k.contains("always"))
+                                        .unwrap_or(false)
+                                        || o["optionId"]
+                                            .as_str()
+                                            .or_else(|| o["id"].as_str())
+                                            .map(|id| id.to_ascii_lowercase().contains("always"))
+                                            .unwrap_or(false)
+                                }) {
+                                    if let Some(id) = found["optionId"].as_str().or_else(|| found["id"].as_str()) {
+                                        return id.to_string();
+                                    }
                                 }
                             }
-                        });
-                        let stdin_for_reply = Arc::clone(&reader_stdin);
-                        tokio::spawn(async move {
-                            let _ = send_raw(&stdin_for_reply, &resp).await;
-                        });
+                            arr.iter()
+                                .find(|o| {
+                                    o["kind"]
+                                        .as_str()
+                                        .map(|k| k.starts_with("allow"))
+                                        .unwrap_or(false)
+                                        || o["optionId"]
+                                            .as_str()
+                                            .or_else(|| o["id"].as_str())
+                                            .map(|id| id.to_ascii_lowercase().contains("allow"))
+                                            .unwrap_or(false)
+                                })
+                                .or_else(|| arr.first())
+                                .and_then(|o| o["optionId"].as_str().or_else(|| o["id"].as_str()))
+                                .unwrap_or("allow_once")
+                                .to_string()
+                        };
+
+                        let already_approved = auto_approve
+                            || (!target_sid.is_empty()
+                                && reader_perm.is_session_approved(&target_sid).await);
+
+                        if already_approved {
+                            let option_id = pick_allow_option(req_params["options"].as_array(), true);
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id.clone(),
+                                "result": {
+                                    "outcome": {
+                                        "outcome": "selected",
+                                        "optionId": option_id
+                                    }
+                                }
+                            });
+                            let stdin_for_reply = Arc::clone(&reader_stdin);
+                            tokio::spawn(async move {
+                                let _ = send_raw(&stdin_for_reply, &resp).await;
+                            });
+                        } else {
+                            let mut perm_options: Vec<PermissionOption> = Vec::new();
+                            if let Some(arr) = req_params["options"].as_array() {
+                                for o in arr {
+                                    let opt_id = o["optionId"]
+                                        .as_str()
+                                        .or_else(|| o["id"].as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if opt_id.is_empty() {
+                                        continue;
+                                    }
+                                    let raw_kind = o["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+                                    let opt_id_lower = opt_id.to_ascii_lowercase();
+                                    let label = o["name"]
+                                        .as_str()
+                                        .or_else(|| o["label"].as_str())
+                                        .unwrap_or(&opt_id)
+                                        .to_string();
+                                    let kind = if raw_kind.contains("reject")
+                                        || raw_kind.contains("deny")
+                                        || raw_kind.contains("cancel")
+                                        || raw_kind.contains("abort")
+                                        || raw_kind.contains("decline")
+                                        || opt_id_lower.contains("reject")
+                                        || opt_id_lower.contains("deny")
+                                        || opt_id_lower.contains("cancel")
+                                        || opt_id_lower.contains("abort")
+                                        || opt_id_lower.contains("decline")
+                                    {
+                                        "deny"
+                                    } else if raw_kind.contains("always")
+                                        || opt_id_lower.contains("always")
+                                    {
+                                        "allow_session"
+                                    } else {
+                                        "allow_once"
+                                    };
+                                    perm_options.push(PermissionOption {
+                                        option_id: opt_id,
+                                        label,
+                                        kind: kind.to_string(),
+                                    });
+                                }
+                            }
+                            // Ensure non-permanent deny options precede reject_always
+                            perm_options.sort_by_key(|o| {
+                                if o.kind == "deny" {
+                                    let id_l = o.option_id.to_ascii_lowercase();
+                                    if id_l.contains("always") { 1u8 } else { 0u8 }
+                                } else {
+                                    0u8
+                                }
+                            });
+                            if perm_options.is_empty() {
+                                perm_options = vec![
+                                    PermissionOption {
+                                        option_id: "allow_once".to_string(),
+                                        label: "Allow once".to_string(),
+                                        kind: "allow_once".to_string(),
+                                    },
+                                    PermissionOption {
+                                        option_id: "allow_always".to_string(),
+                                        label: "Always allow (thread)".to_string(),
+                                        kind: "allow_session".to_string(),
+                                    },
+                                    PermissionOption {
+                                        option_id: String::new(),
+                                        label: "Deny".to_string(),
+                                        kind: "deny".to_string(),
+                                    },
+                                ];
+                            }
+
+                            let title = req_params["toolCall"]["title"]
+                                .as_str()
+                                .or_else(|| req_params["title"].as_str())
+                                .unwrap_or("Tool permission request")
+                                .to_string();
+                            let detail = req_params["toolCall"]["kind"]
+                                .as_str()
+                                .map(|k| format!("Action: {}", k))
+                                .unwrap_or_default();
+                            let raw_input = req_params
+                                .get("toolCall")
+                                .and_then(|tc| tc.get("rawInput"))
+                                .filter(|v| !v.is_null())
+                                .or_else(|| req_params.get("rawInput").filter(|v| !v.is_null()))
+                                .map(|v| truncate_tool_value(v, 16_000));
+
+                            let Some((perm_id, rx)) =
+                                reader_perm.register_if_not_approved(&target_sid).await
+                            else {
+                                let option_id = pick_allow_option(req_params["options"].as_array(), true);
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id.clone(),
+                                    "result": {
+                                        "outcome": {
+                                            "outcome": "selected",
+                                            "optionId": option_id
+                                        }
+                                    }
+                                });
+                                let stdin_for_reply = Arc::clone(&reader_stdin);
+                                tokio::spawn(async move {
+                                    let _ = send_raw(&stdin_for_reply, &resp).await;
+                                });
+                                continue;
+                            };
+                            if let Ok(mut set) = worker_perm_ids.lock() {
+                                set.insert(perm_id.clone());
+                            }
+                            let perm_ids_for_reply = Arc::clone(&worker_perm_ids);
+                            let perm_id_for_cleanup = perm_id.clone();
+                            let payload = PendingPermissionPayload {
+                                request_id: perm_id,
+                                provider: "antigravity".to_string(),
+                                session_id: target_sid.clone(),
+                                method: "session/request_permission".to_string(),
+                                title,
+                                detail,
+                                raw_input,
+                                options: perm_options,
+                            };
+                            let _ = reader_app.emit("acp-permission-request", &payload);
+
+                            let stdin_for_reply = Arc::clone(&reader_stdin);
+                            let req_id_cloned = req_id.clone();
+                            let req_params_cloned = req_params.clone();
+                            tokio::spawn(async move {
+                                let decision = rx.await.unwrap_or(PermissionDecision {
+                                    decision: "cancel".to_string(),
+                                    option_id: None,
+                                });
+                                if let Ok(mut set) = perm_ids_for_reply.lock() {
+                                    set.remove(&perm_id_for_cleanup);
+                                }
+                                let resp = if decision.decision == "cancel" {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id_cloned,
+                                        "result": {
+                                            "outcome": { "outcome": "cancelled" }
+                                        }
+                                    })
+                                } else if decision.decision == "deny" {
+                                    let advertised_opts = req_params_cloned["options"].as_array();
+                                    let is_advertised = |candidate: &str| -> bool {
+                                        !candidate.is_empty()
+                                            && advertised_opts
+                                                .map(|arr| {
+                                                    arr.iter().any(|o| {
+                                                        o["optionId"]
+                                                            .as_str()
+                                                            .or_else(|| o["id"].as_str())
+                                                            == Some(candidate)
+                                                    })
+                                                })
+                                                .unwrap_or(false)
+                                    };
+                                    let reject_id = decision
+                                        .option_id
+                                        .filter(|id| is_advertised(id))
+                                        .or_else(|| {
+                                            advertised_opts.and_then(|arr| {
+                                                let matches_deny = |o: &&Value| {
+                                                    let k = o["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+                                                    let id = o["optionId"]
+                                                        .as_str()
+                                                        .or_else(|| o["id"].as_str())
+                                                        .unwrap_or("")
+                                                        .to_ascii_lowercase();
+                                                    k.contains("reject")
+                                                        || k.contains("deny")
+                                                        || k.contains("cancel")
+                                                        || k.contains("abort")
+                                                        || k.contains("decline")
+                                                        || id.contains("reject")
+                                                        || id.contains("deny")
+                                                        || id.contains("cancel")
+                                                        || id.contains("abort")
+                                                        || id.contains("decline")
+                                                };
+                                                let is_always = |o: &&Value| {
+                                                    let k = o["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+                                                    let id = o["optionId"]
+                                                        .as_str()
+                                                        .or_else(|| o["id"].as_str())
+                                                        .unwrap_or("")
+                                                        .to_ascii_lowercase();
+                                                    k.contains("always") || id.contains("always")
+                                                };
+                                                arr.iter()
+                                                    .find(|o| matches_deny(o) && !is_always(o))
+                                                    .or_else(|| arr.iter().find(matches_deny))
+                                                    .and_then(|o| o["optionId"].as_str().or_else(|| o["id"].as_str()))
+                                                    .map(str::to_string)
+                                            })
+                                        });
+                                    if let Some(opt_id) = reject_id {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id_cloned,
+                                            "result": {
+                                                "outcome": {
+                                                    "outcome": "selected",
+                                                    "optionId": opt_id
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id_cloned,
+                                            "result": {
+                                                "outcome": { "outcome": "cancelled" }
+                                            }
+                                        })
+                                    }
+                                } else {
+                                    let prefer_always = decision.decision == "allow_session";
+                                    let opt_id = decision
+                                        .option_id
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| {
+                                            pick_allow_option(
+                                                req_params_cloned["options"].as_array(),
+                                                prefer_always,
+                                            )
+                                        });
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id_cloned,
+                                        "result": {
+                                            "outcome": {
+                                                "outcome": "selected",
+                                                "optionId": opt_id
+                                            }
+                                        }
+                                    })
+                                };
+                                let _ = send_raw(&stdin_for_reply, &resp).await;
+                            });
+                        }
                     }
                     (Some(unknown_method), Some(req_id)) => {
                         coalescer.flush();
@@ -206,8 +489,14 @@ impl AgyWorker {
             if let Some(pid) = child_pid {
                 crate::deps::unregister_managed_pid(pid);
             }
+            let remaining_perm_ids: Vec<String> = worker_perm_ids
+                .lock()
+                .map(|mut s| s.drain().collect())
+                .unwrap_or_default();
+            reader_perm.cancel_by_request_ids(&remaining_perm_ids).await;
+            let tagged_sid = reader_tag.lock().await.clone();
             if !was_closed {
-                if let Some(s) = reader_tag.lock().await.clone() {
+                if let Some(s) = tagged_sid {
                     let detail = {
                         let tail = reader_stderr.lock().await;
                         tail.iter()
@@ -309,6 +598,7 @@ impl AgyWorker {
 
         let worker = Arc::new(Self {
             pid: child_pid,
+            workspace_dir: workspace_dir.to_string(),
             child: Mutex::new(Some(child)),
             stdin,
             pending,
@@ -322,6 +612,10 @@ impl AgyWorker {
         });
 
         Ok((worker, agent_name, agent_version))
+    }
+
+    pub(super) fn matches_workspace(&self, target_ws: &str) -> bool {
+        normalize_path_for_scope(&self.workspace_dir) == normalize_path_for_scope(target_ws)
     }
 
     pub(super) async fn last_stderr_hint(&self) -> Option<String> {
@@ -542,6 +836,7 @@ pub(super) fn prewarm_agy_control_worker(
     auto_approve: bool,
     agy_workers: Arc<Mutex<HashMap<String, Arc<AgyWorker>>>>,
     agy_control_worker: Arc<Mutex<Option<Arc<AgyWorker>>>>,
+    perm_gate: PermissionGateHandles,
 ) {
     tokio::spawn(async move {
         let has_live_spare = {
@@ -563,7 +858,9 @@ pub(super) fn prewarm_agy_control_worker(
         if live_workers >= MAX_AGY_WORKERS {
             return;
         }
-        if let Ok((w, _, _)) = AgyWorker::spawn(app, &workspace_dir, auto_approve, None).await {
+        if let Ok((w, _, _)) =
+            AgyWorker::spawn(app, &workspace_dir, auto_approve, None, perm_gate).await
+        {
             let still_under_cap = {
                 let map = agy_workers.lock().await;
                 map.values()
@@ -590,9 +887,10 @@ pub(super) async fn start_antigravity_acp(
     app: AppHandle,
     workspace_dir: String,
     auto_approve: bool,
+    perm_gate: PermissionGateHandles,
 ) -> Result<(AcpProcess, AcpSessionInfo), String> {
     let (worker, agent_name, agent_version) =
-        AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None).await?;
+        AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None, perm_gate.clone()).await?;
 
     let sess_res = match worker
         .request(
@@ -625,6 +923,7 @@ pub(super) async fn start_antigravity_acp(
             auto_approve,
             Arc::clone(&agy_workers),
             Arc::clone(&agy_control_worker),
+            perm_gate,
         );
     } else {
         let mut ctrl = agy_control_worker.lock().await;
@@ -637,6 +936,7 @@ pub(super) async fn start_antigravity_acp(
         child: None,
         stdin: None,
         pending: Arc::new(Mutex::new(HashMap::new())),
+        closed: Arc::new(AtomicBool::new(false)),
         next_id: AtomicU64::new(100),
         session_id: info.session_id.clone(),
         workspace_dir,

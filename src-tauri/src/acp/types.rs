@@ -126,6 +126,7 @@ pub(super) struct AcpProcess {
     pub(super) child: Option<Child>,
     pub(super) stdin: Option<Arc<Mutex<ChildStdin>>>,
     pub(super) pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pub(super) closed: Arc<AtomicBool>,
     pub(super) next_id: AtomicU64,
     pub(super) session_id: String,
     pub(super) workspace_dir: String,
@@ -204,6 +205,7 @@ impl AcpProcess {
     }
 
     pub(super) async fn shutdown_async(mut self) {
+        self.closed.store(true, Ordering::SeqCst);
         {
             let mut map = self.pending.lock().await;
             map.clear();
@@ -225,6 +227,7 @@ impl AcpProcess {
     }
 
     pub(super) fn shutdown_sync(mut self) {
+        self.closed.store(true, Ordering::SeqCst);
         if let Ok(mut map) = self.pending.try_lock() {
             map.clear();
         }
@@ -243,6 +246,268 @@ impl AcpProcess {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub label: String,
+    pub kind: String, // "allow_once" | "allow_session" | "deny"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPermissionPayload {
+    pub request_id: String,
+    pub provider: String,
+    pub session_id: String,
+    pub method: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<Value>,
+    pub options: Vec<PermissionOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionDecision {
+    pub decision: String, // "allow_once" | "allow_session" | "deny"
+    pub option_id: Option<String>,
+}
+
+pub(super) struct PendingPermissionEntry {
+    pub(super) session_id: String,
+    pub(super) tx: oneshot::Sender<PermissionDecision>,
+}
+
+#[derive(Default)]
+pub(super) struct PermissionGateInner {
+    pub(super) pending: HashMap<String, PendingPermissionEntry>,
+    pub(super) session_auto_approve: HashSet<String>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct PermissionGateHandles {
+    pub(super) inner: Arc<Mutex<PermissionGateInner>>,
+    pub(super) next_seq: Arc<AtomicU64>,
+}
+
+impl PermissionGateHandles {
+    pub(super) async fn is_session_approved(&self, session_id: &str) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let guard = self.inner.lock().await;
+        guard.session_auto_approve.contains(session_id)
+    }
+
+    pub(super) async fn clear_session_approval(&self, session_id: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().await;
+        guard.session_auto_approve.remove(session_id);
+    }
+
+    pub(super) async fn clear_all_approvals(&self) {
+        let mut guard = self.inner.lock().await;
+        guard.session_auto_approve.clear();
+    }
+
+    pub(super) async fn register(&self, session_id: &str) -> (String, oneshot::Receiver<PermissionDecision>) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("perm-{}", seq);
+        let (tx, rx) = oneshot::channel();
+        let mut guard = self.inner.lock().await;
+        guard.pending.insert(
+            request_id.clone(),
+            PendingPermissionEntry {
+                session_id: session_id.to_string(),
+                tx,
+            },
+        );
+        (request_id, rx)
+    }
+
+    pub(super) async fn register_if_not_approved(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, oneshot::Receiver<PermissionDecision>)> {
+        let mut guard = self.inner.lock().await;
+        if !session_id.trim().is_empty() && guard.session_auto_approve.contains(session_id) {
+            return None;
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("perm-{}", seq);
+        let (tx, rx) = oneshot::channel();
+        guard.pending.insert(
+            request_id.clone(),
+            PendingPermissionEntry {
+                session_id: session_id.to_string(),
+                tx,
+            },
+        );
+        Some((request_id, rx))
+    }
+
+    pub(super) async fn respond(
+        &self,
+        request_id: &str,
+        decision: String,
+        option_id: Option<String>,
+    ) -> bool {
+        let (entry, siblings) = {
+            let mut guard = self.inner.lock().await;
+            let Some(primary) = guard.pending.remove(request_id) else {
+                return false;
+            };
+            let siblings = if decision == "allow_session" {
+                let is_real_sid = !primary.session_id.trim().is_empty();
+                if is_real_sid {
+                    guard.session_auto_approve.insert(primary.session_id.clone());
+                }
+                let sibling_keys: Vec<String> = guard
+                    .pending
+                    .iter()
+                    .filter(|(_, v)| v.session_id == primary.session_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                sibling_keys
+                    .into_iter()
+                    .filter_map(|k| guard.pending.remove(&k))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (primary, siblings)
+        };
+        let _ = entry.tx.send(PermissionDecision { decision, option_id });
+        for sibling in siblings {
+            let _ = sibling.tx.send(PermissionDecision {
+                decision: "allow_session".to_string(),
+                option_id: None,
+            });
+        }
+        true
+    }
+
+    pub(super) async fn cancel_by_request_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let drained: Vec<PendingPermissionEntry> = {
+            let mut guard = self.inner.lock().await;
+            ids.iter().filter_map(|id| guard.pending.remove(id)).collect()
+        };
+        for entry in drained {
+            let _ = entry.tx.send(PermissionDecision {
+                decision: "cancel".to_string(),
+                option_id: None,
+            });
+        }
+    }
+
+    pub(super) async fn cancel_for_session(&self, session_id: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let drained: Vec<PendingPermissionEntry> = {
+            let mut guard = self.inner.lock().await;
+            let keys: Vec<String> = guard
+                .pending
+                .iter()
+                .filter(|(_, v)| v.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.pending.remove(&k)).collect()
+        };
+        for entry in drained {
+            let _ = entry.tx.send(PermissionDecision {
+                decision: "cancel".to_string(),
+                option_id: None,
+            });
+        }
+    }
+
+    pub(super) async fn cancel_all(&self) {
+        let drained: Vec<PendingPermissionEntry> = {
+            let mut guard = self.inner.lock().await;
+            guard.pending.drain().map(|(_, v)| v).collect()
+        };
+        for entry in drained {
+            let _ = entry.tx.send(PermissionDecision {
+                decision: "cancel".to_string(),
+                option_id: None,
+            });
+        }
+    }
+
+    pub(super) fn cancel_all_sync(&self) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            for (_, entry) in guard.pending.drain() {
+                let _ = entry.tx.send(PermissionDecision {
+                    decision: "cancel".to_string(),
+                    option_id: None,
+                });
+            }
+        }
+    }
+}
+
+pub fn truncate_tool_value(val: &Value, max_chars: usize) -> Value {
+    let mut remaining = max_chars.max(64);
+    truncate_tool_value_inner(val, &mut remaining, 0)
+}
+
+fn truncate_tool_value_inner(val: &Value, remaining: &mut usize, depth: usize) -> Value {
+    if depth > 6 {
+        return Value::String("…".to_string());
+    }
+    match val {
+        Value::String(s) => {
+            if *remaining == 0 {
+                return Value::String("…".to_string());
+            }
+            let char_count = s.chars().count();
+            if char_count <= *remaining {
+                *remaining = remaining.saturating_sub(char_count);
+                Value::String(s.clone())
+            } else {
+                let keep = (*remaining).min(char_count);
+                *remaining = 0;
+                let cut: String = s.chars().take(keep).collect();
+                Value::String(format!("{}… [truncated {} chars]", cut, char_count - keep))
+            }
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len().min(64));
+            for (idx, item) in arr.iter().enumerate() {
+                if idx >= 64 || *remaining == 0 {
+                    out.push(Value::String(format!("… [{} more items]", arr.len() - idx)));
+                    break;
+                }
+                out.push(truncate_tool_value_inner(item, remaining, depth + 1));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx >= 48 || *remaining == 0 {
+                    out.insert(
+                        "_truncated".to_string(),
+                        Value::String(format!("{} more keys", map.len() - idx)),
+                    );
+                    break;
+                }
+                out.insert(k.clone(), truncate_tool_value_inner(v, remaining, depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 #[derive(Default)]
 pub struct AcpState {
     pub(super) active_provider: Mutex<AgentProvider>,
@@ -254,6 +519,7 @@ pub struct AcpState {
     pub(super) keep_awake: Arc<crate::keep_awake::KeepAwakeManager>,
     pub(super) agy_quota_cache: Mutex<Option<(std::time::Instant, AccountQuotaResponse)>>,
     pub(super) agy_quota_fetch_lock: Mutex<()>,
+    pub(super) perm_gate: PermissionGateHandles,
 }
 
 impl AcpState {
@@ -275,7 +541,34 @@ impl AcpState {
         owners.insert(session_id.to_string(), key.to_string());
     }
 
+    pub async fn register_pending_permission_for_test(
+        &self,
+        session_id: &str,
+    ) -> (String, oneshot::Receiver<PermissionDecision>) {
+        self.perm_gate.register(session_id).await
+    }
+
+    pub async fn register_permission_if_not_approved_for_test(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, oneshot::Receiver<PermissionDecision>)> {
+        self.perm_gate.register_if_not_approved(session_id).await
+    }
+
+    pub async fn is_session_auto_approved(&self, session_id: &str) -> bool {
+        self.perm_gate.is_session_approved(session_id).await
+    }
+
+    pub async fn clear_session_auto_approval(&self, session_id: &str) {
+        self.perm_gate.clear_session_approval(session_id).await;
+    }
+
+    pub async fn cancel_pending_permissions_for_session(&self, session_id: &str) {
+        self.perm_gate.cancel_for_session(session_id).await;
+    }
+
     pub fn kill_all_sync(&self) {
+        self.perm_gate.cancel_all_sync();
         if let Ok(mut map) = self.contexts.try_lock() {
             for (_, proc) in map.drain() {
                 proc.shutdown_sync();

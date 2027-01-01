@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { computeDragSwapTarget, reorderItemByIndex } from "../lib/tabOrderUtils";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ArrowDown, Undo2, Upload } from "lucide-react";
@@ -9,6 +9,7 @@ import {
   acpLoadSession,
   acpNewSession,
   acpPrompt,
+  acpRespondPermission,
   acpSetModel,
   acpStart,
   deletePath,
@@ -16,6 +17,7 @@ import {
   gitCreateCheckpoints,
   gitRestoreCheckpoints,
   onAcpDisconnected,
+  onAcpPermissionRequest,
   onAcpStderr,
   onAcpUpdate,
   pickFilesToAttach,
@@ -30,11 +32,14 @@ import {
   type GitCheckpoint,
   type GitCheckpointChange,
   type InlineImageAttachment,
+  type PendingPermissionRequest,
 } from "../lib/tauri";
+import { capToolPayload } from "../lib/toolDetailUtils";
 import { ChatImageLightbox, type ChatPreviewImage } from "./ChatImageLightbox";
 import {
   dragDropPositionToCss,
   isImageFilePath,
+  isSamePath,
   pathBasename,
   pathDirname,
 } from "../lib/pathUtils";
@@ -98,6 +103,7 @@ import { ThreadTabsBar } from "./agent/ThreadTabsBar";
 import { QueuedMessagesTray } from "./agent/QueuedMessagesTray";
 import { AgentComposer } from "./agent/AgentComposer";
 import { RollbackDialogModal } from "./agent/RollbackDialogModal";
+import { PermissionGateCard } from "./agent/PermissionGateCard";
 
 export type { LineContextRef, ModelQuotaSummary };
 
@@ -108,6 +114,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   provider,
   isVisible = true,
   autoApprove = true,
+  onToggleAutoApprove,
   newThreadTrigger = 0,
   onProviderChange,
   queuedInlinePrompt,
@@ -164,6 +171,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
   const [editingQueueText, setEditingQueueText] = useState("");
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [subagentListOpen, setSubagentListOpen] = useState(false);
+  const [pendingPermissionsBySession, setPendingPermissionsBySession] = useState<
+    Record<string, PendingPermissionRequest[]>
+  >({});
+  const [respondingPermId, setRespondingPermId] = useState<string | null>(null);
+  const respondingPermIdsRef = useRef<Set<string>>(new Set());
+  const [visibleMsgLimitBySession, setVisibleMsgLimitBySession] = useState<Record<string, number>>({});
+  const scrollAnchorRef = useRef<{ prevHeight: number; prevTop: number; sid: string } | null>(null);
+  const CHAT_MSG_PAGE_SIZE = 60;
   const [rollbackDialog, setRollbackDialog] = useState<{
     msgId: string;
     promptText: string;
@@ -534,6 +549,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
   const activeThread = currentSessionId ? threadsById[currentSessionId] : undefined;
   const messages = activeThread?.messages || [];
+  const visibleMsgLimit = currentSessionId
+    ? visibleMsgLimitBySession[currentSessionId] ?? CHAT_MSG_PAGE_SIZE
+    : CHAT_MSG_PAGE_SIZE;
+  const hiddenMsgCount = Math.max(0, messages.length - visibleMsgLimit);
+  const visibleMessages = useMemo(
+    () => (hiddenMsgCount > 0 ? messages.slice(hiddenMsgCount) : messages),
+    [messages, hiddenMsgCount]
+  );
   const isStreaming = !!activeThread?.isStreaming;
   const isInitializing = !!activeThread?.isInitializing;
   const isLoadingHistory = !!activeThread?.isLoadingHistory;
@@ -844,7 +867,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     return found ? found.label : pathBasename(effectiveFocusedProject) || effectiveFocusedProject;
   }, [effectiveFocusedProject, projectOptions, workspaceDir]);
 
-  const applyThreadProjectSelection = (dir: string) => {
+  const applyThreadProjectSelection = (dir: string, markDirty = true) => {
     const oldSessionId = activeSessionIdRef.current;
     if (!oldSessionId || isStreaming || isInitializing) return;
     const curThread = threadsByIdRef.current[oldSessionId];
@@ -856,7 +879,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       isEmptyThread &&
       status === "ready" &&
       Boolean(nextSessionDir) &&
-      nextSessionDir !== curThread.workspaceDir &&
+      !isSamePath(nextSessionDir, curThread.workspaceDir) &&
       !oldSessionId.startsWith("new-") &&
       !oldSessionId.startsWith("clearing-");
 
@@ -864,7 +887,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       updateThread(oldSessionId, (t) => ({
         ...t,
         focusedProjectDir: dir,
-        focusDirty: true,
+        focusDirty: markDirty ? true : t.focusDirty,
       }));
       return;
     }
@@ -940,6 +963,25 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       }
     })();
   };
+
+  const applyThreadProjectSelectionRef = useRef(applyThreadProjectSelection);
+  applyThreadProjectSelectionRef.current = applyThreadProjectSelection;
+
+  // Keep an untouched empty thread synced with the active project selected in FileTree
+  useEffect(() => {
+    if (!activeProjectDir || status !== "ready") return;
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const cur = threadsByIdRef.current[sid];
+    if (!cur || cur.isStreaming || cur.isInitializing || cur.focusDirty) return;
+    if (cur.focusedProjectDir === "") return; // user explicitly chose "All projects"
+    const isEmptyThread = cur.messages.every((m) => m.role !== "user");
+    if (!isEmptyThread) return;
+    const curDir = cur.focusedProjectDir || cur.workspaceDir || "";
+    if (!curDir || !isSamePath(curDir, activeProjectDir)) {
+      applyThreadProjectSelectionRef.current(activeProjectDir, false);
+    }
+  }, [activeProjectDir, status]);
 
   const handleSelectThreadProject = (dir: string) => {
     setProjectMenuOpen(false);
@@ -1277,6 +1319,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     // restore it instantaneously while keeping all threads running undisturbed!
     const savedModelId = getSavedModelId(targetProvider);
     const cached = !forceRestart ? contextViewsRef.current[ctxKey] : undefined;
+    let cachedUsable = true;
     if (cached && cached.openThreadIds.length > 0) {
       const effectiveDir = cached.workspaceDir || dir;
       const effectiveDefault = resolvePreferredModelId(
@@ -1296,7 +1339,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       setStatus("ready");
       onConnectionChange(cached.isAuthenticated, cached.connLabel);
       try {
-        await acpStart(
+        const startedInfo = await acpStart(
           effectiveDir,
           autoApprove,
           targetProvider,
@@ -1304,16 +1347,43 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           effectiveDefault || savedModelId
         );
         if (activeContextKeyRef.current !== ctxKey) return;
-        void fetchSessions(effectiveDir, ctxKey);
-        return;
+        if (startedInfo.sessionId && !cached.openThreadIds.includes(startedInfo.sessionId)) {
+          // Backend respawned the process (e.g. autoApprove changed or crashed) — re-sync cleanly
+          cachedUsable = false;
+          delete contextViewsRef.current[ctxKey];
+        } else {
+          void fetchSessions(effectiveDir, ctxKey);
+          return;
+        }
       } catch {
         // Backend process died — clear stale cache and fall through to reconnect
+        cachedUsable = false;
         delete contextViewsRef.current[ctxKey];
         if (activeContextKeyRef.current !== ctxKey) return;
       }
+      if (cachedUsable) return;
     }
 
     // Clear visible threads/draft from the previous provider while connecting so state never bleeds across providers
+    if (forceRestart || !cachedUsable) {
+      setPendingPermissionsBySession((prev) => {
+        let changed = false;
+        const next: Record<string, PendingPermissionRequest[]> = {};
+        for (const [sid, list] of Object.entries(prev)) {
+          const tDir = threadsByIdRef.current[sid]?.workspaceDir;
+          const matchesRestartedCtx = !tDir || isSamePath(tDir, dir);
+          const filtered = list.filter((item) => {
+            if (item.provider === targetProvider && matchesRestartedCtx) {
+              return false;
+            }
+            return true;
+          });
+          if (filtered.length !== list.length) changed = true;
+          if (filtered.length > 0) next[sid] = filtered;
+        }
+        return changed ? next : prev;
+      });
+    }
     setOpenThreadIds([]);
     setCurrentSessionId("");
     activeSessionIdRef.current = "";
@@ -1388,17 +1458,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
       const list = await fetchSessions(dir, ctxKey);
       if (activeContextKeyRef.current !== ctxKey) return;
-      // Auto-restore the user's last active thread if WebView reloaded or reconnected
-      const savedSid =
-        getSavedThreadId(dir, targetProvider) ||
-        (workspaceDir && workspaceDir !== dir
-          ? getSavedThreadId(workspaceDir, targetProvider)
-          : null);
+      // Auto-restore the user's last active thread ONLY for this exact project directory
+      const savedSid = getSavedThreadId(dir, targetProvider);
       if (savedSid && savedSid !== info.sessionId) {
-        const match = list.find((s) => s.sessionId === savedSid);
+        const match = list.find(
+          (s) => s.sessionId === savedSid && (!s.cwd || isSamePath(s.cwd, dir))
+        );
         if (match && providerRef.current === targetProvider) {
           migrateSessionDraft(info.sessionId, match.sessionId);
-          void restoreSessionFromHistory(dir, match, initModelId);
+          void restoreSessionFromHistory(match.cwd || dir, match, initModelId);
         }
       }
     } catch (err) {
@@ -1424,6 +1492,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     lastReconnectSeqRef.current = reconnectTrigger;
     lastAutoApproveRef.current = autoApprove;
     lastProviderRef.current = provider;
+
+    // autoApprove is global: drop cached views for other providers so switching back re-syncs cleanly
+    if (isApproveChanged) {
+      const currentKey = makeCtxKey(provider);
+      for (const k of Object.keys(contextViewsRef.current)) {
+        if (k !== currentKey) {
+          delete contextViewsRef.current[k];
+        }
+      }
+    }
 
     // Clicking files/folders in another project must NEVER hide or hijack an active thread!
     // Only connect when: (1) initial connect with no open threads yet, (2) provider switched,
@@ -1452,6 +1530,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     let unlistenUpdate: (() => void) | null = null;
     let unlistenDisconnect: (() => void) | null = null;
     let unlistenStderr: (() => void) | null = null;
+    let unlistenPerm: (() => void) | null = null;
 
     const queueDelta = (sid: string, msgId: string, field: "text" | "thoughts", chunk: string) => {
       const byMsg = pendingDeltasRef.current[sid] || (pendingDeltasRef.current[sid] = {});
@@ -1593,6 +1672,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                   const callId = upd.toolCallId;
                   const existing = m.tools || [];
                   const found = existing.find((tool) => tool.id === callId);
+                  const cappedIn =
+                    upd.rawInput !== undefined && upd.rawInput !== null
+                      ? capToolPayload(upd.rawInput)
+                      : undefined;
+                  const cappedOut =
+                    upd.rawOutput !== undefined && upd.rawOutput !== null
+                      ? capToolPayload(upd.rawOutput)
+                      : undefined;
                   const nextTools = found
                     ? existing.map((tool) =>
                         tool.id === callId
@@ -1601,6 +1688,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                               title: upd.title || tool.title,
                               status: upd.status || tool.status,
                               kind: upd.kind || tool.kind,
+                              ...(cappedIn !== undefined ? { rawInput: cappedIn } : {}),
+                              ...(cappedOut !== undefined ? { rawOutput: cappedOut } : {}),
                             }
                           : tool
                       )
@@ -1611,6 +1700,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                           title: upd.title || upd.kind || "Tool call",
                           status: upd.status || "completed",
                           kind: upd.kind,
+                          ...(cappedIn !== undefined ? { rawInput: cappedIn } : {}),
+                          ...(cappedOut !== undefined ? { rawOutput: cappedOut } : {}),
                         },
                       ];
                   return {
@@ -1669,6 +1760,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                   if (m.id !== targetId) return m;
                   const existing = m.tools || [];
                   const found = existing.find((tool) => tool.id === callId);
+                  const cappedIn =
+                    upd.rawInput !== undefined && upd.rawInput !== null
+                      ? capToolPayload(upd.rawInput)
+                      : undefined;
+                  const cappedOut =
+                    upd.rawOutput !== undefined && upd.rawOutput !== null
+                      ? capToolPayload(upd.rawOutput)
+                      : undefined;
                   const nextTools = found
                     ? existing.map((tool) =>
                         tool.id === callId
@@ -1677,6 +1776,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                               title: upd.title || tool.title,
                               status: upd.status || tool.status,
                               kind: upd.kind || tool.kind,
+                              ...(cappedIn !== undefined ? { rawInput: cappedIn } : {}),
+                              ...(cappedOut !== undefined ? { rawOutput: cappedOut } : {}),
                             }
                           : tool
                       )
@@ -1687,6 +1788,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
                           title: upd.title || upd.kind || "Tool call",
                           status: upd.status || "in_progress",
                           kind: upd.kind,
+                          ...(cappedIn !== undefined ? { rawInput: cappedIn } : {}),
+                          ...(cappedOut !== undefined ? { rawOutput: cappedOut } : {}),
                         },
                       ];
                   return {
@@ -1717,6 +1820,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           delete activeAssistantBySessionRef.current[disconnectedSid];
           delete streamStartedAtBySessionRef.current[disconnectedSid];
           delete queueBySessionRef.current[disconnectedSid];
+          setPendingPermissionsBySession((prev) => {
+            if (!(disconnectedSid in prev)) return prev;
+            const next = { ...prev };
+            delete next[disconnectedSid];
+            return next;
+          });
           setThreadsById((prev) => {
             const t = prev[disconnectedSid];
             if (!t) return prev;
@@ -1760,6 +1869,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
           delete streamStartedAtBySessionRef.current[sid];
           delete queueBySessionRef.current[sid];
         }
+        setPendingPermissionsBySession((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const sid of affectedSids) {
+            if (sid in next) {
+              delete next[sid];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
         setThreadsById((prev) => {
           let changed = false;
           const next = { ...prev };
@@ -1820,6 +1940,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         return;
       }
       unlistenStderr = fnStderr;
+
+      const fnPerm = await onAcpPermissionRequest((req) => {
+        const sid = req.sessionId || activeSessionIdRef.current;
+        if (!sid) return;
+        const normalizedReq: PendingPermissionRequest = { ...req, sessionId: sid };
+        setPendingPermissionsBySession((prev) => {
+          const cur = prev[sid] || [];
+          if (cur.some((p) => p.requestId === req.requestId)) return prev;
+          return { ...prev, [sid]: [...cur, normalizedReq] };
+        });
+      });
+
+      if (disposed) {
+        fnPerm();
+        return;
+      }
+      unlistenPerm = fnPerm;
       } catch (err) {
         if (!disposed) {
           setGlobalError(`ACP listener setup failed: ${String(err)}`);
@@ -1834,6 +1971,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       unlistenUpdate?.();
       unlistenDisconnect?.();
       unlistenStderr?.();
+      unlistenPerm?.();
       cancelScheduledDeltaFlush();
       if (scrollRafRef.current !== null) {
         cancelAnimationFrame(scrollRafRef.current);
@@ -1868,12 +2006,63 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     });
   }, []);
 
+  const expandEarlierMessages = useCallback(
+    (sid: string) => {
+      if (!sid) return;
+      const el = messagesContainerRef.current;
+      if (el) {
+        scrollAnchorRef.current = {
+          prevHeight: el.scrollHeight,
+          prevTop: el.scrollTop,
+          sid,
+        };
+      }
+      setVisibleMsgLimitBySession((prev) => ({
+        ...prev,
+        [sid]: (prev[sid] ?? CHAT_MSG_PAGE_SIZE) + CHAT_MSG_PAGE_SIZE,
+      }));
+    },
+    []
+  );
+
+  // Restore scroll position before paint after expanding older messages so the view never jumps
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor) return;
+    if (anchor.sid !== currentSessionId) {
+      scrollAnchorRef.current = null;
+      return;
+    }
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const delta = el.scrollHeight - anchor.prevHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.prevTop + delta;
+    }
+    scrollAnchorRef.current = null;
+  }, [visibleMsgLimit, currentSessionId]);
+
   const handleMessagesScroll = useCallback(() => {
     const el = messagesContainerRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowScrollBottom(dist > 140);
-  }, []);
+    if (el.scrollTop < 80 && hiddenMsgCount > 0 && currentSessionId && !scrollAnchorRef.current) {
+      expandEarlierMessages(currentSessionId);
+    }
+  }, [hiddenMsgCount, currentSessionId, expandEarlierMessages]);
+
+  // Reset window size when reloading history so long threads always open fast
+  useEffect(() => {
+    if (isLoadingHistory && currentSessionId) {
+      setVisibleMsgLimitBySession((prev) => {
+        if (!(currentSessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[currentSessionId];
+        return next;
+      });
+    }
+  }, [isLoadingHistory, currentSessionId]);
 
   // Force auto-scroll to bottom when switching thread tabs, finishing history load, or reopening chat panel
   useEffect(() => {
@@ -1964,18 +2153,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     if (refPrefixes.length > 0) {
       contextLines.push(refPrefixes.join(" "));
     }
-    if (isFirstUserTurn) {
-      if (focusDir) {
-        contextLines.push(
-          openProjectsRef.current.length > 1
-            ? `[Focus project: ${focusDir} | Open workspace folders: ${openProjectsRef.current.join(", ")}]`
-            : `[Focus project: ${focusDir}]`
-        );
-      } else if (openProjectsRef.current.length > 1) {
-        contextLines.push(`[Open workspace folders: ${openProjectsRef.current.join(", ")}]`);
-      }
-    } else if (focusChangedMidThread && focusDir) {
+    if (focusDir && (isFirstUserTurn || focusChangedMidThread || openProjectsRef.current.length > 1)) {
       contextLines.push(`[Focus project: ${focusDir}]`);
+      if (openProjectsRef.current.length > 1) {
+        contextLines.push(
+          `[Target working directory: ${focusDir} — Execute all file searches, edits, creations, and shell commands strictly inside ${focusDir}. Do NOT modify files in other open folders unless explicitly requested by name.]`
+        );
+      }
+    } else if (isFirstUserTurn && !focusDir && openProjectsRef.current.length > 1) {
+      contextLines.push(`[Open workspace folders: ${openProjectsRef.current.join(", ")}]`);
     }
 
     // Keep the user's actual prompt on line 1 so Antigravity/Codex/Claude generate clean history titles
@@ -2015,10 +2201,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     activeAssistantBySessionRef.current[sessionId] = assistantId;
     lastActivityAtBySessionRef.current[sessionId] = turnStartedAt;
     streamStartedAtBySessionRef.current[sessionId] = turnStartedAt;
-    setSavedThreadId(workspaceDirRef.current, providerRef.current, sessionId);
+    setSavedThreadId(
+      focusDir || existingThread?.workspaceDir || workspaceDirRef.current,
+      providerRef.current,
+      sessionId
+    );
 
     updateThread(sessionId, (t) => ({
       ...t,
+      workspaceDir: focusDir || t.workspaceDir,
       focusedProjectDir: t.focusedProjectDir !== undefined ? t.focusedProjectDir : focusDir,
       lastSentFocusDir: focusDir,
       focusDirty: false,
@@ -2034,18 +2225,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       scrollToBottomNow();
     }
 
-    // Scope checkpoint strictly to the focused project repo when set.
-    const checkpointRoots = focusDir
-      ? [focusDir]
-      : Array.from(
-          new Set(
-            [
-              existingThread?.workspaceDir,
-              workspaceDirRef.current,
-              ...openProjectsRef.current,
-            ].filter((d): d is string => Boolean(d && d.trim()))
-          )
-        );
+    // Snapshot ALL open project repos so Rollback (Undo) catches changes across any open folder
+    const candidateCheckpointRoots =
+      openProjectsRef.current.length > 0
+        ? [focusDir, existingThread?.workspaceDir, ...openProjectsRef.current]
+        : [focusDir, existingThread?.workspaceDir, workspaceDirRef.current];
+    const checkpointRoots = Array.from(
+      new Set(candidateCheckpointRoots.filter((d): d is string => Boolean(d && d.trim())))
+    );
     if (checkpointRoots.length > 0) {
       try {
         const capturedCheckpoints = await gitCreateCheckpoints(checkpointRoots);
@@ -2086,6 +2273,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       streamingSessionsRef.current.delete(sessionId);
       delete activeAssistantBySessionRef.current[sessionId];
       delete streamStartedAtBySessionRef.current[sessionId];
+      setPendingPermissionsBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
 
       const settleTools = (msgs: ChatMessage[]) =>
         msgs.map((m) =>
@@ -2448,6 +2641,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     updateThread(sessionId, (t) => ({ ...t, queue: reordered }));
 
     if (streamingSessionsRef.current.has(sessionId)) {
+      setPendingPermissionsBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       try {
         await acpCancel(sessionId);
       } catch {
@@ -2740,6 +2939,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       replayingSessionsRef.current.delete(oldSessionId);
       streamingSessionsRef.current.delete(oldSessionId);
       pruneExpandedThoughts(oldMsgIds);
+      setPendingPermissionsBySession((prev) => {
+        if (!(oldSessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[oldSessionId];
+        return next;
+      });
+      setVisibleMsgLimitBySession((prev) => {
+        if (!(oldSessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[oldSessionId];
+        return next;
+      });
     }
 
     setThreadsById((prev) => {
@@ -3056,7 +3267,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     setCurrentSessionId(sessionId);
     activeSessionIdRef.current = sessionId;
     if (threadsById[sessionId].messages.some((m) => m.role !== "system")) {
-      setSavedThreadId(workspaceDir, provider, sessionId);
+      const t = threadsById[sessionId];
+      setSavedThreadId(t.focusedProjectDir || t.workspaceDir || workspaceDir, provider, sessionId);
     }
     updateThread(sessionId, (t) => ({
       ...t,
@@ -3090,6 +3302,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
     });
     clearSessionDraft(sessionId);
     pruneExpandedThoughts(msgIdsToPrune);
+    setPendingPermissionsBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    setVisibleMsgLimitBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
 
     if (currentSessionId === sessionId && nextOpen.length > 0) {
       setCurrentSessionId(nextOpen[0]);
@@ -3155,6 +3379,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
       delete pendingDeltasRef.current[replaceTabId];
       replayingSessionsRef.current.delete(replaceTabId);
       clearSessionDraft(replaceTabId);
+      setPendingPermissionsBySession((prev) => {
+        if (!(replaceTabId! in prev)) return prev;
+        const next = { ...prev };
+        delete next[replaceTabId!];
+        return next;
+      });
+      setVisibleMsgLimitBySession((prev) => {
+        if (!(replaceTabId! in prev)) return prev;
+        const next = { ...prev };
+        delete next[replaceTabId!];
+        return next;
+      });
       if (victim) {
         pruneExpandedThoughts(victim.messages.map((m) => m.id));
       }
@@ -3243,12 +3479,79 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
 
   const handleStop = async () => {
     if (!currentSessionId) return;
+    const toCancel = pendingPermissionsBySession[currentSessionId] || [];
+    setPendingPermissionsBySession((prev) => {
+      if (!(currentSessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[currentSessionId];
+      return next;
+    });
+    for (const item of toCancel) {
+      void acpRespondPermission(item.requestId, "cancel").catch(() => {});
+    }
     try {
       await acpCancel(currentSessionId);
     } catch {
       // ignore cancel race
     }
   };
+
+  const handleRespondPermission = useCallback(
+    async (
+      requestId: string,
+      decision: "allow_once" | "allow_session" | "deny",
+      optionId?: string
+    ) => {
+      if (respondingPermIdsRef.current.has(requestId)) return;
+      respondingPermIdsRef.current.add(requestId);
+      setRespondingPermId(requestId);
+      try {
+        await acpRespondPermission(requestId, decision, optionId);
+      } catch {
+        // ignore if request already resolved/cancelled
+      } finally {
+        respondingPermIdsRef.current.delete(requestId);
+        setRespondingPermId((cur) => (cur === requestId ? null : cur));
+        setPendingPermissionsBySession((prev) => {
+          let targetSessionId: string | null = null;
+          for (const [sid, list] of Object.entries(prev)) {
+            if (list.some((item) => item.requestId === requestId)) {
+              targetSessionId = sid;
+              break;
+            }
+          }
+          const resolvedSessionId = targetSessionId ?? currentSessionId;
+          let changed = false;
+          const next: Record<string, PendingPermissionRequest[]> = {};
+          for (const [sid, list] of Object.entries(prev)) {
+            const filtered = list.filter((item) => {
+              if (item.requestId === requestId) return false;
+              if (decision === "allow_session" && item.sessionId === resolvedSessionId) {
+                return false;
+              }
+              return true;
+            });
+            if (filtered.length !== list.length) changed = true;
+            if (filtered.length > 0) next[sid] = filtered;
+          }
+          return changed ? next : prev;
+        });
+      }
+    },
+    [currentSessionId]
+  );
+
+  const pendingPermissionCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const [sid, list] of Object.entries(pendingPermissionsBySession)) {
+      if (list.length > 0) out[sid] = list.length;
+    }
+    return out;
+  }, [pendingPermissionsBySession]);
+
+  const activePendingPermissions = currentSessionId
+    ? pendingPermissionsBySession[currentSessionId] || []
+    : [];
 
   const handleNewSessionRef = useRef(handleNewSession);
   handleNewSessionRef.current = handleNewSession;
@@ -3380,6 +3683,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         onSelectSession={(sess) => void handleSelectSession(sess)}
         onNewSession={handleNewSession}
         onClearCurrentSession={() => void handleClearCurrentSession()}
+        autoApprove={autoApprove}
+        onToggleAutoApprove={onToggleAutoApprove}
+        hasActiveStream={
+          runningCountByProvider.antigravity +
+            runningCountByProvider.codex +
+            runningCountByProvider.claude >
+          0
+        }
       />
 
       <ThreadTabsBar
@@ -3405,6 +3716,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         runningSubagents={runningSubagents}
         runningThreads={runningThreads}
         runningThreadsCount={runningThreadsCount}
+        pendingPermissionCounts={pendingPermissionCounts}
       />
 
       {(provider === "codex" || provider === "claude") && status === "ready" && !isAuthenticated && (
@@ -3459,7 +3771,16 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
               Đang tải lịch sử thread...
             </div>
           )}
-          {messages.map((msg) => {
+          {hiddenMsgCount > 0 && (
+            <button
+              type="button"
+              className="chat-load-earlier-btn"
+              onClick={() => expandEarlierMessages(currentSessionId)}
+            >
+              Hiển thị thêm {hiddenMsgCount} tin nhắn cũ hơn
+            </button>
+          )}
+          {visibleMessages.map((msg) => {
             const isStreamingBubble =
               isStreaming && activeAssistantBySessionRef.current[currentSessionId] === msg.id;
             return (
@@ -3511,6 +3832,17 @@ export const AgentPanel: React.FC<AgentPanelProps> = React.memo(({
         )}
       </div>
 
+
+      {activePendingPermissions.length > 0 && (
+        <PermissionGateCard
+          request={activePendingPermissions[0]}
+          queueCount={activePendingPermissions.length}
+          busy={respondingPermId === activePendingPermissions[0].requestId}
+          onRespond={(reqId, decision, optId) =>
+            void handleRespondPermission(reqId, decision, optId)
+          }
+        />
+      )}
 
       <QueuedMessagesTray
         activeQueue={activeQueue}

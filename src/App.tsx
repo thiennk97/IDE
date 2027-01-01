@@ -22,7 +22,8 @@ import {
   gitFileDiff,
   gitFileGutter,
   gitShowCommitDiff,
-  listWorkspaceFiles,
+  quickOpenRescanRoots,
+  quickOpenSyncRoots,
   lspDidChange,
   lspDidOpen,
   lspDidSave,
@@ -52,6 +53,7 @@ import {
   type GitChangedFile,
   type GitLineHunk,
   type GitStatusSummary,
+  type LspContentChange,
   type LspDiagnostic,
   type SearchOptions,
   type SearchResponse,
@@ -91,13 +93,14 @@ import {
   parseCustomThemePackage,
   type ParsedCustomTheme,
 } from "./lib/customThemes";
+import { shouldEnableLargeFileMode } from "./lib/lspSyncUtils";
 import {
   DEFAULT_ICON_PACK_ID,
   registerCustomIconPacks,
   setActiveIconPackId,
 } from "./lib/iconPacks";
 import { type FileRevealRequest, type GitDecorStatus } from "./components/FileTree";
-import { QuickOpenModal, type QuickOpenEntry } from "./components/QuickOpenModal";
+import { QuickOpenModal } from "./components/QuickOpenModal";
 import type { AvailableUpdateInfo, UpdateStatus } from "./components/UpdateModal";
 import { DefinitionPickerModal } from "./components/DefinitionPickerModal";
 import {
@@ -169,6 +172,23 @@ const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
 
+import {
+  createDiagnosticsStore,
+  createGitStore,
+  lookupGitDecorFromSnapshot,
+  mergeGitFileMapFromSnapshot,
+  useGitStore,
+  type GitStore,
+} from "./stores/externalStores";
+
+const ConnectedQuickOpenModal: React.FC<
+  Omit<React.ComponentProps<typeof QuickOpenModal>, "gitFileMap"> & { gitStore: GitStore }
+> = React.memo(({ gitStore, ...props }) => {
+  const byProject = useGitStore(gitStore, (s) => s.byProject);
+  const gitFileMap = useMemo(() => mergeGitFileMapFromSnapshot(byProject), [byProject]);
+  return <QuickOpenModal gitFileMap={gitFileMap} {...props} />;
+});
+
 export default function App() {
   const [projects, setProjects] = useState<string[]>(() => {
     try {
@@ -224,8 +244,13 @@ export default function App() {
     return Number.isFinite(saved) && saved >= 10 && saved <= 22 ? saved : 14;
   });
 
-  const [workspaceFiles, setWorkspaceFiles] = useState<QuickOpenEntry[]>([]);
-  const [gitByProject, setGitByProject] = useState<Record<string, ProjectGitState>>({});
+  const [quickOpenTotalCount, setQuickOpenTotalCount] = useState(0);
+  const gitStoreRef = useRef<ReturnType<typeof createGitStore> | null>(null);
+  if (!gitStoreRef.current) gitStoreRef.current = createGitStore();
+  const gitStore = gitStoreRef.current;
+  const diagnosticsStoreRef = useRef<ReturnType<typeof createDiagnosticsStore> | null>(null);
+  if (!diagnosticsStoreRef.current) diagnosticsStoreRef.current = createDiagnosticsStore();
+  const diagnosticsStore = diagnosticsStoreRef.current;
 
   const [leftTab, setLeftTab] = useState<"files" | "search" | "git">("files");
   const [showLeft, setShowLeft] = useState(true);
@@ -512,21 +537,23 @@ export default function App() {
   }, []);
 
   // Per-path Git gutter cache (supports both Primary and Split panes with 0ms tab switch)
-  const [gitHunksByPath, setGitHunksByPath] = useState<Record<string, GitLineHunk[]>>({});
-
   // LSP state (multi-server concurrent support + custom JSON LSP configs)
   const [customLspConfigs, setCustomLspConfigs] = useState<CustomLspConfig[]>([]);
   const customLspConfigsRef = useRef<CustomLspConfig[]>([]);
   customLspConfigsRef.current = customLspConfigs;
   const [lspServers, setLspServers] = useState<
-    Record<string, { name: string; status: "starting" | "ready" | "error"; error?: string }>
+    Record<string, { name: string; status: "starting" | "ready" | "error"; error?: string; syncKind?: number }>
   >({});
-  const [diagnosticsMap, setDiagnosticsMap] = useState<Record<string, LspDiagnostic[]>>({});
   const diagnosticsByServerRef = useRef<Map<string, Record<string, LspDiagnostic[]>>>(new Map());
   const lspOpenedRef = useRef<Set<string>>(new Set());
   const lspStartingRef = useRef<Set<string>>(new Set());
   const docVersionsRef = useRef<Map<string, number>>(new Map());
   const lspChangeTimersRef = useRef<Map<string, number>>(new Map());
+  const lspPendingDeltasRef = useRef<Map<string, LspContentChange[]>>(new Map());
+  const lspForceFullSyncRef = useRef<Set<string>>(new Set());
+  const [largeFileOverrideByPath, setLargeFileOverrideByPath] = useState<Record<string, boolean>>({});
+  const largeFileOverridesRef = useRef<Record<string, boolean>>({});
+  largeFileOverridesRef.current = largeFileOverrideByPath;
   const autoSaveRef = useRef<() => void>(() => {});
 
   // Latest-state refs to prevent stale closures and listener churn
@@ -626,6 +653,8 @@ export default function App() {
         window.clearTimeout(timerId);
       }
       lspChangeTimersRef.current.clear();
+      lspPendingDeltasRef.current.clear();
+      lspForceFullSyncRef.current.clear();
       for (const timerId of gutterTimersRef.current.values()) {
         window.clearTimeout(timerId);
       }
@@ -899,112 +928,49 @@ export default function App() {
   }, []);
 
   const filesReqSeqRef = useRef(0);
-  const rootReqSeqRef = useRef<Map<string, number>>(new Map());
   const lastFilesRefreshAtRef = useRef(0);
+  const lastFilesRefreshSeqRef = useRef(0);
+  const lastSyncedDirsKeyRef = useRef("");
   const watcherActiveRef = useRef(false);
   const lastInternalSaveRef = useRef<{ path: string; at: number }>({ path: "", at: 0 });
-  const workspaceFilesByRootRef = useRef<Map<string, QuickOpenEntry[]>>(new Map());
-  const workspaceFilesSetRef = useRef<Set<string>>(new Set());
-
-  const normIndexPathKey = useCallback((p: string) => {
-    const clean = stripTrailingSep(p).replace(/\\/g, "/");
-    return isMac ? clean : clean.toLowerCase();
-  }, []);
-
-  const commitWorkspaceFilesFromCache = useCallback(
-    (validDirs: string[]) => {
-      const seen = new Set<string>();
-      const merged: QuickOpenEntry[] = [];
-      for (const dir of validDirs) {
-        const bucket = workspaceFilesByRootRef.current.get(dir);
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const item = bucket[i];
-          const key = normIndexPathKey(item.absPath);
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(item);
-          }
-        }
-      }
-      workspaceFilesSetRef.current = seen;
-      setWorkspaceFiles(merged);
-    },
-    [normIndexPathKey]
-  );
 
   const refreshWorkspaceFiles = useCallback(
-    async (dirs: string[], onlyRoots?: string[]) => {
+    async (dirs: string[], onlyRoots?: string[], forceRescan = false) => {
       const validDirs = dirs.filter(Boolean);
       if (validDirs.length === 0) {
-        workspaceFilesByRootRef.current.clear();
-        workspaceFilesSetRef.current.clear();
-        rootReqSeqRef.current.clear();
-        setWorkspaceFiles([]);
+        void quickOpenSyncRoots([]).catch(() => {});
+        setQuickOpenTotalCount(0);
         return;
       }
 
-      const targets =
-        onlyRoots && onlyRoots.length > 0
-          ? validDirs.filter((d) => onlyRoots.some((r) => isSamePath(d, r)))
-          : validDirs;
-      if (targets.length === 0) return;
-
-      const isScoped = Boolean(onlyRoots && onlyRoots.length > 0);
       const seq = ++filesReqSeqRef.current;
-      for (const dir of targets) {
-        rootReqSeqRef.current.set(dir, seq);
-      }
       lastFilesRefreshAtRef.current = Date.now();
-
       try {
-        const labels = computeProjectLabels(validDirs);
-
-        const scanned = await Promise.all(
-          targets.map(async (dir) => {
-            try {
-              const list = await listWorkspaceFiles(dir);
-              const projName = labels.get(dir) || pathBasename(dir);
-              const entries = list.map<QuickOpenEntry>((relPath) => ({
-                absPath: joinPath(dir, relPath),
-                relPath,
-                projectName: projName,
-              }));
-              return { dir, entries };
-            } catch {
-              return { dir, entries: [] as QuickOpenEntry[] };
-            }
-          })
-        );
-
-        if (!isScoped) {
-          const validSet = new Set(validDirs);
-          for (const key of Array.from(workspaceFilesByRootRef.current.keys())) {
-            if (!validSet.has(key)) {
-              workspaceFilesByRootRef.current.delete(key);
-              rootReqSeqRef.current.delete(key);
-            }
-          }
-        }
-
-        let appliedAny = false;
-        for (const { dir, entries } of scanned) {
-          if (rootReqSeqRef.current.get(dir) !== seq) continue;
-          workspaceFilesByRootRef.current.set(dir, entries);
-          appliedAny = true;
-        }
-        if (appliedAny) {
-          commitWorkspaceFilesFromCache(allProjectDirsRef.current.filter(Boolean));
+        const stats =
+          onlyRoots && onlyRoots.length > 0
+            ? await quickOpenRescanRoots(
+                validDirs.filter((d) => onlyRoots.some((r) => isSamePath(d, r)))
+              )
+            : forceRescan
+              ? await quickOpenRescanRoots(validDirs)
+              : await quickOpenSyncRoots(validDirs);
+        if (seq === filesReqSeqRef.current) {
+          setQuickOpenTotalCount(stats.totalFiles);
         }
       } catch {
         // ignore transient errors
       }
     },
-    [computeProjectLabels, commitWorkspaceFilesFromCache]
+    []
   );
 
   useEffect(() => {
-    void refreshWorkspaceFiles(allProjectDirs);
+    const dirsKey = allProjectDirs.join("\0");
+    const seqChanged = filesRefreshSeq !== lastFilesRefreshSeqRef.current;
+    const dirsChanged = dirsKey !== lastSyncedDirsKeyRef.current;
+    lastFilesRefreshSeqRef.current = filesRefreshSeq;
+    lastSyncedDirsKeyRef.current = dirsKey;
+    void refreshWorkspaceFiles(allProjectDirs, undefined, seqChanged && !dirsChanged);
   }, [allProjectDirs, filesRefreshSeq, refreshWorkspaceFiles]);
 
   // Keep OS-level File Watcher (FSEvents on macOS / ReadDirectoryChangesW on Windows) synced with open projects
@@ -1027,7 +993,7 @@ export default function App() {
     const seq = ++gitMetaReqSeqRef.current;
     const validDirs = dirs.filter(Boolean);
     if (validDirs.length === 0) {
-      setGitByProject({});
+      gitStore.setByProject({});
       return;
     }
     try {
@@ -1058,34 +1024,20 @@ export default function App() {
       for (const item of results) {
         next[item.dir] = item.state;
       }
-      setGitByProject(next);
+      gitStore.setByProject(next);
     } catch {
       // ignore non-git or transient errors
     }
-  }, []);
+  }, [gitStore]);
 
   useEffect(() => {
     void refreshGitMeta(allProjectDirs);
   }, [allProjectDirs, gitRefreshSeq, refreshGitMeta]);
 
-  const gitStatus = (workspaceDir && gitByProject[workspaceDir]?.status) || EMPTY_GIT_STATUS;
-  const { mergedGitFileMap, mergedGitFileMapLower } = useMemo(() => {
-    const exact: Record<string, GitDecorStatus> = {};
-    const lower: Record<string, GitDecorStatus> = {};
-    for (const st of Object.values(gitByProject)) {
-      for (const [k, v] of Object.entries(st.fileMap)) {
-        exact[k] = v;
-        if (!isMac) {
-          lower[k.toLowerCase()] = v;
-        }
-      }
-    }
-    return { mergedGitFileMap: exact, mergedGitFileMapLower: lower };
-  }, [gitByProject]);
   const lookupGitDecor = useCallback(
     (absPath: string): GitDecorStatus | undefined =>
-      mergedGitFileMap[absPath] ?? (!isMac ? mergedGitFileMapLower[absPath.toLowerCase()] : undefined),
-    [mergedGitFileMap, mergedGitFileMapLower]
+      lookupGitDecorFromSnapshot(gitStore.get().byProject, absPath),
+    [gitStore]
   );
 
   const refreshCustomLspConfigs = useCallback(async (dir?: string) => {
@@ -1110,7 +1062,9 @@ export default function App() {
         window.clearTimeout(timerId);
       }
       lspChangeTimersRef.current.clear();
-      setDiagnosticsMap({});
+      lspPendingDeltasRef.current.clear();
+      lspForceFullSyncRef.current.clear();
+      diagnosticsStore.clearAll();
       setLspServers({});
       await lspStopAll().catch(() => {});
       await refreshCustomLspConfigs();
@@ -1149,18 +1103,15 @@ export default function App() {
       if (Object.keys(perFile).length === 0) {
         diagnosticsByServerRef.current.delete(payload.path);
       }
-      setDiagnosticsMap((prev) => {
-        if (merged.length === 0 && !(payload.path in prev)) return prev;
-        if (merged.length === 0) {
-          const next = { ...prev };
-          delete next[payload.path];
-          return next;
-        }
-        return {
-          ...prev,
-          [payload.path]: merged,
-        };
-      });
+      const prevDiags = diagnosticsStore.get();
+      if (merged.length === 0 && !(payload.path in prevDiags)) return;
+      if (merged.length === 0) {
+        const next = { ...prevDiags };
+        delete next[payload.path];
+        diagnosticsStore.replaceAll(next);
+      } else {
+        diagnosticsStore.setFileDiagnostics(payload.path, merged);
+      }
     })
       .then((fn) => {
         if (disposed) {
@@ -1180,9 +1131,20 @@ export default function App() {
     for (const p of Array.from(diagnosticsByServerRef.current.keys())) {
       if (predicate(p)) diagnosticsByServerRef.current.delete(p);
     }
-    setDiagnosticsMap((prev) => {
+    const prevDiags = diagnosticsStore.get();
+    let diagsChanged = false;
+    const nextDiags: Record<string, LspDiagnostic[]> = {};
+    for (const [k, v] of Object.entries(prevDiags)) {
+      if (predicate(k)) {
+        diagsChanged = true;
+      } else {
+        nextDiags[k] = v;
+      }
+    }
+    if (diagsChanged) diagnosticsStore.replaceAll(nextDiags);
+    setPreviewModeByPath((prev) => {
       let changed = false;
-      const next: Record<string, LspDiagnostic[]> = {};
+      const next: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(prev)) {
         if (predicate(k)) {
           changed = true;
@@ -1192,7 +1154,19 @@ export default function App() {
       }
       return changed ? next : prev;
     });
-    setPreviewModeByPath((prev) => {
+    let largeOverrideChanged = false;
+    const nextLargeOverrides: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(largeFileOverridesRef.current)) {
+      if (predicate(k)) {
+        largeOverrideChanged = true;
+      } else {
+        nextLargeOverrides[k] = v;
+      }
+    }
+    if (largeOverrideChanged) {
+      largeFileOverridesRef.current = nextLargeOverrides;
+    }
+    setLargeFileOverrideByPath((prev) => {
       let changed = false;
       const next: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -1220,6 +1194,20 @@ export default function App() {
         lspChangeTimersRef.current.delete(entryKey);
       }
     }
+    for (const entryKey of Array.from(lspPendingDeltasRef.current.keys())) {
+      const sepIdx = entryKey.indexOf("::");
+      const p = sepIdx >= 0 ? entryKey.slice(sepIdx + 2) : entryKey;
+      if (predicate(p)) {
+        lspPendingDeltasRef.current.delete(entryKey);
+      }
+    }
+    for (const entryKey of Array.from(lspForceFullSyncRef.current)) {
+      const sepIdx = entryKey.indexOf("::");
+      const p = sepIdx >= 0 ? entryKey.slice(sepIdx + 2) : entryKey;
+      if (predicate(p)) {
+        lspForceFullSyncRef.current.delete(entryKey);
+      }
+    }
     for (const [p, timerId] of Array.from(gutterTimersRef.current.entries())) {
       if (predicate(p)) {
         window.clearTimeout(timerId);
@@ -1229,18 +1217,7 @@ export default function App() {
     for (const p of Array.from(gutterReqSeqByPathRef.current.keys())) {
       if (predicate(p)) gutterReqSeqByPathRef.current.delete(p);
     }
-    setGitHunksByPath((prev) => {
-      let changed = false;
-      const next: Record<string, GitLineHunk[]> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (predicate(k)) {
-          changed = true;
-        } else {
-          next[k] = v;
-        }
-      }
-      return changed ? next : prev;
-    });
+    gitStore.removeHunksWhere(predicate);
     for (const p of Array.from(tabBuffersRef.current.keys())) {
       if (predicate(p)) {
         tabBuffersRef.current.delete(p);
@@ -1279,13 +1256,37 @@ export default function App() {
               ) {
                 return;
               }
+              const readyInfo = {
+                name: st.serverName,
+                status: "ready" as const,
+                syncKind: st.syncKind ?? 1,
+              };
+              // Update ref synchronously so keystrokes before React commit never drop
+              lspServersRef.current = {
+                ...lspServersRef.current,
+                [key]: readyInfo,
+              };
               setLspServers((prev) => ({
                 ...prev,
-                [key]: { name: st.serverName, status: "ready" },
+                [key]: readyInfo,
               }));
               if (!lspOpenedRef.current.has(openedKey)) {
-                lspOpenedRef.current.add(openedKey);
+                flushAllPendingEditorChanges();
+                const pendingTimer = lspChangeTimersRef.current.get(openedKey);
+                if (pendingTimer !== undefined) {
+                  window.clearTimeout(pendingTimer);
+                  lspChangeTimersRef.current.delete(openedKey);
+                }
                 const liveText = tabBuffersRef.current.get(filePath) ?? content;
+                if (
+                  shouldEnableLargeFileMode(liveText).isLarge &&
+                  !largeFileOverridesRef.current[filePath]
+                ) {
+                  return;
+                }
+                lspOpenedRef.current.add(openedKey);
+                lspPendingDeltasRef.current.delete(openedKey);
+                lspForceFullSyncRef.current.delete(openedKey);
                 const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
                 await lspDidOpen(key, filePath, target.languageId, liveText, liveVer);
               }
@@ -1302,13 +1303,22 @@ export default function App() {
           }
 
           if (current?.status === "ready" && !lspOpenedRef.current.has(openedKey)) {
+            flushAllPendingEditorChanges();
+            const liveText = tabBuffersRef.current.get(filePath) ?? content;
+            if (
+              shouldEnableLargeFileMode(liveText).isLarge &&
+              !largeFileOverridesRef.current[filePath]
+            ) {
+              return;
+            }
             const pendingTimer = lspChangeTimersRef.current.get(openedKey);
             if (pendingTimer !== undefined) {
               window.clearTimeout(pendingTimer);
               lspChangeTimersRef.current.delete(openedKey);
             }
+            lspPendingDeltasRef.current.delete(openedKey);
+            lspForceFullSyncRef.current.delete(openedKey);
             lspOpenedRef.current.add(openedKey);
-            const liveText = tabBuffersRef.current.get(filePath) ?? content;
             const liveVer = docVersionsRef.current.get(filePath) ?? docVersion;
             try {
               await lspDidOpen(key, filePath, target.languageId, liveText, liveVer);
@@ -1324,6 +1334,8 @@ export default function App() {
 
   const flushLspForFile = useCallback(
     async (targetPath: string, liveContent: string) => {
+      flushAllPendingEditorChanges();
+      const effectiveContent = tabBuffersRef.current.get(targetPath) ?? liveContent;
       const targets = detectLspTargets(targetPath, customLspConfigsRef.current);
       if (targets.length === 0) return;
 
@@ -1338,20 +1350,37 @@ export default function App() {
             lspChangeTimersRef.current.delete(openedKey);
           }
           if (!lspOpenedRef.current.has(openedKey)) {
+            if (
+              shouldEnableLargeFileMode(effectiveContent).isLarge &&
+              !largeFileOverridesRef.current[targetPath]
+            ) {
+              return;
+            }
             const ver = docVersionsRef.current.get(targetPath) ?? 1;
             lspOpenedRef.current.add(openedKey);
+            lspPendingDeltasRef.current.delete(openedKey);
+            lspForceFullSyncRef.current.delete(openedKey);
             try {
-              await lspDidOpen(key, targetPath, target.languageId, liveContent, ver);
+              await lspDidOpen(key, targetPath, target.languageId, effectiveContent, ver);
             } catch {
               // ignore
             }
             return;
           }
-          if (pendingTimer !== undefined) {
+          const syncKind = lspServersRef.current[key]?.syncKind ?? 1;
+          const queued = lspPendingDeltasRef.current.get(openedKey);
+          const forceFull = lspForceFullSyncRef.current.delete(openedKey);
+          if (pendingTimer !== undefined || forceFull || (queued && queued.length > 0)) {
+            lspPendingDeltasRef.current.delete(openedKey);
+            if (syncKind === 0) return;
             const nextVer = (docVersionsRef.current.get(targetPath) ?? 1) + 1;
             docVersionsRef.current.set(targetPath, nextVer);
             try {
-              await lspDidChange(key, targetPath, liveContent, nextVer);
+              if (!forceFull && syncKind === 2 && queued && queued.length > 0) {
+                await lspDidChange(key, targetPath, null, nextVer, queued);
+              } else {
+                await lspDidChange(key, targetPath, effectiveContent, nextVer);
+              }
             } catch {
               // ignore
             }
@@ -1360,6 +1389,35 @@ export default function App() {
       );
     },
     []
+  );
+
+  const handleEnableFullLargeFile = useCallback(
+    (filePath: string) => {
+      flushAllPendingEditorChanges();
+      largeFileOverridesRef.current = {
+        ...largeFileOverridesRef.current,
+        [filePath]: true,
+      };
+      setLargeFileOverrideByPath((prev) =>
+        prev[filePath] ? prev : { ...prev, [filePath]: true }
+      );
+      const tab = tabsRef.current.find((t) => t.path === filePath);
+      if (tab) {
+        const liveContent = tabBuffersRef.current.get(filePath) ?? tab.content;
+        const ver = docVersionsRef.current.get(filePath) ?? tab.docVersion ?? 1;
+        const targets = detectLspTargets(filePath, customLspConfigsRef.current);
+        const needsFullResync = targets.some((t) => {
+          const openedKey = `${t.serverKey}::${filePath}`;
+          return lspOpenedRef.current.has(openedKey) && lspForceFullSyncRef.current.has(openedKey);
+        });
+        if (needsFullResync) {
+          void flushLspForFile(filePath, liveContent);
+        } else {
+          void ensureLspForFile(filePath, liveContent, ver);
+        }
+      }
+    },
+    [ensureLspForFile, flushLspForFile]
   );
 
   const switchActiveProject = useCallback((dir: string) => {
@@ -1374,8 +1432,10 @@ export default function App() {
       window.clearTimeout(timerId);
     }
     lspChangeTimersRef.current.clear();
+    lspPendingDeltasRef.current.clear();
+    lspForceFullSyncRef.current.clear();
     setLspServers({});
-    setDiagnosticsMap({});
+    diagnosticsStore.clearAll();
     setDiffView(null);
     setWorkspaceDir(dir);
     setGitRefreshSeq((n) => n + 1);
@@ -1912,12 +1972,7 @@ export default function App() {
       if (!targetPath) return;
       const tab = tabsRef.current.find((t) => t.path === targetPath);
       if (!tab || tab.isImageTab || tab.isMediaTab || tab.isUntitled) {
-        setGitHunksByPath((prev) => {
-          if (!(targetPath in prev)) return prev;
-          const next = { ...prev };
-          delete next[targetPath];
-          return next;
-        });
+        gitStore.removeHunksWhere((k) => k === targetPath);
         return;
       }
       const ownerRoot =
@@ -1929,19 +1984,19 @@ export default function App() {
       try {
         const hunks = await gitFileGutter(ownerRoot, targetPath, text);
         if (gutterReqSeqByPathRef.current.get(targetPath) !== nextSeq) return;
-        setGitHunksByPath((prev) => {
-          if (sameGitHunks(prev[targetPath], hunks)) return prev;
-          return { ...prev, [targetPath]: hunks };
-        });
+        const curHunks = gitStore.get().hunksByPath[targetPath];
+        if (!sameGitHunks(curHunks, hunks)) {
+          gitStore.setFileHunks(targetPath, hunks);
+        }
       } catch {
         if (gutterReqSeqByPathRef.current.get(targetPath) !== nextSeq) return;
-        setGitHunksByPath((prev) => {
-          if (prev[targetPath] && prev[targetPath].length === 0) return prev;
-          return { ...prev, [targetPath]: EMPTY_HUNKS };
-        });
+        const curHunks = gitStore.get().hunksByPath[targetPath];
+        if (!(curHunks && curHunks.length === 0)) {
+          gitStore.setFileHunks(targetPath, EMPTY_HUNKS);
+        }
       }
     },
-    []
+    [gitStore]
   );
 
   const scheduleFileGutterRefresh = useCallback(
@@ -2034,6 +2089,8 @@ export default function App() {
         ) {
           lspStartingRef.current.clear();
           lspOpenedRef.current.clear();
+          lspPendingDeltasRef.current.clear();
+          lspForceFullSyncRef.current.clear();
           setLspServers({});
         }
         const remainingFailed = updated.filter((d) => ids.includes(d.id) && !d.installed);
@@ -2873,7 +2930,16 @@ export default function App() {
           void reloadUserSettingsFile(true);
         }
 
-        for (const target of detectLspTargets(tab.path, customLspConfigsRef.current)) {
+        const lspTargets = detectLspTargets(tab.path, customLspConfigsRef.current);
+        if (didFormat && latestBuf === contentSnapshot) {
+          for (const target of lspTargets) {
+            const openedKey = `${target.serverKey}::${tab.path}`;
+            lspPendingDeltasRef.current.delete(openedKey);
+            lspForceFullSyncRef.current.add(openedKey);
+          }
+        }
+        await flushLspForFile(tab.path, nextBuf);
+        for (const target of lspTargets) {
           if (lspServersRef.current[target.serverKey]?.status === "ready") {
             void lspDidSave(target.serverKey, tab.path);
           }
@@ -2882,7 +2948,14 @@ export default function App() {
         if (!silent) showToast(String(err));
       }
     },
-    [showToast, reloadUserSettingsFile, getTabLiveContent, restartAllLspServers, refreshCustomLspConfigs]
+    [
+      showToast,
+      reloadUserSettingsFile,
+      getTabLiveContent,
+      restartAllLspServers,
+      refreshCustomLspConfigs,
+      flushLspForFile,
+    ]
   );
 
   const saveActiveFile = useCallback(async () => {
@@ -2962,17 +3035,58 @@ export default function App() {
         const languageId = target.languageId;
         const timerId = window.setTimeout(() => {
           lspChangeTimersRef.current.delete(openedKey);
-          if (!lspOpenedRef.current.has(openedKey)) {
+          const isAlreadyOpen = lspOpenedRef.current.has(openedKey);
+          const isLargeBlocked =
+            !isAlreadyOpen &&
+            shouldEnableLargeFileMode(nextContent).isLarge &&
+            !largeFileOverridesRef.current[pathSnapshot];
+          if (isLargeBlocked) {
+            return;
+          }
+          const queued = lspPendingDeltasRef.current.get(openedKey);
+          lspPendingDeltasRef.current.delete(openedKey);
+          const forceFull = lspForceFullSyncRef.current.delete(openedKey);
+          if (!isAlreadyOpen) {
             lspOpenedRef.current.add(openedKey);
             void lspDidOpen(serverKey, pathSnapshot, languageId, nextContent, verSnapshot);
           } else {
-            void lspDidChange(serverKey, pathSnapshot, nextContent, verSnapshot);
+            const syncKind = lspServersRef.current[serverKey]?.syncKind ?? 1;
+            if (syncKind === 0) return;
+            if (!forceFull && syncKind === 2 && queued && queued.length > 0) {
+              void lspDidChange(serverKey, pathSnapshot, null, verSnapshot, queued);
+            } else {
+              void lspDidChange(serverKey, pathSnapshot, nextContent, verSnapshot);
+            }
           }
         }, 220);
         lspChangeTimersRef.current.set(openedKey, timerId);
       }
     },
     [scheduleFileGutterRefresh]
+  );
+
+  const handleEditorLspChanges = useCallback(
+    (targetPath: string, deltas: LspContentChange[]) => {
+      if (!deltas || deltas.length === 0) return;
+      const targets = detectLspTargets(targetPath, customLspConfigsRef.current);
+      for (const target of targets) {
+        const key = target.serverKey;
+        const srv = lspServersRef.current[key];
+        if (srv?.status !== "ready" || srv.syncKind !== 2) continue;
+        const openedKey = `${key}::${targetPath}`;
+        if (!lspOpenedRef.current.has(openedKey)) continue;
+        if (lspForceFullSyncRef.current.has(openedKey)) continue;
+        const existing = lspPendingDeltasRef.current.get(openedKey) || [];
+        if (existing.length + deltas.length > 200) {
+          lspPendingDeltasRef.current.delete(openedKey);
+          lspForceFullSyncRef.current.add(openedKey);
+        } else {
+          existing.push(...deltas);
+          lspPendingDeltasRef.current.set(openedKey, existing);
+        }
+      }
+    },
+    []
   );
 
   const handleEditorChange = useCallback(
@@ -3569,6 +3683,15 @@ export default function App() {
 
       for (const note of lspToSend) {
         if (!eligiblePaths.has(note.path)) continue;
+        const openedKey = `${note.serverKey}::${note.path}`;
+        const pendingTimer = lspChangeTimersRef.current.get(openedKey);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          lspChangeTimersRef.current.delete(openedKey);
+        }
+        lspPendingDeltasRef.current.delete(openedKey);
+        lspForceFullSyncRef.current.delete(openedKey);
+        if (!lspOpenedRef.current.has(openedKey)) continue;
         void lspDidChange(note.serverKey, note.path, note.content, note.docVersion);
       }
     },
@@ -3621,7 +3744,7 @@ export default function App() {
     [closeTabsWhere, syncOpenTabsFromDisk]
   );
 
-  // Real-time OS File Watcher events: O(1) in-memory patching, scoped single-project rescan, zero-rescan atomic saves
+  // Real-time OS File Watcher events: Rust QuickOpenIndexState already patched incrementally before emit
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -3629,78 +3752,20 @@ export default function App() {
       if (disposed) return;
 
       const validDirs = allProjectDirsRef.current.filter(Boolean);
-      const labels = computeProjectLabels(validDirs);
-      let indexChanged = false;
-      let genuinelyAddedOrRemoved = false;
+      const atomicSavedExistingPaths = ev.upsertFiles.filter((absPath) =>
+        tabsRef.current.some((t) => isSamePath(t.path, absPath))
+      );
+      const recentSave = lastInternalSaveRef.current;
+      const isRecentOwnSaveFor = (p: string) =>
+        Boolean(recentSave.path) && Date.now() - recentSave.at < 1000 && isSamePath(p, recentSave.path);
 
-      // 1. Remove deleted files or entire deleted subtrees in-memory
-      if (ev.removedPaths.length > 0) {
-        for (const [rootDir, bucket] of workspaceFilesByRootRef.current.entries()) {
-          const nextBucket = bucket.filter(
-            (entry) =>
-              !ev.removedPaths.some(
-                (rp) => isSamePath(entry.absPath, rp) || isSubpathOf(entry.absPath, rp)
-              )
-          );
-          if (nextBucket.length !== bucket.length) {
-            workspaceFilesByRootRef.current.set(rootDir, nextBucket);
-            indexChanged = true;
-            genuinelyAddedOrRemoved = true;
-          }
-        }
-      }
-
-      // 2. Upsert newly created files in-memory; also catch FSEvents coalesced Modify(Data) on brand-new files
-      const atomicSavedExistingPaths: string[] = [];
-      const sortedDirs = [...validDirs].sort((a, b) => b.length - a.length);
-      const clonedRoots = new Set<string>();
-      const tryInsertNewFile = (absPath: string): boolean => {
-        const key = normIndexPathKey(absPath);
-        if (workspaceFilesSetRef.current.has(key)) {
-          return false;
-        }
-        const owner = sortedDirs.find((dir) => isSubpathOf(absPath, dir));
-        if (!owner) return false;
-        const relPath = relativePathFrom(absPath, owner);
-        const projName = labels.get(owner) || pathBasename(owner);
-        let bucket = workspaceFilesByRootRef.current.get(owner);
-        if (!bucket) {
-          bucket = [];
-          workspaceFilesByRootRef.current.set(owner, bucket);
-          clonedRoots.add(owner);
-        } else if (!clonedRoots.has(owner)) {
-          bucket = bucket.slice();
-          workspaceFilesByRootRef.current.set(owner, bucket);
-          clonedRoots.add(owner);
-        }
-        bucket.push({ absPath, relPath, projectName: projName });
-        workspaceFilesSetRef.current.add(key);
-        indexChanged = true;
-        genuinelyAddedOrRemoved = true;
-        return true;
-      };
-
-      for (const absPath of ev.upsertFiles) {
-        const inserted = tryInsertNewFile(absPath);
-        if (!inserted || tabsRef.current.some((t) => isSamePath(t.path, absPath))) {
-          atomicSavedExistingPaths.push(absPath);
-        }
-      }
-      for (const absPath of ev.contentPaths) {
-        tryInsertNewFile(absPath);
-      }
-
-      if (indexChanged) {
-        commitWorkspaceFilesFromCache(validDirs);
-      }
-
-      // 3. Scoped WalkParallel rescan ONLY for affected project root(s) (bulk git checkout / folder move / .gitignore edit)
+      // Scoped WalkParallel rescan ONLY for affected project root(s) (bulk git checkout / folder move / .gitignore edit)
       if (ev.rescanRoots.length > 0) {
         void refreshWorkspaceFiles(validDirs, ev.rescanRoots);
       }
 
       const shouldRefreshTree =
-        ev.treeChanged || genuinelyAddedOrRemoved || ev.rescanRoots.length > 0;
+        ev.treeChanged || ev.removedPaths.length > 0 || ev.rescanRoots.length > 0;
       const allContentPaths =
         atomicSavedExistingPaths.length > 0
           ? [...ev.contentPaths, ...atomicSavedExistingPaths]
@@ -3708,11 +3773,7 @@ export default function App() {
 
       // Suppress redundant work for our own recent Cmd+S saves
       if (!shouldRefreshTree && !ev.gitChanged && allContentPaths.length > 0) {
-        const recentSave = lastInternalSaveRef.current;
-        const isOwnRecentSave =
-          recentSave.path &&
-          Date.now() - recentSave.at < 1000 &&
-          allContentPaths.every((p) => isSamePath(p, recentSave.path));
+        const isOwnRecentSave = allContentPaths.every(isRecentOwnSaveFor);
         if (isOwnRecentSave) return;
       }
 
@@ -3739,13 +3800,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [
-    computeProjectLabels,
-    commitWorkspaceFilesFromCache,
-    normIndexPathKey,
-    refreshWorkspaceFiles,
-    syncOpenTabsFromDisk,
-  ]);
+  }, [refreshWorkspaceFiles, syncOpenTabsFromDisk]);
 
   // Refresh open tabs & git status when window regains focus (catches git checkout/restore from terminal)
   useEffect(() => {
@@ -4222,6 +4277,13 @@ export default function App() {
   const patchIdeSettingsRef = useRef(patchIdeSettings);
   patchIdeSettingsRef.current = patchIdeSettings;
 
+  const handleToggleAutoApprove = useCallback(
+    (next: boolean) => {
+      patchIdeSettings({ autoApproveAgent: next });
+    },
+    [patchIdeSettings]
+  );
+
   const splitTab = useMemo(
     () => (splitTabPath ? tabs.find((t) => t.path === splitTabPath) || null : null),
     [splitTabPath, tabs]
@@ -4241,38 +4303,6 @@ export default function App() {
   ]);
 
   const openTabPaths = useMemo(() => tabs.map((t) => t.path), [tabs]);
-
-  const quickOpenEntries = useMemo<QuickOpenEntry[]>(() => {
-    if (!quickOpenVisible) return [];
-    // Scope Cmd+P to the currently selected active project (workspaceDir)
-    const activeBucket = workspaceDir
-      ? workspaceFilesByRootRef.current.get(workspaceDir)
-      : undefined;
-    const baseEntries = activeBucket
-      ? activeBucket
-      : workspaceDir
-        ? workspaceFiles.filter((e) => isSubpathOf(e.absPath, workspaceDir))
-        : workspaceFiles;
-
-    if (tabs.length === 0) return baseEntries;
-    const seen = new Set<string>();
-    for (let i = 0; i < baseEntries.length; i++) {
-      seen.add(baseEntries[i].absPath);
-    }
-    const extras: QuickOpenEntry[] = [];
-    for (const tab of tabs) {
-      if (workspaceDir && !isSubpathOf(tab.path, workspaceDir)) continue;
-      if (seen.has(tab.path)) continue;
-      seen.add(tab.path);
-      const relPath = workspaceDir ? relativePathFrom(tab.path, workspaceDir) : tab.name;
-      extras.push({
-        absPath: tab.path,
-        relPath,
-        projectName: workspaceDir ? pathBasename(workspaceDir) : undefined,
-      });
-    }
-    return extras.length > 0 ? [...extras, ...baseEntries] : baseEntries;
-  }, [quickOpenVisible, workspaceDir, workspaceFiles, tabs]);
 
   const activeIsMarkdown = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isMarkdownPath(activeTab.path);
   const activeIsCsv = !!activeTab && !activeTab.isImageTab && !activeTab.isMediaTab && isCsvPath(activeTab.path);
@@ -4639,7 +4669,6 @@ export default function App() {
 
   const workspaceName = pathBasename(workspaceDir) || "No Project";
   const agentWorkspaceDir = useMemo(() => commonAncestorDir(projects), [projects]);
-  const activeDiagnostics = activeTabPath ? diagnosticsMap[activeTabPath] || EMPTY_DIAGNOSTICS : EMPTY_DIAGNOSTICS;
   const activeLspTargets = useMemo(
     () => (activeTabPath && !activeIsBinary ? detectLspTargets(activeTabPath, customLspConfigs) : []),
     [activeTabPath, activeIsBinary, customLspConfigs]
@@ -4689,8 +4718,6 @@ export default function App() {
       .filter((t) => lspServers[t.serverKey]?.status === "ready")
       .map((t) => t.serverKey);
   }, [splitTab?.path, splitTab?.isImageTab, splitTab?.isMediaTab, customLspConfigs, lspServers]);
-  const errorCount = activeDiagnostics.filter((d) => d.severity === "error").length;
-  const warnCount = activeDiagnostics.filter((d) => d.severity === "warning").length;
 
   return (
     <div
@@ -4749,7 +4776,7 @@ export default function App() {
               setLeftTab={setLeftTab}
               setSearchFocusSeq={setSearchFocusSeq}
               setGitRefreshSeq={setGitRefreshSeq}
-              gitStatus={gitStatus}
+              gitStore={gitStore}
               projects={projects}
               allProjectsCollapsed={allProjectsCollapsed}
               onToggleCollapseOrRevealActive={toggleCollapseOrRevealActive}
@@ -4760,7 +4787,6 @@ export default function App() {
                 setGitRefreshSeq((n) => n + 1);
               }}
               workspaceDir={workspaceDir}
-              gitByProject={gitByProject}
               collapsedProjects={collapsedProjects}
               setCollapsedProjects={setCollapsedProjects}
               draggedProjectDir={draggedProjectDir}
@@ -4850,12 +4876,14 @@ export default function App() {
           jumpTarget={jumpTarget}
           editorFocusSeq={editorFocusSeq}
           activeSearchHighlight={activeSearchHighlight}
-          gitHunksByPath={gitHunksByPath}
-          activeDiagnostics={activeDiagnostics}
-          diagnosticsMap={diagnosticsMap}
+          gitStore={gitStore}
+          diagnosticsStore={diagnosticsStore}
           activeLspReadyKeys={activeLspReadyKeys}
           splitLspReadyKeys={splitLspReadyKeys}
           handleEditorChange={handleEditorChange}
+          handleEditorLspChanges={handleEditorLspChanges}
+          largeFileOverrideByPath={largeFileOverrideByPath}
+          onEnableFullLargeFile={handleEnableFullLargeFile}
           saveActiveFile={saveActiveFile}
           handleCursorChange={handleCursorChange}
           handleInlineAgentPrompt={handleInlineAgentPrompt}
@@ -4902,6 +4930,7 @@ export default function App() {
               provider={agentProvider}
               isVisible={showRight}
               autoApprove={extraSettings.autoApproveAgent}
+              onToggleAutoApprove={handleToggleAutoApprove}
               newThreadTrigger={newThreadSeq}
               onProviderChange={setAgentProvider}
               queuedInlinePrompt={queuedInlinePrompt}
@@ -4920,7 +4949,8 @@ export default function App() {
       </main>
 
       <StatusBar
-        gitStatus={gitStatus}
+        gitStore={gitStore}
+        diagnosticsStore={diagnosticsStore}
         onOpenGitPanel={() => {
           setShowLeft(true);
           setLeftTab("git");
@@ -4937,8 +4967,6 @@ export default function App() {
         acpStatusLabel={acpStatusLabel}
         agentProvider={agentProvider}
         activeLspSummary={activeLspSummary}
-        errorCount={errorCount}
-        warnCount={warnCount}
         cursorStore={cursorStoreRef.current}
         projects={projects}
         workspaceDir={workspaceDir}
@@ -4960,15 +4988,15 @@ export default function App() {
       />
 
       {quickOpenVisible && (
-        <QuickOpenModal
+        <ConnectedQuickOpenModal
           open={quickOpenVisible}
-          entries={quickOpenEntries}
-          projectCount={1}
+          gitStore={gitStore}
+          scopeRoot={workspaceDir || null}
           activeProjectName={workspaceDir ? workspaceName : undefined}
           openTabPaths={openTabPaths}
           recentPaths={recentFilePaths}
           activeTabPath={activeTabPath}
-          gitFileMap={mergedGitFileMap}
+          totalCountHint={quickOpenTotalCount}
           onClose={handleCloseQuickOpen}
           onOpenFile={stableOpenFileFromAgent}
         />

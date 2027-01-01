@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
 const MAX_COALESCE_WINDOW: Duration = Duration::from_millis(1200);
@@ -563,8 +563,18 @@ pub async fn watch_workspace_dirs(
                     }
                 }
 
-                let payload = pending.finalize(&thread_roots);
+                let mut payload = pending.finalize(&thread_roots);
                 if !payload.is_empty() {
+                    let index_mutated = app_handle
+                        .state::<crate::quick_open::QuickOpenIndexState>()
+                        .apply_fs_changes(
+                            &payload.upsert_files,
+                            &payload.removed_paths,
+                            &payload.content_paths,
+                        );
+                    if index_mutated {
+                        payload.tree_changed = true;
+                    }
                     let _ = app_handle.emit("workspace-fs-changed", payload);
                 }
             }

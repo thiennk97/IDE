@@ -139,10 +139,18 @@ export interface GitRollbackResult {
   absFiles: string[];
 }
 
+import {
+  type LspContentChange,
+  type LspRange,
+  type LspRangePos,
+} from "./lspSyncUtils";
+export type { LspContentChange, LspRange, LspRangePos };
+
 export interface LspStatus {
   language: string;
   serverName: string;
   running: boolean;
+  syncKind?: number;
 }
 
 export interface LspLocation {
@@ -343,6 +351,54 @@ export const listDir = (path: string) => invoke<FileEntry[]>("list_dir", { path 
 export const listWorkspaceFiles = (root: string, maxFiles = 80000) =>
   invoke<string[]>("list_workspace_files", { root, maxFiles });
 
+export interface QuickOpenStats {
+  totalFiles: number;
+  rootCount: number;
+}
+
+export interface QuickOpenMatchItem {
+  absPath: string;
+  relPath: string;
+  projectName: string;
+  base: string;
+  dir: string;
+  isOpen: boolean;
+  recentRank: number;
+  projectHits: number[];
+  baseHits: number[];
+  dirHits: number[];
+}
+
+export interface QuickOpenQueryResult {
+  items: QuickOpenMatchItem[];
+  totalIndexed: number;
+  targetLine?: number | null;
+  distinctProjects: number;
+}
+
+export const quickOpenSyncRoots = (roots: string[], maxFilesPerRoot = 80000) =>
+  invoke<QuickOpenStats>("quick_open_sync_roots", { roots, maxFilesPerRoot });
+
+export const quickOpenRescanRoots = (roots: string[], maxFilesPerRoot = 80000) =>
+  invoke<QuickOpenStats>("quick_open_rescan_roots", { roots, maxFilesPerRoot });
+
+export const quickOpenQuery = (opts: {
+  query: string;
+  scopeRoot?: string | null;
+  openPaths?: string[];
+  recentPaths?: string[];
+  activePath?: string | null;
+  limit?: number;
+}) =>
+  invoke<QuickOpenQueryResult>("quick_open_query", {
+    query: opts.query,
+    scopeRoot: opts.scopeRoot || null,
+    openPaths: opts.openPaths && opts.openPaths.length > 0 ? opts.openPaths : null,
+    recentPaths: opts.recentPaths && opts.recentPaths.length > 0 ? opts.recentPaths : null,
+    activePath: opts.activePath || null,
+    limit: opts.limit ?? 50,
+  });
+
 export interface WorkspaceFsChangedPayload {
   upsertFiles: string[];
   removedPaths: string[];
@@ -523,8 +579,20 @@ export const lspDidOpen = (
   version: number
 ) => invoke<void>("lsp_did_open", { language, path, languageId, text, version });
 
-export const lspDidChange = (language: string, path: string, text: string, version: number) =>
-  invoke<void>("lsp_did_change", { language, path, text, version });
+export const lspDidChange = (
+  language: string,
+  path: string,
+  text: string | null,
+  version: number,
+  changes?: LspContentChange[] | null
+) =>
+  invoke<void>("lsp_did_change", {
+    language,
+    path,
+    text: text ?? null,
+    version,
+    changes: changes && changes.length > 0 ? changes : null,
+  });
 
 export const lspDidSave = (language: string, path: string) =>
   invoke<void>("lsp_did_save", { language, path });
@@ -607,8 +675,41 @@ export const acpPrompt = (
     cwd: cwd || null,
   });
 
+export interface PermissionOption {
+  optionId: string;
+  label: string;
+  kind: "allow_once" | "allow_session" | "deny" | string;
+}
+
+export interface PendingPermissionRequest {
+  requestId: string;
+  provider: string;
+  sessionId: string;
+  method: string;
+  title: string;
+  detail: string;
+  rawInput?: unknown;
+  options: PermissionOption[];
+}
+
 export const acpCancel = (sessionId?: string) =>
   invoke<void>("acp_cancel", { sessionId: sessionId || null });
+
+export const acpRespondPermission = (
+  requestId: string,
+  decision: "allow_once" | "allow_session" | "deny" | "cancel",
+  optionId?: string
+) =>
+  invoke<boolean>("acp_respond_permission", {
+    requestId,
+    decision,
+    optionId: optionId || null,
+  });
+
+export const onAcpPermissionRequest = (
+  cb: (payload: PendingPermissionRequest) => void
+): Promise<UnlistenFn> =>
+  listen<PendingPermissionRequest>("acp-permission-request", (e) => cb(e.payload));
 
 export const acpSetModel = (modelId: string, sessionId?: string) =>
   invoke<void>("acp_set_model", { sessionId: sessionId || null, modelId });

@@ -91,14 +91,28 @@ pub async fn acp_start(
     if let Some(existing) = prev {
         existing.shutdown_async().await;
     }
-    {
+    let removed_sids: Vec<String> = {
         let mut owners = state.session_owners.lock().await;
+        let sids: Vec<String> = owners
+            .iter()
+            .filter(|(_, v)| *v == &key)
+            .map(|(k, _)| k.clone())
+            .collect();
         owners.retain(|_, v| v != &key);
+        sids
+    };
+    for sid in removed_sids {
+        state.perm_gate.cancel_for_session(&sid).await;
+        state.perm_gate.clear_session_approval(&sid).await;
     }
 
     let (mut proc, mut info) = match target_provider {
-        AgentProvider::Antigravity => start_antigravity_acp(app, workspace_dir, approve).await?,
-        AgentProvider::Codex => start_codex_app_server(app, workspace_dir, approve).await?,
+        AgentProvider::Antigravity => {
+            start_antigravity_acp(app, workspace_dir, approve, state.perm_gate.clone()).await?
+        }
+        AgentProvider::Codex => {
+            start_codex_app_server(app, workspace_dir, approve, state.perm_gate.clone()).await?
+        }
         AgentProvider::Claude => start_claude_session(workspace_dir, approve).await?,
     };
 
@@ -226,14 +240,28 @@ pub async fn acp_new_session(
             let mut took_spare = false;
             let recycled_worker = if let Some(ref old_sid) = reuse_sid {
                 let mut map = agy_workers.lock().await;
-                if map.get(old_sid).map(|w| w.is_idle()).unwrap_or(false) {
+                if map
+                    .get(old_sid)
+                    .map(|w| w.is_idle() && w.matches_workspace(&workspace_dir))
+                    .unwrap_or(false)
+                {
                     map.remove(old_sid)
                 } else {
+                    if let Some(mismatched) = map.get(old_sid).filter(|w| w.is_idle()).cloned() {
+                        map.remove(old_sid);
+                        tokio::spawn(async move {
+                            mismatched.kill_async().await;
+                        });
+                    }
                     None
                 }
             } else {
                 let mut ctrl = agy_control_worker.lock().await;
-                if ctrl.as_ref().map(|w| w.is_idle()).unwrap_or(false) {
+                if ctrl
+                    .as_ref()
+                    .map(|w| w.is_idle() && w.matches_workspace(&workspace_dir))
+                    .unwrap_or(false)
+                {
                     took_spare = true;
                     ctrl.take()
                 } else {
@@ -255,8 +283,14 @@ pub async fn acp_new_session(
                     Ok(v) => (w, agent_name.clone(), agent_version.clone(), v),
                     Err(_) => {
                         w.kill_async().await;
-                        let (fresh, wn, wv) =
-                            AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None).await?;
+                        let (fresh, wn, wv) = AgyWorker::spawn(
+                            app.clone(),
+                            &workspace_dir,
+                            auto_approve,
+                            None,
+                            state.perm_gate.clone(),
+                        )
+                        .await?;
                         let v = match fresh
                             .request(
                                 "session/new",
@@ -279,8 +313,14 @@ pub async fn acp_new_session(
             } else {
                 // Spawn a dedicated agy acp worker process for every parallel thread so multiple
                 // threads execute concurrently without blocking each other (just like Antigravity).
-                let (fresh, wn, wv) =
-                    AgyWorker::spawn(app.clone(), &workspace_dir, auto_approve, None).await?;
+                let (fresh, wn, wv) = AgyWorker::spawn(
+                    app.clone(),
+                    &workspace_dir,
+                    auto_approve,
+                    None,
+                    state.perm_gate.clone(),
+                )
+                .await?;
                 let v = match fresh
                     .request(
                         "session/new",
@@ -299,13 +339,6 @@ pub async fn acp_new_session(
                 };
                 (fresh, wn, wv, v)
             };
-
-            if let Some(ref old_sid) = reuse_sid {
-                let mut map = thread_models.lock().await;
-                map.remove(old_sid);
-                let mut owners = state.session_owners.lock().await;
-                owners.remove(old_sid);
-            }
 
             let mut info = parse_session_info(
                 &sess_res,
@@ -342,6 +375,7 @@ pub async fn acp_new_session(
                     auto_approve,
                     Arc::clone(&agy_workers),
                     Arc::clone(&agy_control_worker),
+                    state.perm_gate.clone(),
                 );
             }
             info
@@ -421,6 +455,24 @@ pub async fn acp_new_session(
         }
     };
 
+    if let Some(ref old_sid) = reuse_sid {
+        if old_sid != &info.session_id {
+            state.perm_gate.cancel_for_session(old_sid).await;
+            state.perm_gate.clear_session_approval(old_sid).await;
+            let mut map = thread_models.lock().await;
+            map.remove(old_sid);
+            if provider == AgentProvider::Claude {
+                let contexts_map = state.contexts.lock().await;
+                if let Some(proc) = contexts_map.get(&ctx_key) {
+                    let mut started = proc.claude_started_sessions.lock().await;
+                    started.remove(old_sid);
+                }
+            }
+            let mut owners = state.session_owners.lock().await;
+            owners.remove(old_sid);
+        }
+    }
+
     state.register_session(&info.session_id, &ctx_key).await;
     {
         let mut map = state.contexts.lock().await;
@@ -499,7 +551,14 @@ pub async fn acp_list_sessions(
                         .as_deref()
                         .filter(|d| !d.trim().is_empty())
                         .unwrap_or(&default_ws);
-                    let (w, _, _) = AgyWorker::spawn(app, ws, auto_approve, None).await?;
+                    let (w, _, _) = AgyWorker::spawn(
+                        app,
+                        ws,
+                        auto_approve,
+                        None,
+                        state.perm_gate.clone(),
+                    )
+                    .await?;
                     let occupied = {
                         let mut guard = agy_control_worker.lock().await;
                         let live = guard
@@ -696,8 +755,22 @@ pub async fn acp_load_session(
             // Reuse existing worker for this session or spawn a dedicated one so loading
             // history never interrupts or waits for other running threads.
             let existing = {
-                let map = agy_workers.lock().await;
-                map.get(&session_id).filter(|w| !w.closed.load(Ordering::SeqCst)).cloned()
+                let mut map = agy_workers.lock().await;
+                match map.get(&session_id) {
+                    Some(w) if !w.closed.load(Ordering::SeqCst) && w.matches_workspace(&workspace_dir) => {
+                        Some(Arc::clone(w))
+                    }
+                    Some(_) => {
+                        if let Some(old_w) = map.remove(&session_id) {
+                            tokio::spawn(async move {
+                                *old_w.session_tag.lock().await = None;
+                                old_w.kill_async().await;
+                            });
+                        }
+                        None
+                    }
+                    None => None,
+                }
             };
             let worker = if let Some(w) = existing {
                 w
@@ -707,6 +780,7 @@ pub async fn acp_load_session(
                     &workspace_dir,
                     auto_approve,
                     Some(session_id.clone()),
+                    state.perm_gate.clone(),
                 )
                 .await?;
                 insert_agy_worker_capped(&agy_workers, session_id.clone(), Arc::clone(&w)).await;
@@ -955,6 +1029,11 @@ pub async fn acp_cancel(
         )
     };
 
+    state
+        .perm_gate
+        .cancel_for_session(&target_session_id)
+        .await;
+
     match provider {
         AgentProvider::Antigravity => {
             let worker = {
@@ -1100,6 +1179,8 @@ pub async fn acp_close_session(
     state: State<'_, AcpState>,
     session_id: String,
 ) -> Result<(), String> {
+    state.perm_gate.cancel_for_session(&session_id).await;
+    state.perm_gate.clear_session_approval(&session_id).await;
     let (
         provider,
         workspace_dir,
@@ -1113,10 +1194,13 @@ pub async fn acp_close_session(
         let Some(key) = state.resolve_key(Some(&session_id)).await else {
             return Ok(());
         };
-        let map = state.contexts.lock().await;
-        let Some(proc) = map.get(&key) else {
+        let mut map = state.contexts.lock().await;
+        let Some(proc) = map.get_mut(&key) else {
             return Ok(());
         };
+        if proc.session_id == session_id {
+            proc.session_id.clear();
+        }
         (
             proc.provider,
             proc.workspace_dir.clone(),
@@ -1174,10 +1258,12 @@ pub async fn acp_close_session(
                     auto_approve,
                     agy_workers,
                     agy_control_worker,
+                    state.perm_gate.clone(),
                 );
             }
         }
     }
+    state.perm_gate.cancel_for_session(&session_id).await;
     {
         let mut map = thread_models.lock().await;
         map.remove(&session_id);
@@ -1202,6 +1288,8 @@ pub async fn acp_close_session(
 
 #[tauri::command]
 pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
+    state.perm_gate.cancel_all().await;
+    state.perm_gate.clear_all_approvals().await;
     let procs: Vec<AcpProcess> = {
         let mut map = state.contexts.lock().await;
         map.drain().map(|(_, p)| p).collect()
@@ -1215,5 +1303,24 @@ pub async fn acp_stop(state: State<'_, AcpState>) -> Result<(), String> {
     }
     state.keep_awake.release_all_sync();
     Ok(())
+}
+
+pub async fn acp_respond_permission_with_state(
+    state: &AcpState,
+    request_id: String,
+    decision: String,
+    option_id: Option<String>,
+) -> Result<bool, String> {
+    Ok(state.perm_gate.respond(&request_id, decision, option_id).await)
+}
+
+#[tauri::command]
+pub async fn acp_respond_permission(
+    state: State<'_, AcpState>,
+    request_id: String,
+    decision: String,
+    option_id: Option<String>,
+) -> Result<bool, String> {
+    acp_respond_permission_with_state(&state, request_id, decision, option_id).await
 }
 

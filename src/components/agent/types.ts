@@ -5,6 +5,8 @@ export interface ToolCallItem {
   title: string;
   status: string;
   kind?: string;
+  rawInput?: unknown;
+  rawOutput?: unknown;
 }
 
 export type PlanStepStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
@@ -136,6 +138,7 @@ export interface AgentPanelProps {
   provider: AgentProvider;
   isVisible?: boolean;
   autoApprove?: boolean;
+  onToggleAutoApprove?: (next: boolean) => void;
   newThreadTrigger?: number;
   onProviderChange: (provider: AgentProvider) => void;
   queuedInlinePrompt: { text: string; seq: number } | null;

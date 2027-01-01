@@ -20,6 +20,90 @@ pub struct LspStatus {
     pub language: String,
     pub server_name: String,
     pub running: bool,
+    #[serde(default = "default_sync_kind")]
+    pub sync_kind: u8,
+}
+
+fn default_sync_kind() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LspRangePos {
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LspRange {
+    pub start: LspRangePos,
+    pub end: LspRangePos,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LspContentChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<LspRange>,
+    pub text: String,
+}
+
+pub fn parse_text_document_sync_kind(init_result: &Value) -> u8 {
+    let sync = init_result
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .or_else(|| init_result.get("capabilities"))
+        .and_then(|c| c.get("textDocumentSync"));
+
+    match sync {
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => 0,
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 1,
+        },
+        Some(Value::Object(map)) => match map.get("change").and_then(|v| v.as_u64()) {
+            Some(0) => 0,
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
+pub fn build_did_change_content_changes(
+    sync_kind: u8,
+    text: Option<String>,
+    changes: Option<Vec<LspContentChange>>,
+) -> Option<Value> {
+    if sync_kind == 0 {
+        return None;
+    }
+    if sync_kind == 2 {
+        if let Some(items) = changes.filter(|v| !v.is_empty()) {
+            let arr: Vec<Value> = items
+                .into_iter()
+                .map(|c| {
+                    if let Some(range) = c.range {
+                        json!({
+                            "range": {
+                                "start": { "line": range.start.line, "character": range.start.character },
+                                "end": { "line": range.end.line, "character": range.end.character }
+                            },
+                            "text": c.text
+                        })
+                    } else {
+                        json!({ "text": c.text })
+                    }
+                })
+                .collect();
+            return Some(Value::Array(arr));
+        }
+    }
+    text.map(|full| json!([{ "text": full }]))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +194,7 @@ struct LspServerProcess {
     next_id: AtomicU64,
     server_name: String,
     workspace_dir: String,
+    sync_kind: u8,
 }
 
 impl LspServerProcess {
@@ -856,6 +941,7 @@ pub async fn lsp_start_with_configs(
                     language,
                     server_name: existing.server_name.clone(),
                     running: true,
+                    sync_kind: existing.sync_kind,
                 });
             }
             old_to_kill = servers.remove(&language);
@@ -1070,13 +1156,17 @@ pub async fn lsp_start_with_configs(
     }
     let init_res = send_lsp_request(&stdin, &pending, 1, "initialize", init_params).await;
 
-    if let Err(err) = init_res {
-        if let Some(pid) = child_pid {
-            crate::deps::kill_pid_async(pid, true).await;
+    let init_val = match init_res {
+        Ok(val) => val,
+        Err(err) => {
+            if let Some(pid) = child_pid {
+                crate::deps::kill_pid_async(pid, true).await;
+            }
+            let _ = child.kill().await;
+            return Err(err);
         }
-        let _ = child.kill().await;
-        return Err(err);
-    }
+    };
+    let sync_kind = parse_text_document_sync_kind(&init_val);
 
     let initialized = json!({
         "jsonrpc": "2.0",
@@ -1100,6 +1190,7 @@ pub async fn lsp_start_with_configs(
         next_id: AtomicU64::new(2),
         server_name: server_name.clone(),
         workspace_dir,
+        sync_kind,
     };
 
     let displaced = {
@@ -1114,6 +1205,7 @@ pub async fn lsp_start_with_configs(
         language,
         server_name,
         running: true,
+        sync_kind,
     })
 }
 
@@ -1188,15 +1280,20 @@ pub async fn lsp_did_change_with_state(
     state: &LspState,
     language: String,
     path: String,
-    text: String,
+    text: Option<String>,
     version: i64,
+    changes: Option<Vec<LspContentChange>>,
 ) -> Result<(), String> {
-    let stdin = {
+    let (stdin, sync_kind) = {
         let servers = state.servers.lock().await;
         let Some(proc) = servers.get(&language) else {
             return Ok(());
         };
-        Arc::clone(&proc.stdin)
+        (Arc::clone(&proc.stdin), proc.sync_kind)
+    };
+
+    let Some(content_changes) = build_did_change_content_changes(sync_kind, text, changes) else {
+        return Ok(());
     };
 
     let notif = json!({
@@ -1207,7 +1304,7 @@ pub async fn lsp_did_change_with_state(
                 "uri": path_to_uri(&path),
                 "version": version
             },
-            "contentChanges": [{ "text": text }]
+            "contentChanges": content_changes
         }
     });
     write_lsp_frame(&stdin, &notif).await
@@ -1218,10 +1315,11 @@ pub async fn lsp_did_change(
     state: State<'_, LspState>,
     language: String,
     path: String,
-    text: String,
+    text: Option<String>,
     version: i64,
+    changes: Option<Vec<LspContentChange>>,
 ) -> Result<(), String> {
-    lsp_did_change_with_state(&state, language, path, text, version).await
+    lsp_did_change_with_state(&state, language, path, text, version, changes).await
 }
 
 pub async fn lsp_did_save_with_state(

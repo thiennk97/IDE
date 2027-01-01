@@ -1067,3 +1067,58 @@ body.tab-dragging * {
   flex-shrink: 0;
 }
 
+.ide-shell[data-theme="daylight"] .permission-gate-card {
+  background: rgba(210, 153, 34, 0.1);
+  border-color: rgba(154, 103, 0, 0.45);
+}
+
+.ide-shell[data-theme="daylight"] .permission-gate-icon,
+.ide-shell[data-theme="daylight"] .permission-gate-count,
+.ide-shell[data-theme="daylight"] .header-approve-toggle.ask {
+  color: #9a6700;
+}
+
+.ide-shell[data-theme="daylight"] .header-approve-toggle.ask:hover:not(:disabled),
+.ide-shell[data-theme="daylight"] .header-approve-toggle.auto:hover:not(:disabled) {
+  background: rgba(31, 35, 40, 0.08);
+  color: #1f2328;
+}
+
+.ide-shell[data-theme="daylight"] .thread-tab-perm-dot {
+  background: #bf8700;
+  box-shadow: 0 0 4px rgba(191, 135, 0, 0.55);
+}
+
+.ide-shell[data-theme="daylight"] .large-file-enable-btn {
+  background: rgba(154, 103, 0, 0.12);
+  border-color: rgba(154, 103, 0, 0.45);
+  color: #7d4e00;
+}
+
+.ide-shell[data-theme="daylight"] .large-file-enable-btn:hover {
+  background: rgba(154, 103, 0, 0.22);
+}
+
+.ide-shell[data-theme="daylight"] .header-approve-toggle.auto,
+.ide-shell[data-theme="daylight"] .perm-btn.allow {
+  color: #1a7f37;
+}
+
+.ide-shell[data-theme="daylight"] .perm-btn.session {
+  color: #0969da;
+}
+
+.ide-shell[data-theme="daylight"] .perm-btn.deny {
+  color: #cf222e;
+}
+
+.ide-shell[data-theme="daylight"] .tool-detail-panel,
+.ide-shell[data-theme="daylight"] .permission-gate-pre {
+  background: #f6f8fa;
+}
+
+.ide-shell[data-theme="daylight"] .large-file-banner {
+  background: rgba(210, 153, 34, 0.12);
+  border-bottom-color: rgba(154, 103, 0, 0.35);
+}
+

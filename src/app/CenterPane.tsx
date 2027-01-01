@@ -9,7 +9,15 @@ import {
   Table2,
   X,
 } from "lucide-react";
-import type { GitLineHunk, LspDiagnostic, SymbolDefinition } from "../lib/tauri";
+import type { LspContentChange, SymbolDefinition } from "../lib/tauri";
+import {
+  lookupGitDecorFromSnapshot,
+  useDiagnosticsForPath,
+  useGitHunksForPath,
+  useGitStore,
+  type DiagnosticsStore,
+  type GitStore,
+} from "../stores/externalStores";
 import {
   isSamePath,
   isSubpathOf,
@@ -32,13 +40,29 @@ import {
 import { ChatMarkdown } from "../components/ChatMarkdown";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import {
-  EMPTY_DIAGNOSTICS,
-  EMPTY_HUNKS,
   NOOP_CURSOR,
   type DiffViewState,
   type FindResultsTabState,
   type OpenTab,
 } from "./appUtils";
+
+const TabGitName: React.FC<{ gitStore: GitStore; path: string; name: string }> = React.memo(
+  ({ gitStore, path, name }) => {
+    const tabGitStatus = useGitStore(gitStore, (s) => lookupGitDecorFromSnapshot(s.byProject, path));
+    return <span className={`tab-name ${tabGitStatus ? `git-${tabGitStatus}` : ""}`}>{name}</span>;
+  }
+);
+
+const ConnectedEditorPane: React.FC<
+  Omit<React.ComponentProps<typeof EditorPane>, "gitHunks" | "diagnostics"> & {
+    gitStore: GitStore;
+    diagnosticsStore: DiagnosticsStore;
+  }
+> = React.memo(({ gitStore, diagnosticsStore, filePath, ...props }) => {
+  const gitHunks = useGitHunksForPath(gitStore, filePath);
+  const diagnostics = useDiagnosticsForPath(diagnosticsStore, filePath);
+  return <EditorPane filePath={filePath} gitHunks={gitHunks} diagnostics={diagnostics} {...props} />;
+});
 import type { TabContextMenuState } from "./AppOverlays";
 
 const DiffViewer = lazy(() =>
@@ -127,12 +151,14 @@ interface CenterPaneProps {
   jumpTarget: EditorJumpTarget | null;
   editorFocusSeq: number;
   activeSearchHighlight: SearchHighlightSpec | null;
-  gitHunksByPath: Record<string, GitLineHunk[]>;
-  activeDiagnostics: LspDiagnostic[];
-  diagnosticsMap: Record<string, LspDiagnostic[]>;
+  gitStore: GitStore;
+  diagnosticsStore: DiagnosticsStore;
   activeLspReadyKeys: string[];
   splitLspReadyKeys: string[];
   handleEditorChange: (value: string) => void;
+  handleEditorLspChanges: (filePath: string, changes: LspContentChange[]) => void;
+  largeFileOverrideByPath?: Record<string, boolean>;
+  onEnableFullLargeFile?: (filePath: string) => void;
   saveActiveFile: () => void;
   handleCursorChange: (info: CursorSelectionInfo) => void;
   handleInlineAgentPrompt: (instruction: string, selection: CursorSelectionInfo) => void;
@@ -209,12 +235,14 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
   jumpTarget,
   editorFocusSeq,
   activeSearchHighlight,
-  gitHunksByPath,
-  activeDiagnostics,
-  diagnosticsMap,
+  gitStore,
+  diagnosticsStore,
   activeLspReadyKeys,
   splitLspReadyKeys,
   handleEditorChange,
+  handleEditorLspChanges,
+  largeFileOverrideByPath,
+  onEnableFullLargeFile,
   saveActiveFile,
   handleCursorChange,
   handleInlineAgentPrompt,
@@ -275,7 +303,6 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
         {tabs.map((tab) => {
           const isDirty = Boolean(tab.isDirty);
           const isActive = !diffView && !showingFindResults && tab.path === activeTabPath;
-          const tabGitStatus = lookupGitDecor(tab.path);
           const isDragging = tabDragGhost?.path === tab.path;
           return (
             <div
@@ -285,7 +312,7 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
                 else tabElsRef.current.delete(tab.path);
               }}
               className={`editor-tab ${isActive ? "active" : ""} ${isDirty ? "dirty" : ""} ${isDragging ? "dragging-slot" : ""}`}
-              onMouseDown={(e) => onStartTabDrag(e, tab, isActive, tabGitStatus)}
+              onMouseDown={(e) => onStartTabDrag(e, tab, isActive, lookupGitDecor(tab.path))}
               onClick={() => {
                 if (suppressTabClickRef.current) return;
                 if (activeTabPath && activeTabPath !== tab.path) {
@@ -308,9 +335,7 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
               title={tab.path}
             >
               <FileIcon name={tab.name} size={15} />
-              <span className={`tab-name ${tabGitStatus ? `git-${tabGitStatus}` : ""}`}>
-                {tab.name}
-              </span>
+              <TabGitName gitStore={gitStore} path={tab.path} name={tab.name} />
               <button
                 className="tab-close"
                 onClick={(e) => closeTab(tab.path, e)}
@@ -492,8 +517,10 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
             ) : (
               <div className={`editor-split-wrap ${splitTab ? "split" : ""}`}>
                 <div className="editor-split-pane">
-                  <EditorPane
+                  <ConnectedEditorPane
                     paneId="primary"
+                    gitStore={gitStore}
+                    diagnosticsStore={diagnosticsStore}
                     workspaceDir={
                       projects.find((p) => isSubpathOf(activeTab.path, p)) || workspaceDir
                     }
@@ -515,11 +542,12 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
                     jumpTarget={jumpTarget}
                     focusSeq={editorFocusSeq}
                     searchHighlight={activeSearchHighlight}
-                    gitHunks={gitHunksByPath[activeTab.path] || EMPTY_HUNKS}
-                    diagnostics={activeDiagnostics}
                     lspReady={activeLspReadyKeys.length > 0}
                     lspServerKeys={activeLspReadyKeys}
                     onChange={handleEditorChange}
+                    onLspChanges={handleEditorLspChanges}
+                    largeFileOverride={Boolean(largeFileOverrideByPath?.[activeTab.path])}
+                    onEnableFullLargeFile={onEnableFullLargeFile}
                     onSave={saveActiveFile}
                     onBlurSave={autoSaveActiveFile}
                     onCursorChange={handleCursorChange}
@@ -568,8 +596,10 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
                       </button>
                     </div>
                     <div className="split-pane-body">
-                      <EditorPane
+                      <ConnectedEditorPane
                         paneId="split"
+                        gitStore={gitStore}
+                        diagnosticsStore={diagnosticsStore}
                         workspaceDir={
                           projects.find((p) => isSubpathOf(splitTab.path, p)) || workspaceDir
                         }
@@ -590,11 +620,12 @@ export const CenterPane: React.FC<CenterPaneProps> = ({
                         autoCompleteMaxRendered={extraSettings.autoCompleteMaxRendered}
                         jumpTarget={null}
                         searchHighlight={activeSearchHighlight}
-                        gitHunks={gitHunksByPath[splitTab.path] || EMPTY_HUNKS}
-                        diagnostics={diagnosticsMap[splitTab.path] || EMPTY_DIAGNOSTICS}
                         lspReady={splitLspReadyKeys.length > 0}
                         lspServerKeys={splitLspReadyKeys}
                         onChange={handleSplitEditorChange}
+                        onLspChanges={handleEditorLspChanges}
+                        largeFileOverride={Boolean(largeFileOverrideByPath?.[splitTab.path])}
+                        onEnableFullLargeFile={onEnableFullLargeFile}
                         onSave={handleSplitEditorSave}
                         onBlurSave={handleSplitEditorBlurSave}
                         onCursorChange={NOOP_CURSOR}

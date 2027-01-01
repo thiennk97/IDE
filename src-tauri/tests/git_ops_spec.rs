@@ -224,4 +224,34 @@ mod describe_git_checkpoints_and_selective_rollback {
         assert_eq!(repo.read("file_a.ts"), "export const a = 1;\n");
         assert_eq!(repo.read("file_b.ts"), "export const b = 999;\n");
     }
+
+    #[tokio::test]
+    async fn it_checkpoints_and_restores_across_multiple_open_repos_and_staged_new_files() {
+        let repo_web = TempGitRepo::new();
+        repo_web.commit_file("app.ts", "export const web = 1;\n", "init web");
+        let repo_bi = TempGitRepo::new();
+        repo_bi.commit_file("report.rb", "class Report; end\n", "init bi");
+
+        let cps = git_create_checkpoints(vec![repo_web.root_str(), repo_bi.root_str()])
+            .await
+            .unwrap();
+        assert_eq!(cps.len(), 2);
+
+        // Agent edits sibling repo and stages a brand-new file
+        repo_bi.write("report.rb", "class Report; def broken; end; end\n");
+        repo_bi.write("extra_new.rb", "puts 'hi'\n");
+        repo_bi.git(&["add", "extra_new.rb"]);
+
+        let preview = git_checkpoint_diff(cps.clone()).await.unwrap();
+        assert_eq!(preview.len(), 2);
+
+        let res = git_restore_checkpoints(cps, None).await.unwrap();
+        assert_eq!(res.restored_count, 1);
+        assert_eq!(res.deleted_count, 1);
+        assert_eq!(repo_bi.read("report.rb"), "class Report; end\n");
+        assert!(!repo_bi.exists("extra_new.rb"));
+        // Real git index must not retain phantom staged entry for deleted extra_new.rb
+        let status = repo_bi.git(&["status", "--porcelain"]);
+        assert!(status.trim().is_empty(), "expected clean git status, got: {}", status);
+    }
 }

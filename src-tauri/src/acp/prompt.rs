@@ -67,10 +67,22 @@ pub async fn acp_prompt(
     match provider {
         AgentProvider::Antigravity => {
             let existing = {
-                let map = agy_workers.lock().await;
-                map.get(&target_session_id)
-                    .filter(|w| !w.closed.load(Ordering::SeqCst))
-                    .cloned()
+                let mut map = agy_workers.lock().await;
+                match map.get(&target_session_id) {
+                    Some(w) if !w.closed.load(Ordering::SeqCst) && w.matches_workspace(&effective_ws) => {
+                        Some(Arc::clone(w))
+                    }
+                    Some(_) => {
+                        if let Some(old_w) = map.remove(&target_session_id) {
+                            tokio::spawn(async move {
+                                *old_w.session_tag.lock().await = None;
+                                old_w.kill_async().await;
+                            });
+                        }
+                        None
+                    }
+                    None => None,
+                }
             };
             let worker = if let Some(w) = existing {
                 w
@@ -82,6 +94,7 @@ pub async fn acp_prompt(
                     &effective_ws,
                     auto_approve,
                     Some(target_session_id.clone()),
+                    state.perm_gate.clone(),
                 )
                 .await?;
                 let load_res = {
@@ -302,7 +315,8 @@ pub async fn acp_prompt(
 
             let mut params = json!({
                 "threadId": target_session_id,
-                "input": input_items
+                "input": input_items,
+                "cwd": effective_ws
             });
             if let Some(m) = selected_model.filter(|s| !s.is_empty()) {
                 params["model"] = json!(m);
@@ -417,13 +431,7 @@ pub async fn acp_prompt(
                 map.get(&target_session_id).cloned()
             };
 
-            let already_started = {
-                let started = claude_started_sessions.lock().await;
-                started.contains(&target_session_id)
-            };
-            let should_resume = if already_started {
-                true
-            } else {
+            let should_resume = {
                 let ws_c = effective_ws.clone();
                 let sid_c = target_session_id.clone();
                 tokio::task::spawn_blocking(move || {
@@ -744,7 +752,8 @@ pub async fn acp_prompt(
                                                     "toolCallId": call_id,
                                                     "title": title,
                                                     "status": "in_progress",
-                                                    "kind": kind
+                                                    "kind": kind,
+                                                    "rawInput": truncate_tool_value(&block["input"], 16_000)
                                                 }),
                                             );
                                         }
@@ -811,7 +820,8 @@ pub async fn acp_prompt(
                                                 json!({
                                                     "sessionUpdate": "tool_call_update",
                                                     "toolCallId": call_id,
-                                                    "status": if is_err { "failed" } else { "completed" }
+                                                    "status": if is_err { "failed" } else { "completed" },
+                                                    "rawOutput": truncate_tool_value(&block["content"], 16_000)
                                                 }),
                                             );
                                         }
@@ -844,7 +854,7 @@ pub async fn acp_prompt(
             if turn_ok {
                 let mut started = claude_started_sessions.lock().await;
                 started.insert(target_session_id.clone());
-            } else if !already_started {
+            } else if !should_resume {
                 let ws_check = effective_ws.clone();
                 let sid_check = target_session_id.clone();
                 let session_exists = tokio::task::spawn_blocking(move || {

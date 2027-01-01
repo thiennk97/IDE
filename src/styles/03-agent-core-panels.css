@@ -139,6 +139,26 @@
   align-items: flex-end;
 }
 
+.chat-load-earlier-btn {
+  align-self: center;
+  margin: 2px auto 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.chat-load-earlier-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--accent);
+}
+
 .chat-bubble {
   max-width: 100%;
   padding: 8px 10px;
@@ -146,6 +166,263 @@
   line-height: 1.5;
   font-size: 12.5px;
   word-break: break-word;
+  contain: layout style;
+}
+
+/* Header Auto/Ask toggle */
+.header-approve-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  margin-right: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.header-approve-toggle.auto {
+  color: var(--green);
+  border-color: rgba(153, 199, 148, 0.35);
+}
+
+.header-approve-toggle.ask {
+  color: var(--yellow);
+  border-color: rgba(250, 200, 99, 0.45);
+  background: rgba(250, 200, 99, 0.12);
+}
+
+.header-approve-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.header-approve-toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Waiting-for-approval thread tab dot */
+.thread-tab-perm-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--yellow);
+  box-shadow: 0 0 6px rgba(250, 200, 99, 0.8);
+  flex-shrink: 0;
+}
+
+/* Expandable Tool Call Details */
+.tool-accordion-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tool-pill.clickable {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.tool-pill.clickable:hover {
+  background: var(--bg-hover);
+}
+
+.tool-expand-chevron {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.tool-detail-panel {
+  margin-left: 16px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--bg-tabbar);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tool-detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.tool-detail-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.tool-detail-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.tool-detail-pre {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+/* Interactive Permission Gate Card */
+.permission-gate-card {
+  margin: 0 8px 6px;
+  padding: 9px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(250, 200, 99, 0.5);
+  background: rgba(250, 200, 99, 0.09);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.permission-gate-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.permission-gate-icon {
+  color: var(--yellow);
+  flex-shrink: 0;
+}
+
+.permission-gate-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.permission-gate-count {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--yellow);
+  background: rgba(250, 200, 99, 0.16);
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.permission-gate-detail {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.permission-gate-pre {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 130px;
+  overflow: auto;
+  border-radius: 4px;
+  background: var(--bg-tabbar);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+.permission-gate-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.perm-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.perm-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.perm-btn.allow {
+  border-color: rgba(153, 199, 148, 0.55);
+  background: rgba(153, 199, 148, 0.18);
+  color: var(--green);
+}
+
+.perm-btn.allow:hover:not(:disabled) {
+  background: rgba(153, 199, 148, 0.28);
+}
+
+.perm-btn.session {
+  border-color: rgba(102, 153, 204, 0.5);
+  background: rgba(102, 153, 204, 0.15);
+  color: var(--accent-strong);
+}
+
+.perm-btn.session:hover:not(:disabled) {
+  background: rgba(102, 153, 204, 0.25);
+}
+
+.perm-btn.deny {
+  margin-left: auto;
+  border-color: rgba(236, 95, 103, 0.5);
+  background: rgba(236, 95, 103, 0.14);
+  color: var(--red);
+}
+
+.perm-btn.deny:hover:not(:disabled) {
+  background: rgba(236, 95, 103, 0.24);
 }
 
 .chat-bubble.user {

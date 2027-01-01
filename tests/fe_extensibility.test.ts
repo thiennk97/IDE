@@ -7,6 +7,7 @@ import {
   dragDropPositionToCss,
   isImageFilePath,
   isSafeExternalUrl,
+  normalizeForCompare,
   splitTrailingUrlPunctuation,
 } from "../src/lib/pathUtils";
 import {
@@ -15,8 +16,19 @@ import {
   filterSlashMenuItems,
   matchSlashTrigger,
 } from "../src/lib/slashSkillUtils";
-import { Text } from "@codemirror/state";
+import { ChangeSet, Text } from "@codemirror/state";
 import { computeFoldRangesAtLevel, computeIndentFoldRange } from "../src/lib/codeFolding";
+import {
+  changeSetToLspChanges,
+  LARGE_FILE_MODE_BYTES,
+  LARGE_FILE_MODE_LINES,
+  shouldEnableLargeFileMode,
+} from "../src/lib/lspSyncUtils";
+import {
+  capToolPayload,
+  formatToolPayloadForDisplay,
+  hasToolDetailContent,
+} from "../src/lib/toolDetailUtils";
 import { computeDragSwapTarget, reorderItemByIndex } from "../src/lib/tabOrderUtils";
 import {
   splitMarkdownChunks,
@@ -545,4 +557,110 @@ test("splitMarkdownChunksIncremental matches splitMarkdownChunks at every stream
   assert.ok(initial.nextCache.stableChunks.length > 0);
   const edited = splitMarkdownChunksIncremental("x\n\ny", initial.nextCache);
   assert.deepEqual(edited.chunks, splitMarkdownChunks("x\n\ny"));
+});
+
+test("shouldEnableLargeFileMode detects byte and line thresholds accurately", () => {
+  const small = shouldEnableLargeFileMode("const a = 1;\nconst b = 2;\n");
+  assert.equal(small.isLarge, false);
+  assert.equal(small.lines, 3);
+
+  const manyLines = "x\n".repeat(LARGE_FILE_MODE_LINES);
+  assert.equal(shouldEnableLargeFileMode(manyLines).isLarge, true);
+
+  const manyBytes = "a".repeat(LARGE_FILE_MODE_BYTES + 1);
+  assert.equal(shouldEnableLargeFileMode(manyBytes).isLarge, true);
+});
+
+test("changeSetToLspChanges orders multi-range edits end-to-start with UTF-16 offsets", () => {
+  // Include surrogate pair emoji (length 2 in UTF-16) before second edit on same line
+  const doc = Text.of(["const x = '😀foo';", "const y = 'bar';"]);
+  const changes = ChangeSet.of(
+    [
+      { from: 13, to: 16, insert: "baz" }, // 'foo' after 2-unit emoji
+      { from: doc.line(2).from + 11, to: doc.line(2).from + 14, insert: "qux" }, // 'bar'
+    ],
+    doc.length
+  );
+  const lspDeltas = changeSetToLspChanges(doc, changes);
+  assert.equal(lspDeltas.length, 2);
+  // Reverse order: line 1 edit comes first
+  assert.deepEqual(lspDeltas[0], {
+    range: {
+      start: { line: 1, character: 11 },
+      end: { line: 1, character: 14 },
+    },
+    text: "qux",
+  });
+  assert.deepEqual(lspDeltas[1], {
+    range: {
+      start: { line: 0, character: 13 },
+      end: { line: 0, character: 16 },
+    },
+    text: "baz",
+  });
+});
+
+test("capToolPayload and formatToolPayloadForDisplay handle commands, outputs, and truncation", () => {
+  assert.equal(formatToolPayloadForDisplay(null), null);
+  assert.equal(formatToolPayloadForDisplay({}), null);
+  assert.equal(
+    formatToolPayloadForDisplay({ command: "npm test", exitCode: 0, output: "ok" }),
+    "$ npm test\nExit code: 0\nok"
+  );
+  assert.equal(
+    formatToolPayloadForDisplay([{ type: "text", text: "line 1" }, { type: "text", text: "line 2" }]),
+    "line 1\nline 2"
+  );
+
+  const capped = capToolPayload({ stdout: "a".repeat(300) }, 100) as { stdout: string };
+  assert.ok(capped.stdout.includes("truncated"));
+  assert.ok(capped.stdout.length < 180);
+
+  // Non-string output with exitCode and extra error field must not be dropped
+  const objOut = formatToolPayloadForDisplay({
+    exitCode: 1,
+    output: { items: [1, 2] },
+    error: "failed",
+  });
+  assert.ok(objOut?.includes("Exit code: 1"));
+  assert.ok(objOut?.includes("items"));
+  assert.ok(objOut?.includes("failed"));
+
+  // Command array support without duplicating JSON command field
+  const cmdArr = formatToolPayloadForDisplay({ command: ["git", "status"], cwd: "/repo" });
+  assert.ok(cmdArr?.startsWith("$ git status"));
+  assert.ok(cmdArr?.includes('"/repo"'));
+  assert.equal(cmdArr?.includes('"command"'), false);
+
+  // Numeric array capping & circular reference safety
+  const nums = Array.from({ length: 50 }, (_, i) => i);
+  const cappedNums = capToolPayload({ a: nums, b: nums, c: nums }, 120) as Record<string, unknown>;
+  assert.ok(JSON.stringify(cappedNums).length < 400);
+  const circ: Record<string, unknown> = { name: "loop" };
+  circ.self = circ;
+  assert.doesNotThrow(() => capToolPayload(circ));
+  assert.doesNotThrow(() => formatToolPayloadForDisplay(circ));
+
+  // Hard final character cap
+  const huge = formatToolPayloadForDisplay("z".repeat(500), 120);
+  assert.ok(huge && huge.includes("truncated") && huge.length < 200);
+
+  // Lightweight existence check
+  assert.equal(hasToolDetailContent(null), false);
+  assert.equal(hasToolDetailContent("   "), false);
+  assert.equal(hasToolDetailContent({}), false);
+  assert.equal(hasToolDetailContent([]), false);
+  assert.equal(hasToolDetailContent([{ type: "text", text: "" }]), false);
+  assert.equal(hasToolDetailContent([{ type: "text", text: "   " }]), false);
+  assert.equal(hasToolDetailContent([{ type: "text", text: "ok" }]), true);
+  assert.equal(hasToolDetailContent({ output: "" }), false);
+  assert.equal(hasToolDetailContent({ stdout: "   ", stderr: "" }), false);
+  assert.equal(hasToolDetailContent({ command: "ls" }), true);
+  assert.equal(hasToolDetailContent([1]), true);
+});
+
+test("normalizeForCompare unifies slashes, trailing separators, and Windows drive casing", () => {
+  assert.equal(normalizeForCompare("C:\\Repo\\Src\\"), normalizeForCompare("c:/repo/src"));
+  assert.equal(normalizeForCompare("/Users/dev/app/"), normalizeForCompare("/Users/dev/app"));
+  assert.notEqual(normalizeForCompare("/Users/dev/App"), normalizeForCompare("/Users/dev/app"));
 });

@@ -616,7 +616,8 @@ pub(super) fn replay_claude_session_file(
                                         "toolCallId": call_id,
                                         "title": title,
                                         "status": "completed",
-                                        "kind": tool_kind
+                                        "kind": tool_kind,
+                                        "rawInput": truncate_tool_value(&block["input"], 16_000)
                                     }),
                                 );
                             }
@@ -723,6 +724,7 @@ pub(super) async fn start_claude_session(
         child: None,
         stdin: None,
         pending: Arc::new(Mutex::new(HashMap::new())),
+        closed: Arc::new(AtomicBool::new(false)),
         next_id: AtomicU64::new(1),
         session_id,
         workspace_dir,

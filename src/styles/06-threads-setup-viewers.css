@@ -410,6 +410,16 @@
 }
 
 /* Responsive AgentPanel header when right sidebar is dragged narrow */
+@container agent-header (max-width: 410px) {
+  .header-approve-toggle span {
+    display: none;
+  }
+
+  .header-approve-toggle {
+    padding: 0 5px;
+  }
+}
+
 @container agent-header (max-width: 385px) {
   .agent-title {
     gap: 4px;

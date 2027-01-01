@@ -9,6 +9,8 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
 } from "lucide-react";
@@ -45,6 +47,9 @@ interface AgentHeaderBarProps {
   onSelectSession: (sess: AcpSessionSummary) => void;
   onNewSession: () => void;
   onClearCurrentSession: () => void;
+  autoApprove?: boolean;
+  onToggleAutoApprove?: (next: boolean) => void;
+  hasActiveStream?: boolean;
 }
 
 export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
@@ -74,6 +79,9 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
   onSelectSession,
   onNewSession,
   onClearCurrentSession,
+  autoApprove = true,
+  onToggleAutoApprove,
+  hasActiveStream = false,
 }) => (
   <div className="agent-header">
     <div className="agent-title">
@@ -142,6 +150,30 @@ export const AgentHeaderBar: React.FC<AgentHeaderBarProps> = ({
       />
     </div>
     <div className="agent-header-actions">
+      {onToggleAutoApprove && (
+        <button
+          type="button"
+          className={`header-approve-toggle ${autoApprove ? "auto" : "ask"}`}
+          disabled={hasActiveStream}
+          onClick={() => {
+            if (!hasActiveStream) onToggleAutoApprove(!autoApprove);
+          }}
+          title={
+            hasActiveStream
+              ? "Đợi hoặc dừng thread đang chạy trước khi đổi chế độ Auto/Ask (sẽ khởi động lại ACP)"
+              : autoApprove
+                ? "Auto-Approve đang bật — click để hỏi xác nhận trước khi chạy lệnh/sửa file"
+                : provider === "claude"
+                  ? "Chế độ Ask đang bật (Claude CLI non-interactive sẽ chặn sửa file/chạy lệnh) — click để bật Auto-Approve"
+                  : "Chế độ hỏi xác nhận đang bật — click để bật Auto-Approve"
+          }
+          aria-label={autoApprove ? "Auto-Approve enabled" : "Ask before running actions"}
+          aria-pressed={autoApprove}
+        >
+          {autoApprove ? <ShieldCheck size={11} /> : <ShieldAlert size={11} />}
+          <span>{autoApprove ? "Auto" : "Ask"}</span>
+        </button>
+      )}
       <div className="history-picker-wrap" ref={historyMenuRef}>
         <button
           className={`icon-btn ${historyOpen ? "active" : ""}`}

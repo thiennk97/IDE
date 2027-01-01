@@ -15,13 +15,67 @@ import {
   type AccountQuotaResponse,
   type AgentProvider,
   type GitBlameInfo,
-  type GitStatusSummary,
 } from "../lib/tauri";
 import { isSubpathOf, MOD_LABEL } from "../lib/pathUtils";
 import { detectLanguageLabel, type EditorThemeName } from "../lib/languages";
 import type { ModelQuotaSummary } from "../components/AgentPanel";
 import type { AvailableUpdateInfo } from "../components/UpdateModal";
-import { INITIAL_CURSOR_INFO, type CursorStore } from "./appUtils";
+import { EMPTY_GIT_STATUS, INITIAL_CURSOR_INFO, type CursorStore } from "./appUtils";
+import {
+  useDiagnosticsForPath,
+  useGitStore,
+  type DiagnosticsStore,
+  type GitStore,
+} from "../stores/externalStores";
+
+const StatusGitBranch: React.FC<{
+  gitStore: GitStore;
+  workspaceDir: string;
+  onOpenGitPanel: () => void;
+}> = React.memo(({ gitStore, workspaceDir, onOpenGitPanel }) => {
+  const gitStatus = useGitStore(
+    gitStore,
+    (s) => (workspaceDir && s.byProject[workspaceDir]?.status) || EMPTY_GIT_STATUS
+  );
+  if (!gitStatus.branch) return null;
+  return (
+    <button
+      className="status-btn"
+      onClick={onOpenGitPanel}
+      title={`Open Git Panel (${MOD_LABEL}+Shift+G)`}
+    >
+      <GitBranch size={12} />
+      <span>{gitStatus.branch}</span>
+      {gitStatus.changedCount > 0 && (
+        <span className="status-badge">{gitStatus.changedCount}</span>
+      )}
+    </button>
+  );
+});
+
+const StatusDiagnostics: React.FC<{
+  diagnosticsStore: DiagnosticsStore;
+  activeTabPath: string | null;
+}> = React.memo(({ diagnosticsStore, activeTabPath }) => {
+  const activeDiagnostics = useDiagnosticsForPath(diagnosticsStore, activeTabPath);
+  const errorCount = activeDiagnostics.filter((d) => d.severity === "error").length;
+  const warnCount = activeDiagnostics.filter((d) => d.severity === "warning").length;
+  if (errorCount === 0 && warnCount === 0) return null;
+  return (
+    <span className="status-item">
+      {errorCount > 0 && (
+        <span className="diag-count error">
+          <AlertCircle size={11} /> {errorCount}
+        </span>
+      )}
+      {warnCount > 0 && (
+        <span className="diag-count warn">
+          <AlertTriangle size={11} /> {warnCount}
+        </span>
+      )}
+    </span>
+  );
+});
 
 const StatusCursor: React.FC<{ store: CursorStore }> = React.memo(({ store }) => {
   const cursor = useSyncExternalStore(store.subscribe, store.get, store.get);
@@ -93,7 +147,8 @@ export interface ThemeOptionItem {
 }
 
 interface StatusBarProps {
-  gitStatus: GitStatusSummary;
+  gitStore: GitStore;
+  diagnosticsStore: DiagnosticsStore;
   onOpenGitPanel: () => void;
   modelQuota: ModelQuotaSummary | null;
   accountQuota: AccountQuotaResponse | null;
@@ -106,8 +161,6 @@ interface StatusBarProps {
   acpStatusLabel: string;
   agentProvider: AgentProvider;
   activeLspSummary: { status: string; label: string; tooltip: string } | null;
-  errorCount: number;
-  warnCount: number;
   cursorStore: CursorStore;
   projects: string[];
   workspaceDir: string;
@@ -129,7 +182,8 @@ interface StatusBarProps {
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({
-  gitStatus,
+  gitStore,
+  diagnosticsStore,
   onOpenGitPanel,
   modelQuota,
   accountQuota,
@@ -142,8 +196,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   acpStatusLabel,
   agentProvider,
   activeLspSummary,
-  errorCount,
-  warnCount,
   cursorStore,
   projects,
   workspaceDir,
@@ -196,19 +248,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   return (
     <footer className="statusbar">
       <div className="status-left">
-        {gitStatus.branch && (
-          <button
-            className="status-btn"
-            onClick={onOpenGitPanel}
-            title={`Open Git Panel (${MOD_LABEL}+Shift+G)`}
-          >
-            <GitBranch size={12} />
-            <span>{gitStatus.branch}</span>
-            {gitStatus.changedCount > 0 && (
-              <span className="status-badge">{gitStatus.changedCount}</span>
-            )}
-          </button>
-        )}
+        <StatusGitBranch
+          gitStore={gitStore}
+          workspaceDir={workspaceDir}
+          onOpenGitPanel={onOpenGitPanel}
+        />
         <div className="quota-status-wrap" ref={quotaPopoverRef}>
           <button
             type="button"
@@ -337,20 +381,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             <span>{activeLspSummary.label}</span>
           </span>
         )}
-        {(errorCount > 0 || warnCount > 0) && (
-          <span className="status-item">
-            {errorCount > 0 && (
-              <span className="diag-count error">
-                <AlertCircle size={11} /> {errorCount}
-              </span>
-            )}
-            {warnCount > 0 && (
-              <span className="diag-count warn">
-                <AlertTriangle size={11} /> {warnCount}
-              </span>
-            )}
-          </span>
-        )}
+        <StatusDiagnostics
+          diagnosticsStore={diagnosticsStore}
+          activeTabPath={activeTabPath}
+        />
         <StatusLineBlame
           store={cursorStore}
           projects={projects}

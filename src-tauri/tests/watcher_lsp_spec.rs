@@ -2,12 +2,13 @@ mod support;
 
 use matchbox_ide_lib::deps::{configure_std_command, read_bounded_line, read_bounded_line_resumable};
 use matchbox_ide_lib::lsp::{
-    collect_enabled_plugin_lsp_files, completion_kind_name, load_custom_lsp_configs_from_dirs,
-    lsp_completion_with_state, lsp_definition_with_state, lsp_did_change_with_state,
-    lsp_did_open_with_state, lsp_did_save_with_state, lsp_hover_with_state,
-    lsp_start_with_configs, lsp_stop_all_with_state, parse_custom_lsp_json, parse_diagnostics,
-    parse_lsp_location, path_to_uri, resolve_custom_lsp_binary, uri_to_path, CustomLspConfig,
-    LspDiagnosticsPayload, LspState,
+    build_did_change_content_changes, collect_enabled_plugin_lsp_files, completion_kind_name,
+    load_custom_lsp_configs_from_dirs, lsp_completion_with_state, lsp_definition_with_state,
+    lsp_did_change_with_state, lsp_did_open_with_state, lsp_did_save_with_state,
+    lsp_hover_with_state, lsp_start_with_configs, lsp_stop_all_with_state, parse_custom_lsp_json,
+    parse_diagnostics, parse_lsp_location, parse_text_document_sync_kind, path_to_uri,
+    resolve_custom_lsp_binary, uri_to_path, CustomLspConfig, LspContentChange,
+    LspDiagnosticsPayload, LspRange, LspRangePos, LspState,
 };
 use matchbox_ide_lib::terminal::decode_utf8_streaming;
 use matchbox_ide_lib::watcher::{
@@ -587,8 +588,9 @@ process.stdin.on("data", (chunk) => {
             &state,
             "mock-ts".to_string(),
             target_str.clone(),
-            "const value = 2;\n".to_string(),
+            Some("const value = 2;\n".to_string()),
             2,
+            None,
         )
         .await
         .unwrap();
@@ -640,6 +642,53 @@ process.stdin.on("data", (chunk) => {
         assert!(typos_hover.is_err());
 
         lsp_stop_all_with_state(&state).await.unwrap();
+    }
+
+    #[test]
+    fn it_parses_text_document_sync_kind_and_builds_incremental_changes() {
+        assert_eq!(parse_text_document_sync_kind(&json!({})), 1);
+        assert_eq!(
+            parse_text_document_sync_kind(&json!({ "capabilities": { "textDocumentSync": 0 } })),
+            0
+        );
+        assert_eq!(
+            parse_text_document_sync_kind(&json!({ "result": { "capabilities": { "textDocumentSync": 2 } } })),
+            2
+        );
+        assert_eq!(
+            parse_text_document_sync_kind(&json!({
+                "result": { "capabilities": { "textDocumentSync": { "openClose": true, "change": 2 } } }
+            })),
+            2
+        );
+
+        let delta = LspContentChange {
+            range: Some(LspRange {
+                start: LspRangePos { line: 1, character: 4 },
+                end: LspRangePos { line: 1, character: 9 },
+            }),
+            text: "world".to_string(),
+        };
+
+        assert_eq!(
+            build_did_change_content_changes(0, Some("full".into()), Some(vec![delta.clone()])),
+            None
+        );
+        assert_eq!(
+            build_did_change_content_changes(1, Some("full".into()), Some(vec![delta.clone()])),
+            Some(json!([{ "text": "full" }]))
+        );
+        assert_eq!(
+            build_did_change_content_changes(2, Some("full".into()), Some(vec![delta])),
+            Some(json!([{
+                "range": { "start": { "line": 1, "character": 4 }, "end": { "line": 1, "character": 9 } },
+                "text": "world"
+            }]))
+        );
+        assert_eq!(
+            build_did_change_content_changes(2, Some("fallback".into()), None),
+            Some(json!([{ "text": "fallback" }]))
+        );
     }
 }
 
@@ -693,5 +742,17 @@ mod describe_terminal_and_deps {
         let mut cmd = std::process::Command::new("git");
         configure_std_command(&mut cmd);
         assert_eq!(cmd.get_program(), "git");
+    }
+
+    #[test]
+    fn it_parses_lsp_sync_kind_without_clamping_unknown_values_to_incremental() {
+        use matchbox_ide_lib::lsp::parse_text_document_sync_kind;
+        use serde_json::json;
+
+        assert_eq!(parse_text_document_sync_kind(&json!({ "capabilities": { "textDocumentSync": 0 } })), 0);
+        assert_eq!(parse_text_document_sync_kind(&json!({ "capabilities": { "textDocumentSync": 1 } })), 1);
+        assert_eq!(parse_text_document_sync_kind(&json!({ "capabilities": { "textDocumentSync": 2 } })), 2);
+        assert_eq!(parse_text_document_sync_kind(&json!({ "capabilities": { "textDocumentSync": 3 } })), 1);
+        assert_eq!(parse_text_document_sync_kind(&json!({ "capabilities": { "textDocumentSync": { "change": 9 } } })), 1);
     }
 }

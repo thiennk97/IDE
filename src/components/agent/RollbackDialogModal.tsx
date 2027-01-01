@@ -1,6 +1,7 @@
 import React from "react";
 import { Undo2, X } from "lucide-react";
 import { FileIcon } from "../FileIcon";
+import { pathBasename } from "../../lib/pathUtils";
 import { LogoLoading } from "./ChatMessageRow";
 import type { RollbackDialogState } from "./types";
 
@@ -25,6 +26,9 @@ export const RollbackDialogModal: React.FC<RollbackDialogModalProps> = ({
     (ch) => Boolean(dialog.selectedPaths[ch.absPath])
   ).length;
   const allSelected = dialog.changes.length > 0 && selectedCount === dialog.changes.length;
+  const showProjectPrefix =
+    dialog.checkpoints.length > 1 ||
+    new Set(dialog.changes.map((c) => c.root)).size > 1;
 
   return (
     <div
@@ -134,7 +138,11 @@ export const RollbackDialogModal: React.FC<RollbackDialogModalProps> = ({
                               : "Hoàn tác"}
                         </span>
                         <FileIcon name={ch.relPath} size={13} />
-                        <span className="rollback-file-path">{ch.relPath}</span>
+                        <span className="rollback-file-path">
+                          {showProjectPrefix
+                            ? `${pathBasename(ch.root)}/${ch.relPath}`
+                            : ch.relPath}
+                        </span>
                       </button>
                     </div>
                   );

@@ -1487,12 +1487,13 @@ fn snapshot_working_tree(repo_root: &str) -> Result<String, String> {
     }
 
     // Stage all tracked & non-ignored untracked files into the temporary index
+    // Use --ignore-errors so a single unreadable/socket file (e.g. Docker/Rails tmp/) never aborts the snapshot
     let add_out = new_git_command(repo_root)
         .env("GIT_INDEX_FILE", &tmp_index)
-        .args(["add", "-A"])
+        .args(["add", "-A", "--ignore-errors"])
         .output()
         .map_err(|e| format!("git add -A failed: {}", e))?;
-    if !add_out.status.success() {
+    if !add_out.status.success() && !tmp_index.is_file() {
         return Err(String::from_utf8_lossy(&add_out.stderr).trim().to_string());
     }
 
@@ -1608,10 +1609,22 @@ pub async fn git_checkpoint_diff(
 ) -> Result<Vec<GitCheckpointChange>, String> {
     tokio::task::spawn_blocking(move || {
         let mut all_changes = Vec::new();
+        let mut succeeded = 0usize;
+        let mut last_err: Option<String> = None;
+        let total = checkpoints.len();
         for cp in checkpoints {
-            if let Ok(mut ch) = diff_tree_to_working_tree(&cp.root, &cp.tree_sha) {
-                all_changes.append(&mut ch);
+            match diff_tree_to_working_tree(&cp.root, &cp.tree_sha) {
+                Ok(mut ch) => {
+                    succeeded += 1;
+                    all_changes.append(&mut ch);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
             }
+        }
+        if total > 0 && succeeded == 0 {
+            return Err(last_err.unwrap_or_else(|| "Failed to diff checkpoints".to_string()));
         }
         Ok(all_changes)
     })
@@ -1661,8 +1674,16 @@ pub async fn git_restore_checkpoints(
                 }
             }
 
-            // 1) Delete files that were created after the checkpoint
+            // 1) Delete files that were created after the checkpoint (and unstage if agent ran `git add`)
             let root_path = Path::new(&cp.root);
+            if !to_delete.is_empty() {
+                let mut rm_cmd = new_git_command(&cp.root);
+                rm_cmd.args(["rm", "-f", "--cached", "--ignore-unmatch", "--"]);
+                for ch in &to_delete {
+                    rm_cmd.arg(&ch.rel_path);
+                }
+                let _ = rm_cmd.output();
+            }
             for ch in to_delete {
                 let target = root_path.join(&ch.rel_path);
                 if target.exists() {

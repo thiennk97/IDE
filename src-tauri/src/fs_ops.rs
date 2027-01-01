@@ -385,82 +385,84 @@ impl Drop for ParallelFileCollector {
     }
 }
 
+pub(crate) fn scan_workspace_files_sync(root_path: &Path, limit: usize) -> Vec<String> {
+    let shared_files: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let total_count = Arc::new(AtomicUsize::new(0));
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+
+    // Cmd+P Quick Open intentionally does NOT filter by .gitignore (like VS Code / Antigravity),
+    // so important ignored config files (.env, .env.local, config/master.key, secrets.json, ...)
+    // are always searchable while heavy build/dependency directories are hard-skipped below.
+    let walker = WalkBuilder::new(root_path)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .threads(threads)
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let name = e.file_name().to_string_lossy();
+            if is_dir {
+                return !is_ignored_dir_path(e.path(), name.as_ref());
+            }
+            !is_ignored_file_name(name.as_ref())
+        })
+        .build_parallel();
+
+    let root_owned = root_path.to_path_buf();
+    walker.run(|| {
+        let mut collector = ParallelFileCollector {
+            root: root_owned.clone(),
+            local: Vec::with_capacity(256),
+            shared: Arc::clone(&shared_files),
+            count: Arc::clone(&total_count),
+            limit,
+        };
+
+        Box::new(move |result| {
+            if collector.count.load(Ordering::Relaxed) >= collector.limit {
+                return WalkState::Quit;
+            }
+            if let Ok(entry) = result {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    if let Ok(rel) = entry.path().strip_prefix(&collector.root) {
+                        let prev = collector.count.fetch_add(1, Ordering::Relaxed);
+                        if prev >= collector.limit {
+                            return WalkState::Quit;
+                        }
+                        collector.local.push(rel.to_string_lossy().to_string());
+                    }
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    let mut files = match Arc::try_unwrap(shared_files) {
+        Ok(mutex) => mutex.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+    };
+    if files.len() > limit {
+        files.truncate(limit);
+    }
+    files
+}
+
 #[tauri::command]
 pub async fn list_workspace_files(
     root: String,
     max_files: Option<usize>,
 ) -> Result<Vec<String>, String> {
     let limit = max_files.unwrap_or(80000);
-    tokio::task::spawn_blocking(move || {
-        let root_path = PathBuf::from(&root);
-        let shared_files: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let total_count = Arc::new(AtomicUsize::new(0));
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(4);
-
-        // Cmd+P Quick Open intentionally does NOT filter by .gitignore (like VS Code / Antigravity),
-        // so important ignored config files (.env, .env.local, config/master.key, secrets.json, ...)
-        // are always searchable while heavy build/dependency directories are hard-skipped below.
-        let walker = WalkBuilder::new(&root_path)
-            .hidden(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false)
-            .ignore(false)
-            .threads(threads)
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                let name = e.file_name().to_string_lossy();
-                if is_dir {
-                    return !is_ignored_dir_path(e.path(), name.as_ref());
-                }
-                !is_ignored_file_name(name.as_ref())
-            })
-            .build_parallel();
-
-        walker.run(|| {
-            let mut collector = ParallelFileCollector {
-                root: root_path.clone(),
-                local: Vec::with_capacity(256),
-                shared: Arc::clone(&shared_files),
-                count: Arc::clone(&total_count),
-                limit,
-            };
-
-            Box::new(move |result| {
-                if collector.count.load(Ordering::Relaxed) >= collector.limit {
-                    return WalkState::Quit;
-                }
-                if let Ok(entry) = result {
-                    if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                        if let Ok(rel) = entry.path().strip_prefix(&collector.root) {
-                            let prev = collector.count.fetch_add(1, Ordering::Relaxed);
-                            if prev >= collector.limit {
-                                return WalkState::Quit;
-                            }
-                            collector.local.push(rel.to_string_lossy().to_string());
-                        }
-                    }
-                }
-                WalkState::Continue
-            })
-        });
-
-        let mut files = match Arc::try_unwrap(shared_files) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_default(),
-            Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
-        };
-        if files.len() > limit {
-            files.truncate(limit);
-        }
-        files
-    })
-    .await
-    .map_err(|e| format!("Workspace scan failed: {}", e))
+    tokio::task::spawn_blocking(move || scan_workspace_files_sync(Path::new(&root), limit))
+        .await
+        .map_err(|e| format!("Workspace scan failed: {}", e))
 }
 
 #[tauri::command]

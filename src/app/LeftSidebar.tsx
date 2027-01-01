@@ -13,13 +13,55 @@ import {
   Search,
   X,
 } from "lucide-react";
-import type { FileEntry, GitStatusSummary, SearchOptions } from "../lib/tauri";
+import type { FileEntry, SearchOptions } from "../lib/tauri";
 import { isSamePath, isSubpathOf, pathBasename } from "../lib/pathUtils";
-import { FileTree, type FileRevealRequest, type GitDecorStatus } from "../components/FileTree";
+import { FileTree, type FileRevealRequest } from "../components/FileTree";
 import { SearchPanel } from "../components/SearchPanel";
 import { GitPanel } from "../components/GitPanel";
 import type { SearchHighlightSpec } from "../components/EditorPane";
-import { EMPTY_DIR_SET, EMPTY_GIT_MAP, type ProjectGitState } from "./appUtils";
+import { EMPTY_DIR_SET, EMPTY_GIT_MAP } from "./appUtils";
+import { useGitStore, type GitStore } from "../stores/externalStores";
+
+const SidebarGitBadge: React.FC<{ gitStore: GitStore; workspaceDir: string }> = React.memo(
+  ({ gitStore, workspaceDir }) => {
+    const count = useGitStore(
+      gitStore,
+      (s) => (workspaceDir && s.byProject[workspaceDir]?.status.changedCount) || 0
+    );
+    if (count <= 0) return null;
+    return <span className="sidebar-badge">{count}</span>;
+  }
+);
+
+const ProjectGitCount: React.FC<{ gitStore: GitStore; projDir: string }> = React.memo(
+  ({ gitStore, projDir }) => {
+    const count = useGitStore(
+      gitStore,
+      (s) => s.byProject[projDir]?.status.changedCount || 0
+    );
+    if (count <= 0) return null;
+    return <span className="project-git-count">{count}</span>;
+  }
+);
+
+const ConnectedFileTree: React.FC<{
+  gitStore: GitStore;
+  rootPath: string;
+  activeFilePath: string | null;
+  revealRequest: FileRevealRequest | null;
+  onSelectFile: (path: string, rootPath?: string) => void;
+  onContextMenuEntry: (e: React.MouseEvent, entry: FileEntry, rootPath: string) => void;
+  refreshTrigger: number;
+  dropTargetDir: string | null;
+  lastDroppedDir: { path: string; seq: number } | null;
+}> = React.memo(({ gitStore, rootPath, ...rest }) => {
+  const fileMap = useGitStore(gitStore, (s) => s.byProject[rootPath]?.fileMap ?? EMPTY_GIT_MAP);
+  const dirtyDirs = useGitStore(
+    gitStore,
+    (s) => s.byProject[rootPath]?.dirtyDirs ?? EMPTY_DIR_SET
+  );
+  return <FileTree rootPath={rootPath} gitFileMap={fileMap} gitDirtyDirs={dirtyDirs} {...rest} />;
+});
 
 interface LeftSidebarProps {
   leftSidebarRef: React.RefObject<HTMLElement | null>;
@@ -28,14 +70,13 @@ interface LeftSidebarProps {
   setLeftTab: (tab: "files" | "search" | "git") => void;
   setSearchFocusSeq: React.Dispatch<React.SetStateAction<number>>;
   setGitRefreshSeq: React.Dispatch<React.SetStateAction<number>>;
-  gitStatus: GitStatusSummary;
+  gitStore: GitStore;
   projects: string[];
   allProjectsCollapsed: boolean;
   onToggleCollapseOrRevealActive: () => void;
   onAddProjectFolder: () => void;
   onRefreshWorkspace: () => void;
   workspaceDir: string;
-  gitByProject: Record<string, ProjectGitState>;
   collapsedProjects: Record<string, boolean>;
   setCollapsedProjects: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   draggedProjectDir: string | null;
@@ -82,14 +123,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   setLeftTab,
   setSearchFocusSeq,
   setGitRefreshSeq,
-  gitStatus,
+  gitStore,
   projects,
   allProjectsCollapsed,
   onToggleCollapseOrRevealActive,
   onAddProjectFolder,
   onRefreshWorkspace,
   workspaceDir,
-  gitByProject,
   collapsedProjects,
   setCollapsedProjects,
   draggedProjectDir,
@@ -149,9 +189,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       >
         <GitBranch size={13} />
         <span>Git</span>
-        {gitStatus.changedCount > 0 && (
-          <span className="sidebar-badge">{gitStatus.changedCount}</span>
-        )}
+        <SidebarGitBadge gitStore={gitStore} workspaceDir={workspaceDir} />
       </button>
       <button
         className="icon-btn ml-auto"
@@ -196,7 +234,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             projects.map((projDir, projIdx) => {
               const projName = pathBasename(projDir) || projDir;
               const isActiveProject = projDir === workspaceDir;
-              const projGit = gitByProject[projDir];
               const isCollapsed = !!collapsedProjects[projDir];
               const isDragging = draggedProjectDir === projDir;
               const dragPos =
@@ -287,9 +324,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                     </span>
                     <span className="project-name">{projName}</span>
-                    {projGit && projGit.status.changedCount > 0 && (
-                      <span className="project-git-count">{projGit.status.changedCount}</span>
-                    )}
+                    <ProjectGitCount gitStore={gitStore} projDir={projDir} />
                     {projects.length > 1 && (
                       <span className="project-reorder-actions">
                         <button
@@ -321,7 +356,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     </button>
                   </div>
                   {!isCollapsed && (
-                    <FileTree
+                    <ConnectedFileTree
+                      gitStore={gitStore}
                       rootPath={projDir}
                       activeFilePath={activeTabPath}
                       revealRequest={
@@ -329,8 +365,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           ? revealRequest
                           : null
                       }
-                      gitFileMap={projGit?.fileMap ?? EMPTY_GIT_MAP}
-                      gitDirtyDirs={projGit?.dirtyDirs ?? EMPTY_DIR_SET}
                       onSelectFile={onFileTreeSelectFile}
                       onContextMenuEntry={onFileTreeContextMenu}
                       refreshTrigger={treeRefreshSeq}

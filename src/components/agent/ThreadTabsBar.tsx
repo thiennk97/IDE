@@ -36,6 +36,7 @@ interface ThreadTabsBarProps {
   runningSubagents: RunningSubagentInfo[];
   runningThreads: ThreadState[];
   runningThreadsCount: number;
+  pendingPermissionCounts?: Record<string, number>;
 }
 
 export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
@@ -61,6 +62,7 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
   runningSubagents,
   runningThreads,
   runningThreadsCount,
+  pendingPermissionCounts,
 }) => (
   <>
     {showThreadTabs && (
@@ -94,7 +96,12 @@ export const ThreadTabsBar: React.FC<ThreadTabsBarProps> = ({
                 }}
                 title={`${t.title}${t.focusedProjectDir ? ` (${pathBasename(t.focusedProjectDir)})` : ""}`}
               >
-                {t.isStreaming ? (
+                {pendingPermissionCounts && pendingPermissionCounts[tid] > 0 ? (
+                  <span
+                    className="thread-tab-perm-dot"
+                    title={`Chờ duyệt ${pendingPermissionCounts[tid]} quyền`}
+                  />
+                ) : t.isStreaming ? (
                   <LogoLoading size={13} className="thread-tab-spinner" />
                 ) : t.hasUnreadDone ? (
                   <span className="thread-tab-done-dot" />

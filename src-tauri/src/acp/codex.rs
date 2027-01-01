@@ -201,17 +201,21 @@ pub(super) fn replay_codex_turns(app: &AppHandle, session_id: &str, turns: &[Val
                         } else {
                             status
                         };
-                        emit_acp_chunk(
-                            app,
-                            session_id,
-                            json!({
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": id,
-                                "title": title,
-                                "status": final_status,
-                                "kind": kind
-                            }),
-                        );
+                        let (raw_in, raw_out) = extract_codex_item_payloads(item);
+                        let mut payload = json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": id,
+                            "title": title,
+                            "status": final_status,
+                            "kind": kind
+                        });
+                        if let Some(v) = raw_in {
+                            payload["rawInput"] = v;
+                        }
+                        if let Some(v) = raw_out {
+                            payload["rawOutput"] = v;
+                        }
+                        emit_acp_chunk(app, session_id, payload);
                     }
                 }
             }
@@ -220,10 +224,95 @@ pub(super) fn replay_codex_turns(app: &AppHandle, session_id: &str, turns: &[Val
 }
 
 
+fn get_non_null<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).filter(|val| !val.is_null())
+}
+
+pub fn extract_codex_approval_session_id(params: &Value) -> String {
+    params["threadId"]
+        .as_str()
+        .or_else(|| params["sessionId"].as_str())
+        .or_else(|| params["conversationId"].as_str())
+        .or_else(|| params["item"]["threadId"].as_str())
+        .or_else(|| params["params"]["threadId"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn format_codex_approval_command(params: &Value) -> String {
+    if let Some(cmd) = params["command"].as_str() {
+        return cmd.to_string();
+    }
+    if let Some(arr) = params["command"].as_array() {
+        let parts: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+    "Run shell command".to_string()
+}
+
+pub fn extract_codex_item_payloads(item: &Value) -> (Option<Value>, Option<Value>) {
+    let raw_in = match item["type"].as_str().unwrap_or("") {
+        "commandExecution" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(c) = get_non_null(item, "command") {
+                obj.insert("command".to_string(), c.clone());
+            }
+            if let Some(cwd) = get_non_null(item, "cwd") {
+                obj.insert("cwd".to_string(), cwd.clone());
+            }
+            if obj.is_empty() {
+                None
+            } else {
+                Some(truncate_tool_value(&Value::Object(obj), 16_000))
+            }
+        }
+        "fileChange" => get_non_null(item, "changes")
+            .map(|c| truncate_tool_value(c, 16_000)),
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => get_non_null(item, "arguments")
+            .or_else(|| get_non_null(item, "input"))
+            .map(|v| truncate_tool_value(v, 16_000)),
+        "webSearch" => get_non_null(item, "query")
+            .map(|q| json!({ "query": truncate_tool_value(q, 2_000) })),
+        _ => None,
+    };
+
+    let raw_out = match item["type"].as_str().unwrap_or("") {
+        "commandExecution" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(exit) = get_non_null(item, "exitCode") {
+                obj.insert("exitCode".to_string(), exit.clone());
+            }
+            if let Some(out) = get_non_null(item, "aggregatedOutput")
+                .or_else(|| get_non_null(item, "output"))
+                .or_else(|| get_non_null(item, "stdout"))
+            {
+                obj.insert("output".to_string(), out.clone());
+            }
+            if let Some(err) = get_non_null(item, "stderr") {
+                obj.insert("stderr".to_string(), err.clone());
+            }
+            if obj.is_empty() {
+                None
+            } else {
+                Some(truncate_tool_value(&Value::Object(obj), 16_000))
+            }
+        }
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => get_non_null(item, "result")
+            .or_else(|| get_non_null(item, "error"))
+            .map(|v| truncate_tool_value(v, 16_000)),
+        _ => None,
+    };
+
+    (raw_in, raw_out)
+}
+
 pub(super) async fn start_codex_app_server(
     app: AppHandle,
     workspace_dir: String,
     auto_approve: bool,
+    perm_gate: PermissionGateHandles,
 ) -> Result<(AcpProcess, AcpSessionInfo), String> {
     let codex_bin = resolve_codex_bin();
     let mut cmd = Command::new(&codex_bin);
@@ -256,6 +345,7 @@ pub(super) async fn start_codex_app_server(
 
     let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let closed = Arc::new(AtomicBool::new(false));
     let active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurn>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let stderr_tail: Arc<Mutex<std::collections::VecDeque<String>>> =
@@ -265,15 +355,19 @@ pub(super) async fn start_codex_app_server(
 
     // Spawn Codex JSON-RPC reader & event translator
     let reader_pending = Arc::clone(&pending);
+    let reader_closed = Arc::clone(&closed);
     let reader_stdin = Arc::clone(&stdin);
     let reader_turns = Arc::clone(&active_turns);
     let reader_stderr = Arc::clone(&stderr_tail);
+    let reader_perm = perm_gate;
     let reader_app = app.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut line_buf = Vec::with_capacity(4096);
         let mut line_total_read = 0usize;
         let mut coalescer = StreamDeltaCoalescer::new(reader_app.clone());
+        let codex_perm_ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         loop {
             let maybe_line = if let Some(deadline) = coalescer.flush_deadline() {
                 tokio::select! {
@@ -330,30 +424,185 @@ pub(super) async fn start_codex_app_server(
                 // Server-initiated request (approvals, etc.)
                 (Some(m), Some(req_id)) => {
                     coalescer.flush();
-                    let result = match m {
+                    let params = msg["params"].clone();
+                    let sid = extract_codex_approval_session_id(&params);
+                    let is_approval = matches!(
+                        m,
                         "item/commandExecution/requestApproval"
-                        | "item/fileChange/requestApproval"
-                        | "item/mcpToolCall/requestApproval" => {
-                            json!({ "decision": "acceptForSession" })
+                            | "item/fileChange/requestApproval"
+                            | "item/mcpToolCall/requestApproval"
+                            | "execCommandApproval"
+                            | "applyPatchApproval"
+                            | "item/permissions/requestApproval"
+                    );
+                    let already_approved = !is_approval
+                        || auto_approve
+                        || (!sid.is_empty() && reader_perm.is_session_approved(&sid).await);
+
+                    if already_approved {
+                        let result = match m {
+                            "item/commandExecution/requestApproval"
+                            | "item/fileChange/requestApproval"
+                            | "item/mcpToolCall/requestApproval" => {
+                                json!({ "decision": "acceptForSession" })
+                            }
+                            "execCommandApproval" | "applyPatchApproval" => {
+                                json!({ "decision": "approved_for_session" })
+                            }
+                            "item/permissions/requestApproval" => {
+                                let perms = params["permissions"].clone();
+                                json!({ "permissions": perms, "scope": "session" })
+                            }
+                            _ => json!({}),
+                        };
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        });
+                        let stdin_for_reply = Arc::clone(&reader_stdin);
+                        tokio::spawn(async move {
+                            let _ = send_raw(&stdin_for_reply, &resp).await;
+                        });
+                    } else {
+                        let title = match m {
+                            "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                                let cmd = format_codex_approval_command(&params);
+                                format!("Run command: {}", truncate_chars(&cmd, 80))
+                            }
+                            "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                                "Approve file changes".to_string()
+                            }
+                            "item/mcpToolCall/requestApproval" => {
+                                let tool = params["tool"].as_str().unwrap_or("MCP tool");
+                                format!("Approve MCP tool: {}", tool)
+                            }
+                            "item/permissions/requestApproval" => {
+                                "Approve additional permissions".to_string()
+                            }
+                            _ => format!("Approve: {}", m),
+                        };
+                        let detail = params["reason"]
+                            .as_str()
+                            .or_else(|| params["cwd"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let Some((perm_id, rx)) =
+                            reader_perm.register_if_not_approved(&sid).await
+                        else {
+                            let result = match m {
+                                "item/commandExecution/requestApproval"
+                                | "item/fileChange/requestApproval"
+                                | "item/mcpToolCall/requestApproval" => {
+                                    json!({ "decision": "acceptForSession" })
+                                }
+                                "execCommandApproval" | "applyPatchApproval" => {
+                                    json!({ "decision": "approved_for_session" })
+                                }
+                                "item/permissions/requestApproval" => {
+                                    let perms = params["permissions"].clone();
+                                    json!({ "permissions": perms, "scope": "session" })
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": result
+                            });
+                            let stdin_for_reply = Arc::clone(&reader_stdin);
+                            tokio::spawn(async move {
+                                let _ = send_raw(&stdin_for_reply, &resp).await;
+                            });
+                            continue;
+                        };
+                        if let Ok(mut set) = codex_perm_ids.lock() {
+                            set.insert(perm_id.clone());
                         }
-                        "execCommandApproval" | "applyPatchApproval" => {
-                            json!({ "decision": "approved" })
-                        }
-                        "item/permissions/requestApproval" => {
-                            let perms = msg["params"]["permissions"].clone();
-                            json!({ "permissions": perms, "scope": "session" })
-                        }
-                        _ => json!({}),
-                    };
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": result
-                    });
-                    let stdin_for_reply = Arc::clone(&reader_stdin);
-                    tokio::spawn(async move {
-                        let _ = send_raw(&stdin_for_reply, &resp).await;
-                    });
+                        let perm_ids_for_reply = Arc::clone(&codex_perm_ids);
+                        let perm_id_for_cleanup = perm_id.clone();
+                        let payload = PendingPermissionPayload {
+                            request_id: perm_id,
+                            provider: "codex".to_string(),
+                            session_id: sid.clone(),
+                            method: m.to_string(),
+                            title,
+                            detail,
+                            raw_input: Some(truncate_tool_value(&params, 16_000)),
+                            options: vec![
+                                PermissionOption {
+                                    option_id: "allow_once".to_string(),
+                                    label: "Allow once".to_string(),
+                                    kind: "allow_once".to_string(),
+                                },
+                                PermissionOption {
+                                    option_id: "allow_session".to_string(),
+                                    label: "Always allow (thread)".to_string(),
+                                    kind: "allow_session".to_string(),
+                                },
+                                PermissionOption {
+                                    option_id: "deny".to_string(),
+                                    label: "Deny".to_string(),
+                                    kind: "deny".to_string(),
+                                },
+                            ],
+                        };
+                        let _ = reader_app.emit("acp-permission-request", &payload);
+
+                        let method_owned = m.to_string();
+                        let req_id_owned = req_id.clone();
+                        let stdin_for_reply = Arc::clone(&reader_stdin);
+                        tokio::spawn(async move {
+                            let decision = rx.await.unwrap_or(PermissionDecision {
+                                decision: "cancel".to_string(),
+                                option_id: None,
+                            });
+                            if let Ok(mut set) = perm_ids_for_reply.lock() {
+                                set.remove(&perm_id_for_cleanup);
+                            }
+                            let result = match method_owned.as_str() {
+                                "item/commandExecution/requestApproval"
+                                | "item/fileChange/requestApproval"
+                                | "item/mcpToolCall/requestApproval" => {
+                                    let d = match decision.decision.as_str() {
+                                        "allow_session" => "acceptForSession",
+                                        "allow_once" => "accept",
+                                        "cancel" => "cancel",
+                                        _ => "decline",
+                                    };
+                                    json!({ "decision": d })
+                                }
+                                "execCommandApproval" | "applyPatchApproval" => {
+                                    let d = match decision.decision.as_str() {
+                                        "allow_session" => "approved_for_session",
+                                        "allow_once" => "approved",
+                                        "cancel" => "abort",
+                                        _ => "denied",
+                                    };
+                                    json!({ "decision": d })
+                                }
+                                "item/permissions/requestApproval" => {
+                                    if decision.decision == "deny" || decision.decision == "cancel" {
+                                        json!({ "permissions": {} })
+                                    } else {
+                                        let scope = if decision.decision == "allow_session" {
+                                            "session"
+                                        } else {
+                                            "turn"
+                                        };
+                                        json!({ "permissions": params["permissions"].clone(), "scope": scope })
+                                    }
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id_owned,
+                                "result": result
+                            });
+                            let _ = send_raw(&stdin_for_reply, &resp).await;
+                        });
+                    }
                 }
                 // Server notifications -> translate to unified `acp-update` events
                 (Some(m), None) => {
@@ -386,17 +635,21 @@ pub(super) async fn start_codex_app_server(
                                 if let Some((id, title, _, kind)) =
                                     describe_codex_item(&params["item"])
                                 {
-                                    emit_acp_chunk(
-                                        &reader_app,
-                                        tid,
-                                        json!({
-                                            "sessionUpdate": "tool_call",
-                                            "toolCallId": id,
-                                            "title": title,
-                                            "status": "in_progress",
-                                            "kind": kind
-                                        }),
-                                    );
+                                    let (raw_in, raw_out) = extract_codex_item_payloads(&params["item"]);
+                                    let mut payload = json!({
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": id,
+                                        "title": title,
+                                        "status": "in_progress",
+                                        "kind": kind
+                                    });
+                                    if let Some(v) = raw_in {
+                                        payload["rawInput"] = v;
+                                    }
+                                    if let Some(v) = raw_out {
+                                        payload["rawOutput"] = v;
+                                    }
+                                    emit_acp_chunk(&reader_app, tid, payload);
                                 }
                             }
                         }
@@ -411,17 +664,21 @@ pub(super) async fn start_codex_app_server(
                                     } else {
                                         status
                                     };
-                                    emit_acp_chunk(
-                                        &reader_app,
-                                        tid,
-                                        json!({
-                                            "sessionUpdate": "tool_call_update",
-                                            "toolCallId": id,
-                                            "title": title,
-                                            "status": final_status,
-                                            "kind": kind
-                                        }),
-                                    );
+                                    let (raw_in, raw_out) = extract_codex_item_payloads(&params["item"]);
+                                    let mut payload = json!({
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": id,
+                                        "title": title,
+                                        "status": final_status,
+                                        "kind": kind
+                                    });
+                                    if let Some(v) = raw_in {
+                                        payload["rawInput"] = v;
+                                    }
+                                    if let Some(v) = raw_out {
+                                        payload["rawOutput"] = v;
+                                    }
+                                    emit_acp_chunk(&reader_app, tid, payload);
                                 }
                             }
                         }
@@ -531,19 +788,27 @@ pub(super) async fn start_codex_app_server(
         if let Some(pid) = child_pid {
             crate::deps::unregister_managed_pid(pid);
         }
-        let detail = {
-            let tail = reader_stderr.lock().await;
-            tail.iter()
-                .rev()
-                .find(|l| is_actionable_stderr_line(l))
-                .or_else(|| tail.back())
-                .cloned()
-        };
-        let mut payload = json!({ "provider": "codex" });
-        if let Some(d) = detail {
-            payload["detail"] = json!(d);
+        let remaining_perm_ids: Vec<String> = codex_perm_ids
+            .lock()
+            .map(|mut s| s.drain().collect())
+            .unwrap_or_default();
+        reader_perm.cancel_by_request_ids(&remaining_perm_ids).await;
+        let was_closed = reader_closed.swap(true, Ordering::SeqCst);
+        if !was_closed {
+            let detail = {
+                let tail = reader_stderr.lock().await;
+                tail.iter()
+                    .rev()
+                    .find(|l| is_actionable_stderr_line(l))
+                    .or_else(|| tail.back())
+                    .cloned()
+            };
+            let mut payload = json!({ "provider": "codex" });
+            if let Some(d) = detail {
+                payload["detail"] = json!(d);
+            }
+            let _ = reader_app.emit("acp-disconnected", payload);
         }
-        let _ = reader_app.emit("acp-disconnected", payload);
     });
 
     // Drain stderr continuously into a bounded ring buffer and emit actionable errors (throttled)
@@ -721,6 +986,7 @@ pub(super) async fn start_codex_app_server(
         child: Some(child),
         stdin: Some(stdin),
         pending,
+        closed,
         next_id: AtomicU64::new(5),
         session_id,
         workspace_dir,
