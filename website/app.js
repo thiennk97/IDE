@@ -1,8 +1,9 @@
 (() => {
   const REPO = "thiennk97/IDE";
-  const FALLBACK_VERSION = "v0.1.0";
-  const FALLBACK_MAC_URL = `https://github.com/${REPO}/raw/main/MatchBoxIDE_0.1.0_aarch64.dmg`;
-  const FALLBACK_WIN_URL = `https://github.com/${REPO}/raw/main/MatchBoxIDE_0.1.0_x64-setup.exe`;
+  const FALLBACK_VERSION = "v0.1.32";
+  const FALLBACK_RELEASE_URL = `https://github.com/${REPO}/releases/latest`;
+  const FALLBACK_MAC_URL = FALLBACK_RELEASE_URL;
+  const FALLBACK_WIN_URL = FALLBACK_RELEASE_URL;
 
   const ua = navigator.userAgent || "";
   const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || ua);

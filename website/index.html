@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MatchBoxIDE — I like Sublime. I use Antigravity. Bùm! MatchBoxIDE!</title>
-  <meta name="description" content="I like Sublime (19MB, 0.4s). I use Antigravity (AGY + Codex + Claude chạy đa luồng song song). Bùm! MatchBoxIDE!" />
+  <meta name="description" content="I like Sublime (19MB, 0.4s, Rust engine). I use Antigravity (AGY + Codex + Claude chạy 5 luồng song song 60fps). Bùm! MatchBoxIDE!" />
   <meta property="og:title" content="MatchBoxIDE — Sublime + Antigravity = 🔥" />
-  <meta property="og:description" content="19 MB app. 0.4s khởi động. Chạy đa tab, đa AI Agent (Antigravity, Codex, Claude) song song không giật lag." />
+  <meta property="og:description" content="19 MB app. 0.4s khởi động. Rust Quick Open, 0ms tab switch, WebGL Terminal và 5 luồng AI Agent chạy song song xuyên màn hình khóa." />
   <meta property="og:image" content="/mb-logo-app.png" />
   <link rel="icon" type="image/png" href="/mb-logo-app.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -21,7 +21,7 @@
       <a href="#" class="nav-brand">
         <img src="/mb-logo-app.png" alt="MatchBoxIDE" class="nav-logo" />
         <span class="nav-title">MatchBoxIDE</span>
-        <span class="nav-ver" id="nav-version">v0.1.0</span>
+        <span class="nav-ver" id="nav-version">v0.1.32</span>
       </a>
       <div class="nav-links">
         <a href="#multi-agent">Đa Agent &amp; Đa Tab</a>
@@ -43,7 +43,7 @@
       <div class="container hero-inner">
         <div class="release-pill">
           <span class="pulse-dot"></span>
-          <span id="release-pill-text">Rust + Tauri 2 • 19 MB • Multi-Agent Parallel • Auto-Update</span>
+          <span id="release-pill-text">Rust + Tauri 2 • 19 MB • 60fps Multi-Agent • Auto-Update</span>
         </div>
 
         <p class="hero-tagline">
@@ -57,8 +57,8 @@
 
         <p class="hero-desc">
           Không cần chọn giữa <strong>IDE nhẹ để code sướng tay</strong> và <strong>IDE AI nặng quạt kêu như máy bay</strong>.
-          <strong>MatchBoxIDE</strong> build bằng <strong>Rust + Tauri 2</strong>, nặng vỏn vẹn <strong>19 MB</strong>,
-          nhưng gánh gọn <strong>nhiều tab AI Agent chạy song song cùng lúc</strong> (Antigravity, Codex, Claude) trên nhiều project.
+          <strong>MatchBoxIDE</strong> build bằng <strong>Rust + Tauri 2</strong> (vỏn vẹn <strong>19 MB</strong>), gõ code <strong>zero-rerender</strong>
+          và gánh gọn <strong>5 luồng AI Agent chạy song song 60fps</strong> (Antigravity, Codex, Claude) trên nhiều project.
         </p>
 
         <div class="hero-cta">
@@ -84,13 +84,13 @@
           </div>
           <div class="stat-divider"></div>
           <div class="stat-item">
-            <span class="stat-val">3 AI × N Tabs</span>
-            <span class="stat-lbl">AGY • Codex • Claude song song</span>
+            <span class="stat-val">0ms / 60fps</span>
+            <span class="stat-lbl">Chuyển tab &amp; stream AI mượt</span>
           </div>
           <div class="stat-divider"></div>
           <div class="stat-item">
-            <span class="stat-val">15 ms</span>
-            <span class="stat-lbl">Mở thread AI mới (pre-warmed)</span>
+            <span class="stat-val">3 AI × 5 Tabs</span>
+            <span class="stat-lbl">AGY • Codex • Claude song song</span>
           </div>
         </div>
       </div>
@@ -107,26 +107,26 @@
       <div class="parallel-grid">
         <div class="parallel-card">
           <div class="sf-num">01</div>
-          <h3>Đa luồng thật sự (Isolated Worker)</h3>
-          <p>Mỗi tab chat chạy 1 worker độc lập — tab 1 đang chạy test/build, tab 2 vẫn sửa code, tab 3 vẫn review song song không bị block nhau.</p>
+          <h3>5 luồng độc lập • Stream mượt 60fps</h3>
+          <p>Mỗi tab chạy 1 worker riêng với Project Focus, Model và bản nháp độc lập. Coalesce stream <strong>60fps</strong> + Incremental Markdown giúp 5 Agent code cùng lúc mà CPU vẫn mát.</p>
         </div>
 
         <div class="parallel-card">
           <div class="sf-num">02</div>
-          <h3>Chuyển nóng 3 Provider không mất luồng</h3>
-          <p>Chuyển mượt giữa <strong>Antigravity ↔ Claude ↔ Codex</strong> hoặc đổi thư mục dự án: các thread đang chạy vẫn tiếp tục âm thầm ở nền, báo chấm xanh khi hoàn tất.</p>
+          <h3>Khóa máy vẫn chạy (Auto Keep-Awake)</h3>
+          <p>Chuyển nóng <strong>Antigravity ↔ Claude ↔ Codex</strong> không đứt luồng. Tự chống idle sleep khi Agent đang chạy và tự nhả lúc xong việc — không cần cấp quyền.</p>
         </div>
 
         <div class="parallel-card">
           <div class="sf-num">03</div>
-          <h3>Tạo tab mới 0ms + Hàng đợi Follow-up</h3>
-          <p>Bấm <strong>+</strong> mở tab mới trong <strong>0ms</strong> (nhờ spare worker pre-warm ~15ms). Khi Agent đang gõ dở, vẫn xếp hàng prompt tiếp theo để tự chạy nối tiếp.</p>
+          <h3>Permission Gate &amp; Selective Rollback</h3>
+          <p>Duyệt lệnh nhạy cảm ngay trong chat, tự live-reload Editor khi Agent sửa file trên đĩa. Lỡ sửa lệch? Mở Checkpoint Diff và <strong>khôi phục đúng từng file</strong> trong 1 click.</p>
         </div>
 
         <div class="parallel-card">
           <div class="sf-num">04</div>
-          <h3><kbd>⌘K</kbd> Clear tại chỗ &amp; History thông minh</h3>
-          <p>Bấm <kbd>⌘K</kbd> để xóa sạch ngữ cảnh trên đúng tab hiện tại và bắt đầu session mới tinh — session cũ vẫn lưu nguyên trong History (lọc <strong>Workspace / All</strong>).</p>
+          <h3>Menu <kbd>/</kbd> Skill, Dán ảnh &amp; Hàng đợi 0ms</h3>
+          <p>Gõ <kbd>/</kbd> gọi ngay Skill/Command từ Workspace &amp; Global, dán ảnh <kbd>⌘V</kbd> lưu bền vào History (Lightbox zoom). Mở tab mới <strong>0ms</strong> và xếp hàng prompt nối tiếp.</p>
         </div>
       </div>
     </section>
@@ -221,6 +221,15 @@
           <p class="bench-note">Mở tab chat mới 0ms optimistic + tự nuôi sẵn spare worker trong nền.</p>
         </div>
       </div>
+
+      <div class="engine-strip" aria-label="Kiến trúc tối ưu bên dưới">
+        <span class="engine-chip"><i></i>Zero-rerender Typing</span>
+        <span class="engine-chip"><i></i>Rust Quick Open Engine</span>
+        <span class="engine-chip"><i></i>Virtualized FileTree</span>
+        <span class="engine-chip"><i></i>WebGL Terminal</span>
+        <span class="engine-chip"><i></i>Large File Mode</span>
+        <span class="engine-chip"><i></i>Incremental LSP</span>
+      </div>
     </section>
 
     <!-- Features Bento Grid -->
@@ -233,38 +242,38 @@
       <div class="bento-grid">
         <article class="bento-card">
           <div class="bento-icon">⌘P</div>
-          <h3>Goto Anything siêu thông minh</h3>
-          <p>Quét Rust tôn trọng <code>.gitignore</code> (80k+ file), tìm xuyên mọi project đang mở. Gõ <code>UserService</code> ra ngay <code>user_service.ts</code>, paste thẳng <code>src/app.ts:45</code> hoặc <code>#L45</code> là nhảy đúng dòng.</p>
-        </article>
-
-        <article class="bento-card">
-          <div class="bento-icon">⎇</div>
-          <h3>Git Gutter Peek &amp; Merge Conflict</h3>
-          <p>Xem inline diff ngay tại gutter + bấm Revert Hunk trong 1 click, Git Blame tại dòng trỏ chuột và giải quyết Merge Conflict trực quan (Accept Current / Incoming / Both).</p>
+          <h3>Rust Quick Open &amp; Virtualized Tree</h3>
+          <p>Fuzzy index chạy native dưới Rust (<code>WalkParallel</code> + OS Watcher O(1)), cây thư mục ảo hóa cân repo trăm nghìn file. Hỗ trợ <code>file:45</code>, MRU recents và đổi Active Project ngay trên topbar.</p>
         </article>
 
         <article class="bento-card">
           <div class="bento-icon">⚡</div>
-          <h3>Ripgrep + LSP + Split + PTY</h3>
-          <p>Tìm toàn repo (<kbd>⌘⇧F</kbd>), Go-to-Definition (<kbd>F12</kbd> / <kbd>⌘Click</kbd>) với <code>ruby-lsp</code> &amp; <code>tsserver</code>, Split Editor (<kbd>⌘\</kbd>), Terminal xterm (<kbd>⌘`</kbd>), Markdown &amp; CSV Table preview.</p>
+          <h3>Zero-rerender Editor &amp; Large File Mode</h3>
+          <p>Gõ code không re-render React, chuyển tab <strong>0ms</strong>, mở file log/JSON siêu nặng mượt không treo. Có đủ Code Folding, Editor Ruler, multi-cursor <kbd>⌘D</kbd>, Split (<kbd>⌘\</kbd>) và khôi phục tab (<kbd>⌘⇧T</kbd>).</p>
         </article>
 
         <article class="bento-card">
-          <div class="bento-icon">🗂</div>
-          <h3>Quản lý Tab &amp; Multi-Project</h3>
-          <p>Chuột phải đóng các tab khác / bên trái / bên phải / đã lưu, click chuột giữa đóng nhanh, tự cuộn tới tab active, mở nhiều repo song song trên cùng Sidebar.</p>
+          <div class="bento-icon">LSP</div>
+          <h3>Incremental Multi-LSP &amp; Ripgrep</h3>
+          <p>Đồng bộ LSP tăng dần cho <code>ruby-lsp</code>, <code>tsserver</code> (<kbd>F12</kbd> / <kbd>⌘Click</kbd>), cắm thêm mọi Language Server qua JSON (có mẫu 1-click <code>typos-lsp</code> check chính tả realtime) + Ripgrep toàn repo (<kbd>⌘⇧F</kbd>).</p>
         </article>
 
         <article class="bento-card">
-          <div class="bento-icon">🎨</div>
-          <h3>Hồn Sublime, Theme Sáng/Tối &amp; Titlebar 1 dòng</h3>
-          <p>Gộp titlebar 1 dòng gọn gàng trên cả macOS &amp; Windows, theme <strong>Daylight (Light)</strong> + bộ dark themes, tích hợp sẵn <strong>A File Icon</strong>, đồng bộ MCP &amp; Plugins dùng chung 3 Agent.</p>
+          <div class="bento-icon">⎇</div>
+          <h3>Git Gutter In-Memory &amp; Merge Conflict</h3>
+          <p>Git Gutter tính in-memory siêu nhẹ kèm inline diff, Revert Hunk 1 click, Git Blame tại dòng trỏ chuột, Commit Diff và xử lý Merge Conflict trực quan (Current / Incoming / Both).</p>
+        </article>
+
+        <article class="bento-card">
+          <div class="bento-icon">&gt;_</div>
+          <h3>WebGL Terminal &amp; Hồn Sublime Modern</h3>
+          <p>Terminal xterm tăng tốc phần cứng <strong>WebGL</strong> đủ phím tắt native, kéo-thả file vào Sidebar chuẩn thư mục, titlebar 1 dòng gọn gàng cùng theme <strong>Daylight / Mariana</strong> &amp; A File Icon.</p>
         </article>
 
         <article class="bento-card">
           <div class="bento-icon">↻</div>
-          <h3>Tự động Check &amp; Update tại App</h3>
-          <p>Mở app online tự kiểm tra bản mới từ GitHub Releases với chữ ký Ed25519 — bấm <strong>"Cập nhật &amp; Khởi động lại"</strong> là tự tải, cài và mở lại bản mới trong vài giây.</p>
+          <h3>MCP Sync, Plugins &amp; Auto-Update</h3>
+          <p>Đồng bộ MCP Servers &amp; Plugins dùng chung 3 Agent. Tự kiểm tra bản mới từ GitHub Releases với chữ ký Ed25519 — bấm 1 nút là tải, cài và mở lại bản mới trong vài giây.</p>
         </article>
       </div>
     </section>
@@ -277,7 +286,7 @@
             <span class="section-kicker">TẢI XUỐNG &amp; CẬP NHẬT TỰ ĐỘNG</span>
             <h2>Sẵn sàng cài đặt MatchBoxIDE</h2>
             <p class="download-meta" id="download-meta">
-              Phiên bản mới nhất: <strong id="latest-ver-label">v0.1.0</strong>
+              Phiên bản mới nhất: <strong id="latest-ver-label">v0.1.32</strong>
               <span id="latest-date-label"></span>
             </p>
           </div>
